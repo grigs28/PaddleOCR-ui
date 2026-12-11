@@ -87,9 +87,10 @@
 - [x] 19 后端（5560）指向 71:5562
 - [x] PDF（4 页，vl18）completed 5.2s
 - [x] PDF（1 页，vl16，高精度）completed 10.2s
-- [ ] CAD（DWG/DXF）任务
-- [ ] Office（DOCX）任务
-- [ ] 记录到测试记录文档
+- [x] 图片（vl18）completed 5.2s
+- [x] Office DOCX（vl18）completed 10.2s
+- [x] CAD DWG（vl18，ACAD→PDF+DXF→VL，7 页）completed 140.8s
+- [x] 记录到测试记录文档
 - [ ] 审查 + commit + push
 
 **版本**：`1.3.3 → 1.3.4`（按需）。
