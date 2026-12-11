@@ -4,6 +4,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.1] - 2026-12-12
+
+### 新增
+- 新增 PaddleOCR-VL 1.8 升级分析：官方接口契约、与现有 `vl16` 的兼容性、71 部署方案、风险与验收清单
+- 新增 VL 1.8 升级设计与分步实施计划（`docs/superpowers/specs`、`docs/superpowers/plans`）
+
 ## [1.3.0] - 2026-11-23
 
 ### 新增
