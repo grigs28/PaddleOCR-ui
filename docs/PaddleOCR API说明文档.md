@@ -401,7 +401,7 @@ GET /api/version
 
 ```json
 {
-  "ui_version": "1.3.0",
+  "ui_version": "1.3.9",
   "engine_version": "PaddleOCR-VL-1.8-0.9B"
 }
 ```

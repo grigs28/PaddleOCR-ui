@@ -36,7 +36,7 @@
 | 方案 | 内容 | 取舍 |
 |---|---|---|
 | A. 只改地址 | UI 代码不动，`.env` 指向 71 1.8 | 最快，但版本号、页数、重试、管理面板问题仍在 |
-| B. 原生适配（选用） | A + 版本/页数/重试/别名/文档 | 改动可控，覆盖接入要求 §9 的阻塞项 |
+| B. 原生适配（选用） | A + 版本/页数/重试/别名/文档 | 覆盖接入要求 §9 中 UI 侧可改项；跨机租约、网关 SPOF、VL 路线二选一不在本分支 |
 | C. HPS 3.8 | 用 HPS 镜像保持旧契约 | 组件多、并发默认易 OOM，留作生产备选 |
 
 **选用 B**：先用官方 PaddleX Serving native 在 71 跑通，再决定生产是否切 vLLM/HPS。
@@ -45,12 +45,12 @@
 
 1. **引擎键**：保留 `vl16` 作为稳定标识；`ocr_router` / `convert_router` 白名单同时接受 `vl18`；两者走同一 VL 流程。展示名统一为“PaddleOCR-VL 1.8”。
 2. **版本号来源**：新增配置 `ocr_vl_version`（默认 `PaddleOCR-VL-1.8-0.9B`），`/api/version` 读取它；管理面板可编辑。以后升级只改配置。
-3. **地址热生效**：`OCRClient` 不再在 `__init__` 固化 `base_url`，每次调用读 `get_settings().ocr_service_url`。
-4. **重试**：`_call_layout_parsing` 对 HTTP 503/504 做指数退避（默认 3 次、5s 起），可配置；其他错误保持原样。
-5. **页数**：`task_engine` 在 PDF/Office/CAD 路径用 pypdf 读取实际页数并传入 `recognize_pdf`；读取失败时回退 0（按 50 页估算）。
+3. **地址热生效**：`OCRClient` 不再在 `__init__` 固化 `base_url`，每次调用读 `get_settings().ocr_service_url`。管理面板修改可热生效；直接改 `.env` 仍需重启。
+4. **重试**：`_call_layout_parsing` 对 HTTP 503/504 与连接/传输错误做指数退避；`ocr_retry_max_total` 控制整个调用（含退避）的总预算；单次请求超时不重试；200 但非 JSON 的响应解析失败不重试。
+5. **页数**：`task_engine` 在 PDF/Office/CAD 路径用 pypdf 读取实际页数并传入 `recognize_pdf`；读取失败时回退 0（按 50 页估算）；`ocr_pdf_max_pages` / `ocr_pdf_max_timeout` 设硬上限。
 6. **skipImage**：保留字段映射但标注 HPS 专用；1.8 不识别，当前无调用。
 7. **部署**：71 先用官方 `paddleocr-vl:paddleocr3.8-nvidia-gpu` 镜像的 native 单进程跑通接口（实测 1 页 A1 图纸 208.6s，太慢，高精度更慢），随后切换 vLLM 两进程（`paddleocr-genai-vllm-server` + 产线 API）。生产采用 `gpu-memory-utilization=0.4`、`max-model-len=16384`，**先起 vLLM + 产线，再加载 MinerU**；VL 约 6.7GB + MinerU 约 11.4GB ≈ 18.3GB，可在 24GB 卡上共存。确认 `max_num_input_imgs: null`。测试前 `docker stop mineru-web`，测试后恢复。
-8. **回滚**：保留 1.6 地址与镜像；UI 回滚 = 改 `OCR_SERVICE_URL` + 重启。1.8 服务内部可用 `pipeline_version=v1.6` 回退。
+8. **回滚**：保留 1.6 地址与镜像；UI 回滚 = 改 `OCR_SERVICE_URL` + 重启。`pipeline_version=v1.6` 在 PaddleX 3.8 环境未验证，仅作备选，不依赖它。
 
 ## 五、测试策略
 
@@ -96,7 +96,7 @@
 | 71 部署与联调记录 | `1.3.3` |
 | 端到端修复/收尾 | `1.3.4`（按需） |
 
-规则：patch 到 99 后进位为 minor+1、patch 归零；minor 到 99 后进位为 major+1。
+规则：`x.y.99 → x.(y+1).0`；仅当 `0.99.99` 时进位为 `1.0.0`。
 
 ## 七、风险与回滚
 

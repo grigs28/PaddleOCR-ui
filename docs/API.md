@@ -93,12 +93,15 @@ X-API-Key: ak_xxxxx
 **请求示例：**
 
 ```bash
-# 默认引擎（VL-1.8，高精度开启）
+# VL-1.8 引擎（需显式指定；高精度开启）
 curl -X POST \
   -H "X-API-Key: ak_xxxxx" \
   -F "file=@/path/to/document.pdf" \
+  -F "engine=vl16" \
   -F 'output_formats=["markdown","json"]' \
   http://192.168.0.8:5553/api/v1/tasks
+
+# 默认引擎（MinerU，不传 engine 时）
 
 # 指定 PP-OCRv6 引擎（零幻觉文字识别）
 curl -X POST \
@@ -116,7 +119,7 @@ curl -X POST \
   -F 'output_formats=["markdown"]' \
   http://192.168.0.8:5553/api/v1/tasks
 
-# 关闭高精度（只对 vl16 引擎有效）
+# 关闭高精度（只对 vl16/vl18 引擎有效）
 curl -X POST \
   -H "X-API-Key: ak_xxxxx" \
   -F "file=@/path/to/document.pdf" \
@@ -132,11 +135,12 @@ import requests
 url = "http://192.168.0.8:5553/api/v1/tasks"
 headers = {"X-API-Key": "ak_xxxxx"}
 
-# 默认引擎 VL-1.8
+# VL-1.8 引擎（需显式指定）
 with open("document.pdf", "rb") as f:
     resp = requests.post(url, headers=headers, files={
         "file": f,
     }, data={
+        "engine": "vl16",
         "task_type": "ocr",
         "output_formats": '["markdown", "json"]',
     })

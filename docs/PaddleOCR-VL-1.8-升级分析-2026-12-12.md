@@ -2,7 +2,7 @@
 
 日期：2026-12-12  
 范围：PaddleOCR Web UI（08 生产，19 开发）的 `vl16` 引擎；71 模型服务  
-状态：研究完成，未改代码（本文是分析基线）  
+状态：研究完成；升级已实施并在 71/08 验证（2026-12-12）
 关联：
 
 - `/opt/vLLM/ImageHub/docs/PaddleOCR-UI接入要求-2026-12-11.md`
@@ -11,21 +11,21 @@
 
 ## 一、结论速览
 
-1. **接口形态没变**：VL 1.8 仍是 PaddleX Serving，主接口仍是 `POST /layout-parsing`，不是 `/v1/...`。
-2. **1.6 的请求字段全部保留**：`file`、`fileType`、`useLayoutDetection`、`restructurePages`、`mergeTables`、`relevelTitles`、`maxPixels`、`maxNewTokens`、`vlmExtraArgs` 均可继续使用。
-3. **`vlmExtraArgs.table_max_pixels` 在 1.8 仍受支持**：官方文档列出按元素类型的像素上下限（ocr/table/chart/formula/seal），高精度模式不需要改 payload。
-4. **响应结构未变**：仍是 `result.layoutParsingResults[]` + `prunedResult.parsing_res_list` + `markdown.text/images`；`block_bbox` 仍是 4 值外接矩形，PP-DocLayoutV4 的四点几何是附加字段 `block_polygon_points`。
+1. **接口形态没变（已验证）**：VL 1.8 仍是 PaddleX Serving，主接口仍是 `POST /layout-parsing`，不是 `/v1/...`。
+2. **1.6 的请求字段全部保留（已验证）**：`file`、`fileType`、`useLayoutDetection`、`restructurePages`、`mergeTables`、`relevelTitles`、`maxPixels`、`maxNewTokens`、`vlmExtraArgs` 均可继续使用。
+3. **`vlmExtraArgs.table_max_pixels` 在 1.8 仍受支持（已验证）**：官方文档列出按元素类型的像素上下限（ocr/table/chart/formula/seal），高精度模式不需要改 payload。
+4. **响应结构未变（已验证）**：仍是 `result.layoutParsingResults[]` + `prunedResult.parsing_res_list` + `markdown.text/images`；`block_bbox` 仍是 4 值外接矩形，PP-DocLayoutV4 的四点几何是附加字段 `block_polygon_points`。
 5. **主要工作量在服务端**：PaddleX 3.8 镜像/SDK、vLLM 0.19.0、后处理模型、页数与超时配置；UI 侧是地址、版本号、页数、重试、文档。
-6. **必须实测的 4 项**：`max_num_input_imgs` 实际值、`HPS_INFERENCE_TIMEOUT`、503/504 等待语义、`restructurePages` 后处理模型可用性。
+6. **已实测的 4 项**：`max_num_input_imgs`（195 页全量）、超时（vLLM 116.1s）、503/504 重试预算、`restructurePages` 后处理模型可用性。
 
 ## 二、现网基线（2026-12-12 只读核实）
 
 ### 08（UI 生产）
 
-- UI `1.3.0`；`GET /api/version` 返回 `engine_version = "PaddleOCR-VL-1.6-0.9B"`（`backend/main.py:162` 硬编码）。
-- 生产 `.env`：`OCR_SERVICE_URL=http://192.168.0.70:5564`（HPS，已停用）。
-- `PPOCRV6_SERVICE_URL` 未写入 `.env`，使用 `backend/config.py:27` 默认值 `http://192.168.0.71:5561`。
-- `MINERU_SERVICE_URL` 未写入 `.env`，使用默认值 `http://192.168.0.71:5555`。
+- 升级前 UI `1.3.0`；`GET /api/version` 返回 `engine_version = "PaddleOCR-VL-1.6-0.9B"`（`backend/main.py:162` 硬编码）。
+- 升级后（2026-12-12）UI `1.3.7`，`engine_version = "PaddleOCR-VL-1.8-0.9B"`。
+- 生产 `.env`：`OCR_SERVICE_URL=http://192.168.0.70:5564`（HPS，已停用）；升级后改为 `http://192.168.0.71:5562`。
+- 08 实际 `.env` 已包含 `PPOCRV6_SERVICE_URL=http://192.168.0.71:5561` 与 `MINERU_SERVICE_URL=http://192.168.0.71:5555`；19 开发 `.env` 未写入这两项，使用 `backend/config.py` 默认值。
 
 ### 71（模型服务）
 
@@ -91,7 +91,7 @@
 | `frontend/src/components/UploadArea.vue` | `:59` | 下拉标签 1.6 |
 | `frontend/src/stores/upload.js` | `:22` | 注释 1.6 |
 | `backend/api/admin_settings_router.py` | `:41-43` | `ppocrv6_service_url` 不在管理面板 |
-| `backend/services/task_engine.py` | `:228/278/292/352` | `recognize_pdf` 未传实际页数 |
+| `backend/services/task_engine.py` | `:228/278/352`（基线 HEAD `2484029`） | `recognize_pdf` 未传实际页数；`:292` 是 `recognize_image` |
 | `docs/API.md`、`docs/PaddleOCR API说明文档.md`、`docs/PP-OCRv6部署与API说明.md`、`CHANGELOG.md`、`CLAUDE.md` | 多处 | 版本/引擎说明 |
 
 ### 4.2 建议改
@@ -124,28 +124,29 @@
 | PaddleX Serving + vLLM 两进程 | 稳定、吞吐好 | 两个容器；版本必须配对 | 生产 |
 | HPS 3.8 | `/layout-parsing` 契约最接近现状；有 `HPS_INFERENCE_TIMEOUT` | 组件多（FastAPI/Triton/vLLM）；并发默认 16 易 OOM | 需要高稳定/高并发 |
 
-**本次先用 PaddleX Serving native 在 71 跑通**，端口 `5562`（当前空闲，与接入要求的目标端口一致）；验证后再决定生产是否切 vLLM/HPS。
+**本次在 71 用 PaddleX Serving 跑通**。5562 按接入要求最终归 Aster 网关；本次为临时直连（测试与当前生产临时使用），网关部署后应迁移到网关内的 VL 端口（如 7862），由网关统一串行 VL 与 PP-OCRv6。当前 08 已指向 `71:5562`。
 
 ### 5.2 关键配置
 
-- 页数：确认 `Serving.extra.max_num_input_imgs: null`（官方 YAML 默认是 `null`；HPS 在 `paddlex_hps_PaddleOCR-VL-1.8_sdk/server/pipeline_config.yaml`）。
-- 超时：HPS 路线设 `HPS_INFERENCE_TIMEOUT >= 3600`（195 页 UI 超时约 1560s/2340s）。
+- 页数：显式确认 `Serving.extra.max_num_input_imgs: null`（官方 1.8 YAML 与本次部署配置均为 `null`；HPS 在 `paddlex_hps_PaddleOCR-VL-1.8_sdk/server/pipeline_config.yaml`）。不要依赖省略默认值（省略时只处理前 10 页）。
+- 超时：服务端/网关超时必须 ≥ **5910s**（普通）/ **≥8865s**（高精度，传 `num_pages=195` 时）；若仍按 50 页估算，则 ≥2340s。实测 vLLM 195 页 116.1s，余量充足。
 - 后处理模型：`restructurePages=true` 且 ≥2 页时会跑 CPU 文档后处理，首次需下载后处理模型；离线环境预置 `PADDLEX_DOC_POSTPROCESS_MODELS`。
 - 并发：HPS 默认 `HPS_MAX_CONCURRENT_INFERENCE_REQUESTS=16`，24G 单卡建议先 2–4；Triton `max_batch_size=8`。
 - 版本配对：产线 `pipeline_version=v1.8` 与 VLM 服务 `PaddleOCR-VL-1.8-0.9B` 必须一致。
 
 ### 5.3 显存预期
 
-- 0.9B VLM 的 vLLM 进程约 4.2GB（社区实测），不是 VL-1.6 文档里的 17G。
+- 0.9B VLM 的 vLLM 单进程约 4.2GB（社区参考值，不含版面、方向、矫正模型和框架开销）。
 - PP-DocLayoutV4、方向/矫正模型体积较小。
-- 实际占用需在 71 实测；若 VL-1.8 只占 5–8GB，**可能和 MinerU 的 17G 共存**（临界，需验证）。测试时先停 MinerU 最稳。
+- 本次 71 实测：vLLM 0.4 + 产线约 **6.7GB**，MinerU 约 **11.4GB**，合计约 **18.3GB / 24GB**，可共存。
+- 源文档按 VL 整体约 17GB 估算；1.8 实测明显更小，但仍建议后续接入 Aster 租约网关做严格串行。
 
 ## 六、风险与验证项
 
 | # | 风险/验证项 | 处理 |
 |---|---|---|
 | 1 | `max_num_input_imgs` 实际值 | 检查产线 YAML/HPS SDK 配置；195 页 PDF 实测不截断 |
-| 2 | `HPS_INFERENCE_TIMEOUT=600` 默认太短 | HPS 路线调 ≥3600；PaddleX Serving 注意 Uvicorn/网关超时 |
+| 2 | 服务端默认超时 600s 太短 | 服务端/网关超时 ≥5910s（普通）/≥8865s（高精度）；PaddleX Serving 注意 Uvicorn/网关超时 |
 | 3 | 503/504 等待语义 | UI 增加退避重试；或网关阻塞等待并放宽超时 |
 | 4 | `restructurePages` 后处理模型 | 首次运行确认模型下载成功；离线预置 |
 | 5 | 显存与 MinerU 串行 | 先停 MinerU 测试；再实测共存 |

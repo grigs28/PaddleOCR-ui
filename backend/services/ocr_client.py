@@ -75,12 +75,13 @@ class OCRClient:
         loop = asyncio.get_running_loop()
         # 整个调用（含重试/退避）的绝对截止时间，避免重试把总时长放大
         deadline = loop.time() + timeout + max(0, settings.ocr_retry_max_total)
-        last_error = None
         for attempt in range(1, attempts + 1):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             attempt_timeout = min(timeout, remaining)
+            retry_delay = 0.0
+            retry_reason = ""
             try:
                 async with aiohttp.ClientSession() as client:
                     async with client.post(
@@ -89,42 +90,42 @@ class OCRClient:
                         timeout=aiohttp.ClientTimeout(total=attempt_timeout),
                     ) as resp:
                         if resp.status == 200:
-                            return await resp.json()
+                            try:
+                                return await resp.json()
+                            except aiohttp.ContentTypeError as exc:
+                                raise Exception(f"OCR 响应解析失败（非 JSON）: {exc}") from exc
                         text = await resp.text()
                         # 503/504：网关等租约、加载引擎或暂不可达 → 退避重试
                         if resp.status in (503, 504) and attempt < attempts:
-                            delay = min(
+                            retry_delay = min(
                                 backoff * (2 ** (attempt - 1)),
                                 max(0, deadline - loop.time()),
                             )
-                            if delay > 0:
-                                logger.warning(
-                                    "OCR 服务返回 %s（第 %s/%s 次），%ss 后重试: %s",
-                                    resp.status, attempt, attempts, delay, text[:200],
-                                )
-                                last_error = Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
-                                await asyncio.sleep(delay)
-                                continue
-                        raise Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
+                            retry_reason = f"返回 {resp.status}: {text[:200]}"
+                        else:
+                            raise Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
             except asyncio.TimeoutError:
                 # 单次请求超时不重试，避免把长任务放大成多倍
                 raise
-            except aiohttp.ClientError as exc:
-                # 连接失败/中断：同样按退避重试，但受总预算约束
-                last_error = exc
-                delay = min(
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
+                # 仅连接/传输错误重试；200 但非 JSON 的解析失败不重试
+                retry_delay = min(
                     backoff * (2 ** (attempt - 1)),
                     max(0, deadline - loop.time()),
                 )
-                if attempt < attempts and delay > 0:
-                    logger.warning(
-                        "OCR 服务连接失败（第 %s/%s 次），%ss 后重试: %s",
-                        attempt, attempts, delay, exc,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                raise Exception(f"OCR 服务连接失败: {exc}") from exc
-        raise last_error or Exception("OCR 服务调用失败（重试预算已用尽）")
+                retry_reason = f"连接失败: {exc}"
+                if attempt >= attempts or retry_delay <= 0:
+                    raise Exception(f"OCR 服务连接失败: {exc}") from exc
+            # 退避在响应/会话上下文之外执行，避免长时间占用连接
+            if retry_delay > 0:
+                logger.warning(
+                    "OCR 服务第 %s/%s 次失败，%ss 后重试: %s",
+                    attempt, attempts, retry_delay, retry_reason,
+                )
+                await asyncio.sleep(retry_delay)
+                continue
+            raise Exception("OCR 服务调用失败（重试预算已用尽）")
+        raise Exception("OCR 服务调用失败（重试预算已用尽）")
 
     async def recognize_image(self, image_path: str, high_precision: bool = False) -> dict:
         """

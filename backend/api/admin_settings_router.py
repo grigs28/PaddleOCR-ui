@@ -14,7 +14,7 @@ EDITABLE_SETTINGS = {
     "ocr_pdf_page_timeout": {"label": "PDF 每页超时（秒）", "type": "int", "min": 5, "max": 600},
     "libreoffice_timeout": {"label": "LibreOffice 转换超时（秒）", "type": "int", "min": 60, "max": 7200},
     "ocr_health_timeout": {"label": "健康检查超时（秒）", "type": "int", "min": 1, "max": 60},
-    "ocr_retry_attempts": {"label": "OCR 重试次数（503/504）", "type": "int", "min": 0, "max": 10},
+    "ocr_retry_attempts": {"label": "OCR 总尝试次数（含首次）", "type": "int", "min": 0, "max": 10},
     "ocr_retry_backoff": {"label": "OCR 重试退避基数（秒）", "type": "int", "min": 1, "max": 60},
     "ocr_retry_max_total": {"label": "OCR 重试总预算（秒）", "type": "int", "min": 0, "max": 3600},
     "ocr_pdf_max_pages": {"label": "PDF 超时估算最大页数", "type": "int", "min": 1, "max": 100000},

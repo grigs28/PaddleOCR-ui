@@ -45,7 +45,7 @@
 
 - [x] `task_engine`：PDF/Office/CAD 路径读取 pypdf 实际页数并传入 `recognize_pdf`
 - [x] `ocr_router.py` / `convert_router.py`：白名单接受 `vl18`，映射到 VL 流程
-- [x] `task_engine.py`：`engine == "vl18"` 走 VL 流程；DB 回退值保持 `vl16`
+- [x] `task_engine.py`：`vl18` 由排除法进入 VL 流程（非 `ppocrv6`/`mineru`）；DB 回退值保持 `vl16`
 
 ### 2.4 前端与文档
 
@@ -103,10 +103,10 @@
 - [x] 08 生产验证：VL 4 页 5.3s、MinerU 1 页 20.2s
 - [x] 更新 CHANGELOG / 分析文档的“实测结论”
 - [x] 记录 08 切换、回滚命令与显存余量
-- [ ] 最终审查 + push
-- [ ] 汇总交付
+- [x] 最终审查 + push（安全审查 + 审查代理问题修复）
+- [x] 汇总交付
 
-**版本**：`1.3.5 → 1.3.6`。
+**版本**：`1.3.8 → 1.3.9`（审查修复）。
 
 ## 测试记录模板
 
