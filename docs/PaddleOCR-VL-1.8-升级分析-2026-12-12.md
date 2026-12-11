@@ -165,7 +165,24 @@
 - [ ] UI 顶栏/`/api/version` 显示 1.8。
 - [ ] 回滚：地址改回 1.6，任务正常。
 
-## 八、参考来源
+## 八、实测结论（2026-12-12）
+
+| 项 | 结果 |
+|---|---|
+| native 单进程 1 页 A1 | 208.6s（太慢，仅用于接口验证） |
+| vLLM 1 页 A1 | **8.7s** |
+| vLLM 4 页 | 1.6s |
+| vLLM 64 页 | 19.2s |
+| vLLM 195 页 | **116.1s，`pages=195` 未被截断** |
+| 高精度 1 页（UI 端到端） | 10.2s |
+| GPU 占用 | vLLM + 产线约 11.7GB |
+| 四条路径 | 图片 / PDF / Office(DOCX) / CAD(DWG) 全部 completed |
+| 引擎键 | `vl16`、`vl18` 均通过 |
+| 页数/重试加固 | 100000 页 → 超时上限 10800s；重试总预算生效 |
+
+生产切换仍受 GPU 与租约约束：VL 11.7GB 与 MinerU 17GB 不能同时，08 直接指向 5562 会与 MinerU 默认引擎冲突，需等 Aster 5562 网关/租约窗口。
+
+## 九、参考来源
 
 - [PaddleOCR 官方仓库](https://github.com/PaddlePaddle/PaddleOCR)
 - [PaddleOCR-VL-1.8 简介](https://www.paddleocr.ai/latest/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html)

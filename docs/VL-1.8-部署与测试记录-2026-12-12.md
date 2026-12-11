@@ -229,5 +229,43 @@ PASS retry budget: elapsed=7.0s (<=5+2+eps), error=OCR 服务返回 503: unavail
 
 ## 步骤 5：回滚与收尾
 
-- 待补。
+### 5.1 测试环境清理
 
+- 停止 19 的测试后端（5560）。
+- 停止 71 的 VL 容器：`paddle-vl18`、`paddle-vlm-server`。
+- 恢复 MinerU：`docker start mineru-web`，健康 `v0.10.7 / mineru 3.4.5`，网关 302。
+- GPU 回到 490 MiB（MinerU 未加载，Aster 按需加载）。
+
+### 5.2 回滚命令
+
+```bash
+# 71：停 VL、恢复 MinerU
+docker stop paddle-vl18 paddle-vlm-server
+docker start mineru-web
+
+# 08：地址回滚（如需）
+# /opt/webapp/PaddleOCR-ui/.env
+# OCR_SERVICE_URL=http://192.168.0.70:5564
+# docker compose -f /opt/webapp/PaddleOCR-ui/docker/docker-compose.yml up -d
+```
+
+### 5.3 08 生产现状与切换阻塞
+
+08 现状（只读侦察）：
+
+- 容器 `paddleocr-ui:latest`，`0.0.0.0:5553`，restart `unless-stopped`；
+- compose：`/opt/webapp/PaddleOCR-ui/docker/docker-compose.yml`；
+- 挂载：`/opt/webapp/PaddleOCR-ui/docker/data -> /app/data`、`/opt/webapp/PaddleOCR-ui/.env -> /app/.env`；
+- 当前 `/api/version`：`1.3.0 / PaddleOCR-VL-1.6-0.9B`；
+- 08 可访问 71:5555（MinerU 网关）与 71:5561（PP-OCRv6）。
+
+**阻塞**：
+
+1. 71 只有 1 张 24GB 3090；VL vLLM 约 11.7GB，MinerU 工作约 17GB，**不能同时**。
+2. 本次 5562 是直连 VL 服务，**没有接入 Aster 租约网关**；直接让 08 指向 5562 会与 MinerU 默认引擎冲突。
+3. 生产切换需要 Aster 的 5562 网关/租约窗口，由网关串行化 VL 与 MinerU；本次不重启 08 生产容器。
+
+### 5.4 结论
+
+- UI 代码、VL 1.8 服务、四条路径、195 页、安全加固全部验证通过。
+- 生产切换等待 Aster 网关/租约窗口；当前 08 保持 1.3.0，71 恢复 MinerU。
