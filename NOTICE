@@ -1,0 +1,37 @@
+PaddleOCR Web UI v1.3.7
+Copyright (c) 2026 grigs28
+
+本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
+
+1. PaddleOCR / PaddleX (https://github.com/PaddlePaddle/PaddleOCR)
+   许可证：Apache License 2.0
+   用途：OCR 引擎（PaddleOCR-VL 1.8、PP-OCRv6）
+
+2. MinerU (https://github.com/opendatalab/MinerU)
+   许可证：MinerU Open Source License（基于 Apache 2.0 衍生）
+   用途：VLM 文档解析引擎
+
+3. vLLM (https://github.com/vllm-project/vllm)
+   许可证：Apache License 2.0
+   用途：PaddleOCR-VL 推理加速
+
+4. FastAPI / Uvicorn / Starlette / SQLAlchemy / asyncpg
+   许可证：BSD-3-Clause / MIT / Apache 2.0
+   用途：Web 框架、ASGI 服务器、数据库访问
+
+5. 前端：Vue 3 / Element Plus / Pinia / Vue Router / Vite
+   许可证：MIT
+   用途：管理界面
+
+6. 文档处理：pypdf、ezdxf、python-docx、openpyxl、Pandoc、LibreOffice、exactdoc
+   许可证：见各组件仓库
+   用途：PDF/Office/DXF 处理与导出
+
+7. 模型：PaddleOCR-VL-1.8-0.9B、PP-DocLayoutV4、PP-OCRv6
+   许可证：遵循 PaddlePaddle 模型发布条款
+
+变更记录：
+
+2026-12-12  vl16 引擎升级为 PaddleOCR-VL 1.8；新增 vl18 别名；OCR 请求 503/504
+           退避重试；PDF 实际页数与总超时上限；71 部署 vLLM 两进程并确认
+           max_num_input_imgs=null；08 生产切换到 PaddleOCR-VL 1.8。
