@@ -49,7 +49,7 @@
 4. **重试**：`_call_layout_parsing` 对 HTTP 503/504 做指数退避（默认 3 次、5s 起），可配置；其他错误保持原样。
 5. **页数**：`task_engine` 在 PDF/Office/CAD 路径用 pypdf 读取实际页数并传入 `recognize_pdf`；读取失败时回退 0（按 50 页估算）。
 6. **skipImage**：保留字段映射但标注 HPS 专用；1.8 不识别，当前无调用。
-7. **部署**：71 先用官方 `paddleocr-vl:paddleocr3.8-nvidia-gpu` 镜像的 native 单进程跑通接口（实测 1 页 A1 图纸 208.6s，太慢，高精度更慢），随后切换 vLLM 两进程（`paddleocr-genai-vllm-server` + 产线 API）做多页/195 页与生产；确认 `max_num_input_imgs: null`。测试前 `docker stop mineru-web`，测试后恢复。
+7. **部署**：71 先用官方 `paddleocr-vl:paddleocr3.8-nvidia-gpu` 镜像的 native 单进程跑通接口（实测 1 页 A1 图纸 208.6s，太慢，高精度更慢），随后切换 vLLM 两进程（`paddleocr-genai-vllm-server` + 产线 API）。生产采用 `gpu-memory-utilization=0.4`、`max-model-len=16384`，**先起 vLLM + 产线，再加载 MinerU**；VL 约 6.7GB + MinerU 约 11.4GB ≈ 18.3GB，可在 24GB 卡上共存。确认 `max_num_input_imgs: null`。测试前 `docker stop mineru-web`，测试后恢复。
 8. **回滚**：保留 1.6 地址与镜像；UI 回滚 = 改 `OCR_SERVICE_URL` + 重启。1.8 服务内部可用 `pipeline_version=v1.6` 回退。
 
 ## 五、测试策略

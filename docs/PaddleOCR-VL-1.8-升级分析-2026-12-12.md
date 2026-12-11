@@ -175,12 +175,13 @@
 | vLLM 64 页 | 19.2s |
 | vLLM 195 页 | **116.1s，`pages=195` 未被截断** |
 | 高精度 1 页（UI 端到端） | 10.2s |
-| GPU 占用 | vLLM + 产线约 11.7GB |
+| GPU 占用 | vLLM 0.5 时约 11.7GB；生产 0.4 时约 6.7GB（+ MinerU 11.4GB ≈ 18.3GB） |
 | 四条路径 | 图片 / PDF / Office(DOCX) / CAD(DWG) 全部 completed |
 | 引擎键 | `vl16`、`vl18` 均通过 |
 | 页数/重试加固 | 100000 页 → 超时上限 10800s；重试总预算生效 |
+| 08 生产 | 已切到 **1.3.5 / PaddleOCR-VL-1.8**；VL 4 页 5.3s、MinerU 1 页 20.2s |
 
-生产切换仍受 GPU 与租约约束：VL 11.7GB 与 MinerU 17GB 不能同时，08 直接指向 5562 会与 MinerU 默认引擎冲突，需等 Aster 5562 网关/租约窗口。
+**生产共存方案**：vLLM `gpu-memory-utilization=0.4`、`max-model-len=16384`，先起 vLLM + 产线，再加载 MinerU；VL 约 6.7GB + MinerU 约 11.4GB ≈ 18.3GB / 24GB。显存余量约 6GB，若 MinerU 与 VL 同时处理超大文件仍可能紧张，建议后续接入 Aster 租约网关做严格串行。
 
 ## 九、参考来源
 

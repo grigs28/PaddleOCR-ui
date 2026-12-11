@@ -249,23 +249,55 @@ docker start mineru-web
 # docker compose -f /opt/webapp/PaddleOCR-ui/docker/docker-compose.yml up -d
 ```
 
-### 5.3 08 生产现状与切换阻塞
+### 5.3 08 生产切换（已完成）
 
-08 现状（只读侦察）：
+08 部署方式（只读侦察）：
 
 - 容器 `paddleocr-ui:latest`，`0.0.0.0:5553`，restart `unless-stopped`；
 - compose：`/opt/webapp/PaddleOCR-ui/docker/docker-compose.yml`；
 - 挂载：`/opt/webapp/PaddleOCR-ui/docker/data -> /app/data`、`/opt/webapp/PaddleOCR-ui/.env -> /app/.env`；
-- 当前 `/api/version`：`1.3.0 / PaddleOCR-VL-1.6-0.9B`；
-- 08 可访问 71:5555（MinerU 网关）与 71:5561（PP-OCRv6）。
+- 切换前：`1.3.0 / PaddleOCR-VL-1.6-0.9B`。
 
-**阻塞**：
+共存验证（71）：
 
-1. 71 只有 1 张 24GB 3090；VL vLLM 约 11.7GB，MinerU 工作约 17GB，**不能同时**。
-2. 本次 5562 是直连 VL 服务，**没有接入 Aster 租约网关**；直接让 08 指向 5562 会与 MinerU 默认引擎冲突。
-3. 生产切换需要 Aster 的 5562 网关/租约窗口，由网关串行化 VL 与 MinerU；本次不重启 08 生产容器。
+- 调整 vLLM：`gpu-memory-utilization: 0.4`、`max-model-len: 16384`、`max-num-seqs: 32`；
+- 顺序：**先起 vLLM + 产线，再加载 MinerU**（反过来 vLLM 启动 profiling 会失败）；
+- 显存：VL（vLLM + 产线）约 6.7GB，MinerU 11.4GB，合计约 **18.3GB / 24GB**；
+- MinerU 已加载时跑 VL 1 页：**8.7s 成功**。
 
-### 5.4 结论
+切换步骤：
 
-- UI 代码、VL 1.8 服务、四条路径、195 页、安全加固全部验证通过。
-- 生产切换等待 Aster 网关/租约窗口；当前 08 保持 1.3.0，71 恢复 MinerU。
+1. 19 构建镜像 `paddleocr-ui:1.3.5`，`docker save | ssh docker load` 传到 08；
+2. 08 备份：`.env.bak-2026-12-12-vl18`，镜像备份 tag `paddleocr-ui:1.3.0-backup`；
+3. 08 `.env`：
+   - `OCR_SERVICE_URL=http://192.168.0.71:5562`
+   - `OCR_VL_VERSION=PaddleOCR-VL-1.8-0.9B`
+4. `docker tag paddleocr-ui:1.3.5 paddleocr-ui:latest`；
+5. `cd /opt/webapp/PaddleOCR-ui/docker && docker compose up -d --force-recreate paddleocr-ui`。
+
+切换后验证：
+
+| 项 | 结果 |
+|---|---|
+| `/api/version` | `1.3.5 / PaddleOCR-VL-1.8-0.9B` |
+| VL 任务（4 页，`vl18`） | **completed 5.3s**，3444 字符 |
+| MinerU 任务（1 页，`mineru`） | **completed 20.2s**，6653 字符 |
+
+### 5.4 回滚命令
+
+```bash
+# 08：镜像与 .env 回滚
+docker tag paddleocr-ui:1.3.0-backup paddleocr-ui:latest
+cp -a /opt/webapp/PaddleOCR-ui/.env.bak-2026-12-12-vl18 /opt/webapp/PaddleOCR-ui/.env
+cd /opt/webapp/PaddleOCR-ui/docker && docker compose up -d --force-recreate paddleocr-ui
+
+# 71：停 VL、保留 MinerU
+docker stop paddle-vl18 paddle-vlm-server
+```
+
+### 5.5 结论
+
+- UI 生产（08）已升级到 **1.3.5 / PaddleOCR-VL-1.8**。
+- VL 与 MinerU 在 24GB 卡上共存（约 18.3GB），VL 与 MinerU 任务均正常。
+- 剩余风险：显存余量约 6GB；若 MinerU 与 VL 同时处理超大文件，仍可能紧张，建议后续接入 Aster 租约网关做严格串行。
+

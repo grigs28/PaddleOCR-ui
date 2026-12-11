@@ -4,6 +4,16 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.6] - 2026-12-12
+
+### 变更
+- 08 生产切换到 PaddleOCR-VL 1.8：`OCR_SERVICE_URL=http://192.168.0.71:5562`，`engine_version=PaddleOCR-VL-1.8-0.9B`
+- 71 vLLM 调整为 `gpu-memory-utilization=0.4`、`max-model-len=16384`；先起 VL 再加载 MinerU，两者共存约 18.3GB
+- 生产验证：VL 4 页 5.3s、MinerU 1 页 20.2s
+
+### 文档
+- 记录 08 切换步骤、回滚命令与显存余量
+
 ## [1.3.5] - 2026-12-12
 
 ### 测试
