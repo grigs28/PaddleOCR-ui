@@ -279,7 +279,7 @@ docker start mineru-web
 
 | 项 | 结果 |
 |---|---|
-| `/api/version` | `1.3.5 / PaddleOCR-VL-1.8-0.9B` |
+| `/api/version` | `1.3.7 / PaddleOCR-VL-1.8-0.9B` |
 | VL 任务（4 页，`vl18`） | **completed 5.3s**，3444 字符 |
 | MinerU 任务（1 页，`mineru`） | **completed 20.2s**，6653 字符 |
 
@@ -297,7 +297,7 @@ docker stop paddle-vl18 paddle-vlm-server
 
 ### 5.5 结论
 
-- UI 生产（08）已升级到 **1.3.5 / PaddleOCR-VL-1.8**。
+- UI 生产（08）已升级到 **1.3.7 / PaddleOCR-VL-1.8**（1.3.6/1.3.7 为文档与 NOTICE 同步，功能相同）。
 - VL 与 MinerU 在 24GB 卡上共存（约 18.3GB），VL 与 MinerU 任务均正常。
 - 剩余风险：显存余量约 6GB；若 MinerU 与 VL 同时处理超大文件，仍可能紧张，建议后续接入 Aster 租约网关做严格串行。
 
