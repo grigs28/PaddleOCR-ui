@@ -4,6 +4,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.3] - 2026-12-12
+
+### 新增
+- 71 部署 PaddleOCR-VL 1.8（vLLM 两进程）：1 页 8.7s、64 页 19.2s、195 页 116.1s，195 页全量返回
+- 新增 `ocr_pdf_max_pages` / `ocr_pdf_max_timeout` / `ocr_retry_max_total` 配置
+
+### 修复
+- PDF 页数与 OCR 超时增加绝对上限，防止异常页数把超时放大
+- 重试增加总预算；单次请求超时不重试
+- 管理面板补充上述配置项
+
 ## [1.3.2] - 2026-12-12
 
 ### 变更

@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     # OCR 请求重试（网关等租约/加载时返回 503/504）
     ocr_retry_attempts: int = 3       # 总尝试次数（含首次）
     ocr_retry_backoff: int = 5        # 指数退避基数（秒）
+    ocr_retry_max_total: int = 600    # 整个请求（含重试/退避）的额外预算上限（秒）
+    # PDF 页数与超时上限（防止异常页数把超时放大到不可控）
+    ocr_pdf_max_pages: int = 2000
+    ocr_pdf_max_timeout: int = 10800  # 绝对上限 3 小时
 
     # ACAD DWG 转 PDF 服务配置
     acad_service_url: str = "http://192.168.0.5:5557"

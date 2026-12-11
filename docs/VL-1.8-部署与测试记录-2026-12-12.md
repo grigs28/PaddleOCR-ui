@@ -123,10 +123,106 @@ GET http://192.168.0.71:5562/health
 
 样张测试结果见步骤 3.6（由测试代理追加）。
 
+### 3.6 vLLM 后端
+
+镜像：`ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:paddleocr3.8-nvidia-gpu-vllm0.19.0`（22.8GB）
+
+vLLM 服务：
+
+```bash
+docker run -d --name paddle-vlm-server --gpus all --network host \
+  -v /opt/paddle-vl18/paddlex/official_models/PaddleOCR-VL-1.8:/models/PaddleOCR-VL-1.8:ro \
+  -v /opt/paddle-vl18/vllm_backend_config.yaml:/config/vllm_backend_config.yaml:ro \
+  <vllm镜像> paddleocr genai_server \
+  --model_name PaddleOCR-VL-1.8-0.9B --model_dir /models/PaddleOCR-VL-1.8 \
+  --host 0.0.0.0 --port 8118 --backend vllm \
+  --backend_config /config/vllm_backend_config.yaml
+```
+
+`vllm_backend_config.yaml`：
+
+```yaml
+gpu-memory-utilization: 0.5
+max-num-seqs: 32
+```
+
+产线 API（vLLM 配置，`server_url: http://127.0.0.1:8118/v1`）：
+
+```bash
+docker run -d --name paddle-vl18 --gpus all --network host \
+  -e PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True \
+  -e PADDLE_PDX_MODEL_SOURCE=ModelScope \
+  -v /opt/paddle-vl18/paddlex:/home/paddleocr/.paddlex \
+  -v /opt/paddle-vl18/pipeline_config_vllm.yaml:/config/pipeline_config.yaml:ro \
+  <产线镜像> paddlex --serve --pipeline /config/pipeline_config.yaml \
+  --host 0.0.0.0 --port 5562
+```
+
+实测结果：
+
+| 样张 | 页数 | 精度 | 结果 | 耗时 | 备注 |
+|---|---|---|---|---|---|
+| `01-2024.04公建供暖说明_t3(1)_t3-A1.pdf` | 1 | 普通 | `pages=1`，7396 字符，structured 1 页，images 1 张 | **8.7s** | 对比 native 208.6s |
+| `施工图上传管理操作指南.pdf` | 4 | 普通 | `pages=4`，3444 字符，structured 4 页，images 11 张 | **1.6s** | |
+| `建筑信息模型设计制图标准   加水印.pdf` | 64 | 普通 | `pages=64`，268257 字符，structured 64 页 | **19.2s** | |
+| `招标文件(1).pdf` | 195 | 普通 | **`pages=195`**，253801 字符，structured 195 页，images 5 张 | **116.1s** | **未被 `max_num_input_imgs` 截断** |
+
+GPU 占用：vLLM 服务 + 产线 API 合计约 **11.7GB**（`gpu-memory-utilization: 0.5`）。
+`Serving.extra.max_num_input_imgs: null` 生效，195 页全量返回。
+
+**结论**：vLLM 路线比 native 快约 24 倍（1 页 208.6s → 8.7s），195 页 2 分钟内完成，满足 UI 超时要求。
+
+### 3.7 安全审查修复（1.3.3）
+
+自动安全审查发现两个资源耗尽风险，已修复：
+
+1. **页数/超时无上限**：新增 `ocr_pdf_max_pages=2000`、`ocr_pdf_max_timeout=10800`，
+   `recognize_pdf` 对页数和最终超时都截断。
+2. **重试放大总时长**：新增 `ocr_retry_max_total=600`，整个调用（含重试/退避）有绝对截止时间；
+   单次请求超时不重试；重试次数/退避仍受配置约束。
+
+本地验证：
+
+```text
+PASS clamp: 100000 pages -> timeout=10800s (max)
+PASS retry budget: elapsed=7.0s (<=5+2+eps), error=OCR 服务返回 503: unavailable
+```
+
+
+
 
 ## 步骤 4：UI 端到端
 
-- 待补（由端到端代理追加）。
+### 4.1 native 后端首轮（UI 后端 5560，OCR 指向 71:5562）
+
+| 项 | 结果 |
+|---|---|
+| 任务 | `id=13060` |
+| 文件 | `01-2024.04公建供暖说明_t3(1)_t3-A1.pdf`（1 页） |
+| engine | `vl16` |
+| high_precision | true |
+| 状态 | **completed** |
+| 耗时 | 316s |
+| 页数 | 1 |
+| result | 5545 字符 |
+| result_json | 有内容 |
+
+**结论**：UI 上传 → 任务 → OCR → 结果落库 → 轮询完成，全链路正确；native 高精度 1 页 5 分钟，多页不可接受，切换 vLLM。
+
+### 4.2 vLLM 后端
+
+| 任务 | 文件 | engine | 精度 | 页数 | 状态 | 耗时 | result |
+|---|---|---|---|---|---|---|---|
+| 13062 | `施工图上传管理操作指南.pdf` | `vl18` | 普通 | 4 | completed | **5.2s** | 3444 字符 |
+| 13063 | `01-2024.04公建供暖说明_t3(1)_t3-A1.pdf` | `vl16` | 高精度 | 1 | completed | **10.2s** | 7396 字符 |
+
+**结论**：`vl16` 与 `vl18` 两个引擎键都走通；高精度 1 页 10.2s；4 页 5.2s，结果落库、轮询完成。
+
+### 4.3 安全审查修复后的回归
+
+- 页数截断：100000 页 → `timeout=10800s`（上限）。
+- 重试预算：永久 503、10 次重试、退避 10s、预算 2s → 总耗时 7.0s（`timeout 5s + 预算 2s`）。
+
 
 ## 步骤 5：回滚与收尾
 

@@ -69,27 +69,27 @@
 - [x] 记录 MinerU 运行状态与恢复命令
 - [x] `docker stop mineru-web`（用户已授权测试期间停用）
 - [x] 拉取官方镜像（paddleocr3.8-nvidia-gpu）
-- [x] 启动 native 单进程：`paddlex --serve --pipeline /config/pipeline_config.yaml --port 5562`
+- [x] 启动 native 单进程：1 页 208.6s，太慢
+- [x] 切换到 vLLM 两进程（vllm-server 8118 + 产线 API 5562）
 - [x] 确认 `max_num_input_imgs: null`
 - [x] `GET /health` → 200
-- [x] 1 页 PDF（普通）→ `pages=1`，5545 字符，耗时 208.6s
-- [ ] **native 太慢，改 vLLM 两进程**（vLLM 镜像拉取中）
-- [ ] vLLM 下重跑 1 页 / 4 页 / 64 页 / 195 页 PDF
-- [ ] 高精度参数测试
-- [ ] 记录耗时、页数、显存
-- [ ] 记录到 `docs/VL-1.8-部署与测试记录-2026-12-12.md`
+- [x] vLLM 下 1 页 8.7s / 4 页 1.6s / 64 页 19.2s / 195 页 116.1s，`pages=195` 未截断
+- [x] 高精度 1 页 10.2s（UI 端到端）
+- [x] 记录耗时、页数、显存（vLLM + 产线约 11.7GB）
+- [x] 安全审查修复：页数/超时上限、重试总预算
+- [x] 记录到 `docs/VL-1.8-部署与测试记录-2026-12-12.md`
 - [ ] 审查 + commit + push
 
 **版本**：`1.3.2 → 1.3.3`。
 
 ## 步骤 4：UI 端到端
 
-- [ ] 19 后端 `.env` 指向 71:5562，启动
-- [ ] API 提交图片 / PDF / CAD / Office
-- [ ] 轮询 completed，检查 `result.md` / `result.raw.json` / images
-- [ ] `engine=vl16` 与 `engine=vl18` 各跑一次
+- [x] 19 后端（5560）指向 71:5562
+- [x] PDF（4 页，vl18）completed 5.2s
+- [x] PDF（1 页，vl16，高精度）completed 10.2s
+- [ ] CAD（DWG/DXF）任务
+- [ ] Office（DOCX）任务
 - [ ] 记录到测试记录文档
-- [ ] 修复问题
 - [ ] 审查 + commit + push
 
 **版本**：`1.3.3 → 1.3.4`（按需）。
