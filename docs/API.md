@@ -72,8 +72,8 @@ X-API-Key: ak_xxxxx
 | `file` | File | 是 | 待识别文件 |
 | `task_type` | string | 否 | 任务类型，固定 `ocr` |
 | `output_formats` | string | 否 | JSON 数组，输出格式。默认 `["markdown"]` |
-| `engine` | string | 否 | OCR 引擎。`mineru`（MinerU，默认）/ `vl16`（PaddleOCR-VL-1.6）/ `ppocrv6`（PP-OCRv6）。不传或为空时默认 `mineru`，**向下兼容**——前版本调用的任务将继续正常处理
-| `high_precision` | string | 否 | 高精度模式，默认 `"true"`（10MP VLM 分辨率）。仅 `vl16` 引擎生效，`ppocrv6`/`mineru` 忽略此参数 |
+| `engine` | string | 否 | OCR 引擎。`mineru`（MinerU，默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6`（PP-OCRv6）。不传或为空时默认 `mineru`，**向下兼容**——前版本调用的任务将继续正常处理
+| `high_precision` | string | 否 | 高精度模式，默认 `"true"`（10MP VLM 分辨率）。仅 `vl16`/`vl18` 引擎生效，`ppocrv6`/`mineru` 忽略此参数 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
 
 **支持的文件类型：** pdf, jpg, jpeg, png, bmp, tiff, tif, webp, doc, docx, odt, rtf, xls, xlsx, ods, csv, ppt, pptx, odp, txt, html, htm, dwg, dxf
@@ -86,14 +86,14 @@ X-API-Key: ak_xxxxx
 | `json` | JSON 输出（各引擎结构不同：vl16 含 `structured_pages` 坐标；ppocrv6 含 `rec_texts`/`rec_scores`；mineru 含 `pages`/`markdown`） |
 | `txt` | 纯文本（`ExportService.md_to_txt` 去除 Markdown 标记后输出） |
 | `docx` | DOCX 格式（`ExportService.md_to_docx` 基于 Markdown 转换） |
-| `dwg` | 仅对 **PDF 源文件** 生效，走 CAD 转换（`convert_pdf_to_dwg`），与文字格式互斥。**仅 vl16 引擎支持** |
+| `dwg` | 仅对 **PDF 源文件** 生效，走 CAD 转换（`convert_pdf_to_dwg`），与文字格式互斥。**仅 vl16/vl18 引擎支持** |
 
 **文件大小限制：** 1GB
 
 **请求示例：**
 
 ```bash
-# 默认引擎（VL-1.6，高精度开启）
+# 默认引擎（VL-1.8，高精度开启）
 curl -X POST \
   -H "X-API-Key: ak_xxxxx" \
   -F "file=@/path/to/document.pdf" \
@@ -132,7 +132,7 @@ import requests
 url = "http://192.168.0.8:5553/api/v1/tasks"
 headers = {"X-API-Key": "ak_xxxxx"}
 
-# 默认引擎 VL-1.6
+# 默认引擎 VL-1.8
 with open("document.pdf", "rb") as f:
     resp = requests.post(url, headers=headers, files={
         "file": f,
@@ -174,7 +174,7 @@ with open("report.pdf", "rb") as f:
 | 引擎 | engine 值 | 定位 | 特点 |
 |------|-----------|------|------|
 | MinerU | `mineru`（默认） | VLM 文档解析 | ZIP 全量保留（md + layout.pdf + origin.pdf + json + images） |
-| PaddleOCR-VL-1.6 | `vl16` | VLM 文档解析 | 结构化 Markdown/JSON（表格、标题、公式），可能有幻觉，受 `high_precision` 影响 |
+| PaddleOCR-VL-1.8 | `vl16`（别名 `vl18`） | VLM 文档解析 | 结构化 Markdown/JSON（表格、标题、公式），可能有幻觉，受 `high_precision` 影响 |
 | PP-OCRv6 | `ppocrv6` | 零幻觉文字识别 | 纯文字行 + 坐标，置信度 0.99+，不结构化表格，`high_precision` 无影响 |
 
 **选择建议**：
@@ -258,7 +258,7 @@ X-API-Key: ak_xxxxx
   "result": "# 文档标题\n\n识别出的 Markdown 内容..."
 }
 ```
->`engine` 取值：`vl16`（PaddleOCR-VL-1.6）、`ppocrv6`（PP-OCRv6）、`mineru`（MinerU）
+>`engine` 取值：`vl16`/`vl18`（PaddleOCR-VL-1.8）、`ppocrv6`（PP-OCRv6）、`mineru`（MinerU）
 
 ### 2.4 取消任务
 

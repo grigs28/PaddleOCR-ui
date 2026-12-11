@@ -9,9 +9,9 @@
 
 ## 一、概述
 
-PP-OCRv6 是 PaddleOCR 3.x 的传统 OCR 流水线（检测器 + 识别器），与 PaddleOCR-VL-1.6（VLM）、MinerU（VLM）互补：
+PP-OCRv6 是 PaddleOCR 3.x 的传统 OCR 流水线（检测器 + 识别器），与 PaddleOCR-VL-1.8（VLM）、MinerU（VLM）互补：
 
-| | PaddleOCR-VL-1.6 (vl16) | PP-OCRv6 (ppocrv6) | MinerU (mineru) |
+| | PaddleOCR-VL-1.8 (vl16/vl18) | PP-OCRv6 (ppocrv6) | MinerU (mineru) |
 |---|---|---|---|
 | 架构 | VLM（0.9B）端到端 | 检测 + 识别流水线 | VLM（vlm-engine）端到端 |
 | 输出 | 结构化 Markdown/JSON（表格、标题、公式） | 文字行 + 坐标 + 置信度 | md + layout.pdf + origin.pdf + json + images |
@@ -27,15 +27,15 @@ PP-OCRv6 是 PaddleOCR 3.x 的传统 OCR 流水线（检测器 + 识别器），
 
 | 参数值 | 引擎 | 说明 |
 |--------|------|------|
-| `vl16` | PaddleOCR-VL-1.6 | **默认值**，文档结构化解析，受 `high_precision` 影响 |
+| `vl16` / `vl18` | PaddleOCR-VL-1.8 | 文档结构化解析，受 `high_precision` 影响 |
 | `ppocrv6` | PP-OCRv6 | 零幻觉文字识别，`high_precision` 对其无影响 |
-| `mineru` | MinerU | VLM 文档解析，结果 ZIP 全量保留到 `result_path` |
-| **空 / 不传** | **vl16** | **向下兼容**——前版本没有 `engine` 参数的调用行为不变 |
+| `mineru` | MinerU | **默认值**，VLM 文档解析，结果 ZIP 全量保留到 `result_path` |
+| **空 / 不传** | **mineru** | **向下兼容**——前版本没有 `engine` 参数的调用行为不变 |
 
 **兼容前版本调用**：
 
 ```bash
-# 前版本调用（无 engine 参数）— 仍然有效，默认用 VL-1.6
+# 前版本调用（无 engine 参数）— 仍然有效，默认用 MinerU
 curl -X POST http://host:5553/api/v1/tasks \
   -H "X-API-Key: ak_xxx" \
   -F "file=@doc.pdf" \
@@ -58,13 +58,13 @@ curl -X POST http://host:5553/api/v1/tasks \
 
 **引擎路由逻辑**（`task_engine.py`）：
 - `engine` 为空或不传 → 默认 `mineru`（MinerU），走 `_process_engine_task`
-- `vl16` → 现有 OCR 流水线，受 `high_precision` 影响
+- `vl16` / `vl18` → 现有 OCR 流水线，受 `high_precision` 影响
 - `ppocrv6` / `mineru` → `_process_engine_task` 独立流程（Office/CAD 先转 PDF，含多格式输出），不走 VL 逻辑
 
-**`high_precision` 的影响范围**：仅 `vl16` 引擎生效（切换 `maxPixels` 1.6MP↔10MP）；`ppocrv6` 和 `mineru` 引擎忽略此参数。
+**`high_precision` 的影响范围**：仅 `vl16`/`vl18` 引擎生效（切换 `maxPixels` 1.6MP↔10MP）；`ppocrv6` 和 `mineru` 引擎忽略此参数。
 
 **`output_formats` 多格式输出**：三引擎均支持 `markdown` / `json` / `txt` / `docx` 四种格式。
-- `dwg` 格式仅 **vl16 引擎的 PDF 源文件** 有效（PDF→DWG 转换），与其他格式互斥
+- `dwg` 格式仅 **vl16/vl18 引擎的 PDF 源文件** 有效（PDF→DWG 转换），与其他格式互斥
 - `_process_engine_task`（ppocrv6/mineru）在 2026-06-18 补了多格式输出（`ExportService.md_to_docx / md_to_txt`）
 
 ---
@@ -332,8 +332,8 @@ curl http://192.168.0.71:5561/openapi.json # 接口 schema
 | 引擎 | 字符数 | 平均置信度 | 特点 |
 |------|--------|-----------|------|
 | PP-OCRv6 | 6886（513 行） | **0.991** | 零幻觉，但 CAD 标题被拆成单字 |
-| VL-1.6 (1.6MP) | 7439 | — | 结构化，含表格 |
-| VL-1.6 (10MP) | 5606 | — | 结构化 |
+| VL-1.6（历史实测，1.6MP） | 7439 | — | 结构化，含表格 |
+| VL-1.6（历史实测，10MP） | 5606 | — | 结构化 |
 
 **PP-OCRv6 特点**：
 - ✅ 置信度高、零幻觉、提供精确坐标
@@ -394,7 +394,7 @@ docker run -d --name paddleocr-gpu --restart unless-stopped \
 
 ```
 task_engine._process_task
-├── engine=vl16（默认）      → 现有 VL OCR 流程（ocr_client.recognize_image/pdf）
+├── engine=vl16 / vl18         → 现有 VL OCR 流程（ocr_client.recognize_image/pdf）
 ├── engine=ppocrv6             → _process_engine_task → ocr_client.recognize_ppocrv6()
 │                                 POST 192.168.0.71:5561/ocr  → 文字行+坐标
 └── engine=mineru              → _process_engine_task → mineru_client.process_mineru()
@@ -407,14 +407,14 @@ task_engine._process_task
 |---|------|------|
 | 前端 | `UploadArea.vue` / `upload.js` | 引擎下拉 + `engine` 状态 + `highPrecision` 开关 |
 | 后端路由 | `task_engine.py` | `engine` 参数分流，非 VL 引擎走 `_process_engine_task` |
-| VL-1.6 客户端 | `ocr_client.py` | 现有 `recognize_image/pdf` + 新增 `recognize_ppocrv6` |
+| VL-1.8 客户端 | `ocr_client.py` | 现有 `recognize_image/pdf` + 新增 `recognize_ppocrv6` |
 | MinerU 客户端 | `mineru_client.py` | 新建，异步三步（队列保障→提交→轮询 path→下载 query ZIP） |
 | 配置 | `config.py` | `ppocrv6_service_url` / `mineru_service_url` / `acad_service_url` |
-| 模型 | `task.py` | `engine` 字段（默认 `vl16`）+ `high_precision` 字段 |
+| 模型 | `task.py` | `engine` 字段（默认 `mineru`）+ `high_precision` 字段 |
 
 ### 注意输出差异
 
-- **VL-1.6**：结构化 Markdown/HTML（含表格、标题层级），可能有幻觉
+- **VL-1.8**：结构化 Markdown/HTML（含表格、标题层级），可能有幻觉
 - **PP-OCRv6**：纯文字行 + 坐标（`rec_texts` + `dt_polys`），**不生成表格 Markdown**，零幻觉
 - **MinerU**：ZIP 全量保留（md + layout.pdf + origin.pdf + json + images），前端读取 `result.md`
 

@@ -87,7 +87,7 @@ async def convert_to_markdown(
     file_path, upload_dir, size = await _save_upload(file)
 
     if ext == "pdf":
-        engine = engine if engine in ("mineru", "vl16", "ppocrv6") else "mineru"
+        engine = engine if engine in ("mineru", "vl16", "vl18", "ppocrv6") else "mineru"
         try:
             async with async_session() as session:
                 task = Task(

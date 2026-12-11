@@ -16,8 +16,13 @@ class Settings(BaseSettings):
             f"@{self.db_host}:{self.db_port}/{self.db_name}"
         )
 
-    # OCR 服务配置 (HPS 产线服务)
+    # OCR 服务配置 (PaddleOCR-VL 产线服务)
     ocr_service_url: str = "http://localhost:5564"
+    # PaddleOCR-VL 引擎版本标识（/api/version 展示；升级时只改这里）
+    ocr_vl_version: str = "PaddleOCR-VL-1.8-0.9B"
+    # OCR 请求重试（网关等租约/加载时返回 503/504）
+    ocr_retry_attempts: int = 3       # 总尝试次数（含首次）
+    ocr_retry_backoff: int = 5        # 指数退避基数（秒）
 
     # ACAD DWG 转 PDF 服务配置
     acad_service_url: str = "http://192.168.0.5:5557"

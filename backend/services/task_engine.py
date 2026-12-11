@@ -30,6 +30,18 @@ from backend.utils.file_utils import (
 logger = logging.getLogger(__name__)
 
 
+async def _count_pdf_pages(path: str) -> int:
+    """读取 PDF 实际页数（用于 OCR 超时估算）；失败返回 0（调用方回退按 50 页估算）。"""
+    def _read() -> int:
+        try:
+            import pypdf
+            return len(pypdf.PdfReader(path).pages)
+        except Exception:
+            return 0
+
+    return await asyncio.to_thread(_read)
+
+
 class TaskEngine:
     """异步任务引擎 — 优先级队列 + Semaphore 并发控制
 
@@ -225,7 +237,11 @@ class TaskEngine:
                             # 标记阶段1完成
                             await self._push_progress(task_id, task.user_id, 50, phase="ocr")
                             if pdf_path:
-                                ocr_result = await ocr_client.recognize_pdf(pdf_path, high_precision=high_precision)
+                                ocr_result = await ocr_client.recognize_pdf(
+                                    pdf_path,
+                                    num_pages=await _count_pdf_pages(pdf_path),
+                                    high_precision=high_precision,
+                                )
 
                         # LibreOffice 不可用或转换失败，直接提取文本
                         if ocr_result is None:
@@ -275,7 +291,11 @@ class TaskEngine:
                             all_md, total_pages, all_images, all_structured = [], 0, {}, []
                             for pi, pdf_p in enumerate(pdf_paths):
                                 logger.info(f"任务 {task_id} OCR PDF [{pi+1}/{len(pdf_paths)}]: {os.path.basename(pdf_p)}")
-                                r = await ocr_client.recognize_pdf(pdf_p, high_precision=high_precision)
+                                r = await ocr_client.recognize_pdf(
+                                    pdf_p,
+                                    num_pages=await _count_pdf_pages(pdf_p),
+                                    high_precision=high_precision,
+                                )
                                 if r["markdown"]:
                                     all_md.append(r["markdown"])
                                 total_pages += r.get("pages", 1)
@@ -349,7 +369,11 @@ class TaskEngine:
                                 pass
                             return
                         else:
-                            ocr_result = await ocr_client.recognize_pdf(file_path, high_precision=high_precision)
+                            ocr_result = await ocr_client.recognize_pdf(
+                                file_path,
+                                num_pages=await _count_pdf_pages(file_path),
+                                high_precision=high_precision,
+                            )
                     else:
                         await self._update_status(task_id, "failed", error=f"不支持的文件类型: {filename}")
                         return

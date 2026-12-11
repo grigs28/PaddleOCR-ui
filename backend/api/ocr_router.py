@@ -145,7 +145,7 @@ async def create_task(
             priority=priority,
             merge_pdf=1 if merge_pdf.lower() == 'true' else 0,
             high_precision=1 if high_precision.lower() == 'true' else 0,
-            engine=engine if engine in ('mineru', 'vl16', 'ppocrv6') else 'mineru',
+            engine=engine if engine in ('mineru', 'vl16', 'vl18', 'ppocrv6') else 'mineru',
         )
         session.add(task)
         await session.commit()

@@ -158,8 +158,8 @@ def _latest_version() -> str:
 
 @app.get("/api/version")
 async def get_version():
-    """返回 UI 版本（自动读取 CHANGELOG.md 最新条目）和 PaddleOCR 引擎版本（硬编码，以 vlm-server 实际模型为准）"""
-    return {"ui_version": _latest_version(), "engine_version": "PaddleOCR-VL-1.6-0.9B"}
+    """返回 UI 版本（自动读取 CHANGELOG.md 最新条目）和 PaddleOCR 引擎版本（可在管理面板/`.env` 配置）"""
+    return {"ui_version": _latest_version(), "engine_version": get_settings().ocr_vl_version}
 
 
 @app.get("/api/changelog")

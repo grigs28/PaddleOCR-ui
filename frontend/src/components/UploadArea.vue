@@ -56,7 +56,7 @@
       <div style="display: flex; align-items: center; gap: 6px;">
         <span style="font-size: 12px; color: #909399;">引擎</span>
         <el-select v-model="uploadStore.engine" size="small" style="width: 150px;">
-          <el-option label="PaddleOCR-VL 1.6" value="vl16" />
+          <el-option label="PaddleOCR-VL 1.8" value="vl16" />
           <el-option label="PP-OCRv6" value="ppocrv6" />
           <el-option label="MinerU" value="mineru" />
         </el-select>

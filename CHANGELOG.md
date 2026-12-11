@@ -4,6 +4,19 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.2] - 2026-12-12
+
+### 变更
+- `vl16` 引擎升级为 PaddleOCR-VL 1.8（PaddleX Serving，兼容 HPS `/layout-parsing`）；新增 `vl18` 别名，历史 `vl16` 调用不受影响
+- `/api/version` 的 `engine_version` 改为读取 `ocr_vl_version` 配置（默认 `PaddleOCR-VL-1.8-0.9B`）
+- `OCRClient` 每次请求读取 `ocr_service_url`，管理面板改地址后无需重启
+- OCR 请求对 503/504 指数退避重试（`ocr_retry_attempts` / `ocr_retry_backoff`）
+- PDF 任务使用 pypdf 实际页数计算 `recognize_pdf` 超时，195 页不再按 50 页估算
+- 管理面板新增 PP-OCRv6 地址、VL 版本标识、OCR 重试参数
+
+### 修复
+- 文档中「默认引擎 vl16」与代码默认 `mineru` 不一致
+
 ## [1.3.1] - 2026-12-12
 
 ### 新增

@@ -66,13 +66,15 @@
 
 ## 步骤 3：71 部署 VL-1.8
 
-- [ ] 记录 MinerU 运行状态与恢复命令
-- [ ] `docker stop mineru-web`（用户已授权测试期间停用）
-- [ ] 拉取官方镜像（paddleocr3.8-nvidia-gpu）
-- [ ] 启动 `paddlex --serve --pipeline PaddleOCR-VL-1.8 --host 0.0.0.0 --port 5562`
-- [ ] 确认 `max_num_input_imgs: null`
-- [ ] `GET /health`
-- [ ] 测试单图 / 1 页 / 20 页 / 195 页 PDF
+- [x] 记录 MinerU 运行状态与恢复命令
+- [x] `docker stop mineru-web`（用户已授权测试期间停用）
+- [x] 拉取官方镜像（paddleocr3.8-nvidia-gpu）
+- [x] 启动 native 单进程：`paddlex --serve --pipeline /config/pipeline_config.yaml --port 5562`
+- [x] 确认 `max_num_input_imgs: null`
+- [x] `GET /health` → 200
+- [x] 1 页 PDF（普通）→ `pages=1`，5545 字符，耗时 208.6s
+- [ ] **native 太慢，改 vLLM 两进程**（vLLM 镜像拉取中）
+- [ ] vLLM 下重跑 1 页 / 4 页 / 64 页 / 195 页 PDF
 - [ ] 高精度参数测试
 - [ ] 记录耗时、页数、显存
 - [ ] 记录到 `docs/VL-1.8-部署与测试记录-2026-12-12.md`

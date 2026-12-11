@@ -47,8 +47,8 @@ Content-Type: multipart/form-data
 | `file` | file | 是 | 待识别文件，最大 1GB |
 | `task_type` | string | 否 | 固定 `ocr` |
 | `output_formats` | string(JSON) | 否 | 输出格式数组，默认 `["markdown"]` |
-| `engine` | string | 否 | `mineru`（默认）/ `vl16` / `ppocrv6` |
-| `high_precision` | string | 否 | `"true"` / `"false"`，仅 `vl16` 生效 |
+| `engine` | string | 否 | `mineru`（默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6` |
+| `high_precision` | string | 否 | `"true"` / `"false"`，仅 `vl16`/`vl18` 生效 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
 
 支持的输出格式：`markdown`、`json`、`txt`、`docx`、`dwg`。
@@ -82,7 +82,7 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
 DWG/DXF 会先经 ACADxPDF 服务转 **PDF + DXF**：
 
 - PDF 走识别引擎
-- DXF 文字直接提取（vl16 路径），无需 OCR
+- DXF 文字直接提取（vl16/vl18 路径），无需 OCR
 
 ### DWG → PDF + OCR（Markdown / JSON）
 
@@ -127,7 +127,7 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
 
 - `merge_pdf=true` 合并 DWG 多页 PDF；默认 `false`（按图框分页）
 - 结果 ZIP 包含转换后的 PDF、DXF 和 Markdown/JSON 等结果文件
-- DXF 文字直接提取在 `vl16` 路径生效；`mineru`/`ppocrv6` 会把转换后的 PDF 送对应引擎
+- DXF 文字直接提取在 `vl16`/`vl18` 路径生效；`mineru`/`ppocrv6` 会把转换后的 PDF 送对应引擎
 - ACADxPDF 不可用时回退本地 `cad2x`（仅单页 PDF）
 
 ## 3. PDF → DOCX 分流规则
@@ -162,7 +162,7 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
 
 ### 图片型 PDF（现有 OCR 链路）
 
-- 由所选引擎（`mineru` / `vl16` / `ppocrv6`）解析
+- 由所选引擎（`mineru` / `vl16` / `vl18` / `ppocrv6`）解析
 - 结果先写入 `result.md`，再按需导出 `docx`
 - DOCX 是 OCR 文字重建，不保留原版式
 
@@ -266,7 +266,7 @@ DELETE /api/v1/tasks/{task_id}
 | 表单字段 | 必填 | 说明 |
 |---|---|---|
 | `file` | 是 | `.docx` / `.doc` / `.pdf` |
-| `engine` | 否 | 仅 PDF 生效：`mineru`（默认）/ `vl16` / `ppocrv6` |
+| `engine` | 否 | 仅 PDF 生效：`mineru`（默认）/ `vl16` / `vl18` / `ppocrv6` |
 
 **DOCX / DOC：同步返回 Markdown**
 
@@ -402,6 +402,6 @@ GET /api/version
 ```json
 {
   "ui_version": "1.3.0",
-  "engine_version": "PaddleOCR-VL-1.6-0.9B"
+  "engine_version": "PaddleOCR-VL-1.8-0.9B"
 }
 ```

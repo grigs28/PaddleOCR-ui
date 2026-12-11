@@ -10,13 +10,17 @@ logger = logging.getLogger(__name__)
 
 
 class OCRClient:
-    """PaddleOCR-VL HPS 产线服务客户端"""
+    """PaddleOCR-VL 产线服务客户端（1.8 / PaddleX Serving，兼容 HPS `/layout-parsing`）"""
 
-    def __init__(self):
-        settings = get_settings()
-        self.base_url = settings.ocr_service_url
+    @property
+    def base_url(self) -> str:
+        # 每次读取 settings：管理面板改地址后无需重建单例
+        return get_settings().ocr_service_url
+
+    @property
+    def _b64_chunk(self) -> int:
         # base64 分片读取大小：必须是 3 的倍数，保证编码拼接无 padding
-        self._b64_chunk = (settings.chunk_size // 3) * 3
+        return (get_settings().chunk_size // 3) * 3
 
     def _encode_file_b64(self, file_path: str) -> str:
         """分片读取文件并 base64 编码，避免一次性加载到内存"""
@@ -64,17 +68,46 @@ class OCRClient:
             },
         }
         if skip_image:
+            # HPS 专用字段；PaddleOCR 1.8 官方 /layout-parsing 不识别（当前无调用方）
             payload["skipImage"] = True
-        async with aiohttp.ClientSession() as client:
-            async with client.post(
-                f"{self.base_url}/layout-parsing",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
-                return await resp.json()
+        attempts = max(1, settings.ocr_retry_attempts)
+        backoff = max(1, settings.ocr_retry_backoff)
+        last_error = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with aiohttp.ClientSession() as client:
+                    async with client.post(
+                        f"{self.base_url}/layout-parsing",
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        if resp.status == 200:
+                            return await resp.json()
+                        text = await resp.text()
+                        # 503/504：网关等租约、加载引擎或暂不可达 → 退避重试
+                        if resp.status in (503, 504) and attempt < attempts:
+                            delay = backoff * (2 ** (attempt - 1))
+                            logger.warning(
+                                "OCR 服务返回 %s（第 %s/%s 次），%ss 后重试: %s",
+                                resp.status, attempt, attempts, delay, text[:200],
+                            )
+                            last_error = Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
+                            await asyncio.sleep(delay)
+                            continue
+                        raise Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
+            except aiohttp.ClientError as exc:
+                # 连接失败/中断：同样按退避重试
+                last_error = exc
+                if attempt < attempts:
+                    delay = backoff * (2 ** (attempt - 1))
+                    logger.warning(
+                        "OCR 服务连接失败（第 %s/%s 次），%ss 后重试: %s",
+                        attempt, attempts, delay, exc,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise Exception(f"OCR 服务连接失败: {exc}") from exc
+        raise last_error or Exception("OCR 服务调用失败")
 
     async def recognize_image(self, image_path: str, high_precision: bool = False) -> dict:
         """

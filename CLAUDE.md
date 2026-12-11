@@ -42,7 +42,7 @@ bash start.sh
 | 后端 | FastAPI (Python 3.12+) — `backend/main.py` |
 | 数据库 | PostgreSQL / openGauss-lite，SQLAlchemy 2.0 async + asyncpg |
 | 前端 | Vue 3 + Element Plus + Pinia + Vue Router + Vite — `frontend/` |
-| OCR 引擎 | 三选一：MinerU（默认）/ PaddleOCR-VL-1.6 HPS / PP-OCRv6 |
+| OCR 引擎 | 三选一：MinerU（默认）/ PaddleOCR-VL-1.8（PaddleX Serving，兼容 HPS `/layout-parsing`）/ PP-OCRv6 |
 | CAD 转换 | ACADxPDF 服务（异步轮询）→ PDF + DXF；本地 `bin/cad2x` 回退 |
 | DXF 文字 | ezdxf 直接提取文字实体（不走 OCR） |
 | 文档转换 | LibreOffice headless → PDF；无 LO 时 docx/xlsx 降级 Python 提取 |
@@ -57,7 +57,7 @@ bash start.sh
 - 一个 `_worker` 循环出队后 `asyncio.create_task` 立即派发，真正的并发上限由三个 `asyncio.Semaphore` 控制：`image_semaphore`、`pdf_semaphore`、`acad_semaphore`。CAD 任务和「PDF→DWG 纯转换」都走 ACAD 信号量。
 - 启动时 `_recover_stuck_tasks()` 把数据库中 `pending/queued/processing` 的任务重新入队。
 - 两条处理路径：
-  - `_process_task()` — `vl16`（PaddleOCR-VL）流程，含 Office/CAD 转 PDF、DXF 提取、图片提取、多格式导出。
+  - `_process_task()` — `vl16`/`vl18`（PaddleOCR-VL-1.8）流程，含 Office/CAD 转 PDF、DXF 提取、图片提取、多格式导出。
   - `_process_engine_task()` — `mineru` / `ppocrv6` 流程，先把 Office/CAD 转成 PDF，再交给对应引擎。
 - `priority == 1` 的任务（API Key 提交、且非管理员）完成后延迟 30 秒自动删除结果目录、上传目录和数据库记录；管理员 API 任务（priority=2）不清理。
 - 单例 `task_engine` 在 `main.py` lifespan 中 `start()`/`stop()`。
@@ -83,10 +83,10 @@ bash start.sh
 | engine | 客户端 | 说明 |
 |--------|--------|------|
 | `mineru` | `services/mineru_client.py` | 异步三步：确保队列 running → `upload_with_progress` → 轮询 `/api/task/{id}` → 下载 ZIP 全量解压到结果目录。连续 10 次轮询 404 立即判定服务端任务丢失。原生进度映射到任务进度 10%~90%。 |
-| `vl16` | `services/ocr_client.py` | 调 HPS `/layout-parsing`，`fileType=0`(PDF)/`1`(图片)，分片 base64。受 `high_precision` 影响。 |
+| `vl16` / `vl18` | `services/ocr_client.py` | 调 PaddleOCR-VL `/layout-parsing`（兼容 HPS），`fileType=0`(PDF)/`1`(图片)，分片 base64。受 `high_precision` 影响。`vl18` 是 `vl16` 的别名，走同一流程。 |
 | `ppocrv6` | `services/ocr_client.recognize_ppocrv6()` | 零幻觉文字行，结果坐标另存 `ppocrv6_data.json` 供前端文字层渲染。 |
 
-`high_precision`（默认开启，任务级）**只对 `vl16` 生效**：`maxPixels` 从 `ocr_vlm_max_pixels`（~1.6MP）切到 `ocr_vlm_max_pixels_high`（~10MP），表格区域同步放大，耗时约 +50%。仅适用于 CAD 图纸、密集小字表格。
+`high_precision`（默认开启，任务级）**只对 `vl16`/`vl18` 生效**：`maxPixels` 从 `ocr_vlm_max_pixels`（~1.6MP）切到 `ocr_vlm_max_pixels_high`（~10MP），表格区域同步放大，耗时约 +50%。仅适用于 CAD 图纸、密集小字表格。
 
 ### PDF→DOCX 分流
 
@@ -183,7 +183,7 @@ bash start.sh
 
 | 服务 | 配置项 | 默认地址 |
 |------|--------|----------|
-| PaddleOCR-VL HPS | `OCR_SERVICE_URL` | `http://localhost:5564` |
+| PaddleOCR-VL（1.8） | `OCR_SERVICE_URL` | `http://localhost:5564` |
 | ACADxPDF（DWG↔PDF/DXF） | `ACAD_SERVICE_URL` / `ACAD_SERVICE_APIKEY` | `http://192.168.0.5:5557` |
 | PP-OCRv6 | `PPOCRV6_SERVICE_URL` | `http://192.168.0.71:5561` |
 | MinerU | `MINERU_SERVICE_URL` | `http://192.168.0.71:5555` |

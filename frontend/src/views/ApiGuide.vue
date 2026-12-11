@@ -184,8 +184,8 @@ curl -L "${BASE}/api/v1/files/123/download?format=docx" \\
 const taskFields = [
   { field: 'file', desc: '待识别文件：pdf / 图片 / docx / doc / dwg / dxf 等' },
   { field: 'output_formats', desc: 'JSON 数组：markdown / json / txt / docx / dwg' },
-  { field: 'engine', desc: 'mineru（默认）/ vl16 / ppocrv6' },
-  { field: 'high_precision', desc: '仅 vl16 生效，默认 true' },
+  { field: 'engine', desc: 'mineru（默认）/ vl16（别名 vl18）/ ppocrv6' },
+  { field: 'high_precision', desc: '仅 vl16/vl18 生效，默认 true' },
   { field: 'merge_pdf', desc: 'DWG→PDF 多页合并，默认 false' },
 ]
 
