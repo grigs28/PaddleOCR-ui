@@ -12,6 +12,17 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _normalize_token_path_text(value: str) -> str | None:
+    """把空串/纯空白以及 "."、"./"（含首尾空白）归一为未配置。"""
+
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if stripped.rstrip("/") == ".":
+        return None
+    return stripped
+
+
 class ControllerSettings(BaseSettings):
     """域控制器配置。
 
@@ -38,8 +49,8 @@ class ControllerSettings(BaseSettings):
     lease_wait_chunk_s: int = Field(default=600, gt=0)
     renew_at_ratio: float = Field(default=0.33, gt=0, lt=1)
 
-    # idle/warmup/drain 允许显式设为 0；负值一律拒绝。
-    idle_grace_s: int = Field(default=5, ge=0)
+    # 用户明确：空闲宽限最多 5 秒，且不能为 0/负数。
+    idle_grace_s: int = Field(default=5, ge=1, le=5)
     # 0 或负值会让所有活动立即 stale，可能误清长任务，必须 > 0。
     activity_stale_s: int = Field(default=14400, gt=0)
     # 恢复静默期保护重启后的长请求，0 会关闭该保护，必须 > 0。
@@ -62,11 +73,11 @@ class ControllerSettings(BaseSettings):
         if value is None:
             return None
         if isinstance(value, str):
-            stripped = value.strip()
-            return stripped or None
+            return _normalize_token_path_text(value)
         if isinstance(value, Path):
             # Path("") 等价于 Path(".")，同样不是有效的 token 文件。
-            return value if str(value).strip() not in ("", ".") else None
+            normalized = _normalize_token_path_text(str(value))
+            return Path(normalized) if normalized is not None else None
         return value
 
     @model_validator(mode="after")

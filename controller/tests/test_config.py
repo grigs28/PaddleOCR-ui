@@ -119,8 +119,8 @@ class TokenFileNormalizationTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             return ControllerSettings.from_env()
 
-    def test_empty_and_whitespace_token_paths_are_unset(self):
-        for value in ("", "   ", "\t", "\n", " \t\n "):
+    def test_empty_whitespace_and_dot_token_paths_are_unset(self):
+        for value in ("", "   ", "\t", "\n", " \t\n ", ".", "./", " . ", " ./ "):
             with self.subTest(value=repr(value)):
                 settings = self._settings(value)
 
@@ -162,7 +162,8 @@ class NumericBoundsTest(unittest.TestCase):
             "recovery_grace_s": ("0", "-1"),
             "vl_start_timeout_s": ("0", "-1"),
             "v6_start_timeout_s": ("0", "-1"),
-            "idle_grace_s": ("-1",),
+            # 用户明确 IDLE_GRACE_S 最多 5 秒，且不能为 0/负数。
+            "idle_grace_s": ("0", "-1", "6"),
             "warmup_hold_s": ("-1",),
             "shutdown_drain_timeout_s": ("-1",),
             "gpu_free_mb_threshold": ("-1",),
@@ -174,16 +175,25 @@ class NumericBoundsTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self._settings(**{field: value})
 
-    def test_zero_is_allowed_for_explicit_non_draining_controls(self):
+    def test_zero_is_allowed_for_non_idle_controls(self):
         settings = self._settings(
-            idle_grace_s="0",
             warmup_hold_s="0",
             shutdown_drain_timeout_s="0",
         )
 
-        self.assertEqual(settings.idle_grace_s, 0)
         self.assertEqual(settings.warmup_hold_s, 0)
         self.assertEqual(settings.shutdown_drain_timeout_s, 0)
+
+    def test_idle_grace_must_be_between_one_and_five(self):
+        for value in ("1", "5"):
+            with self.subTest(value=value):
+                settings = self._settings(idle_grace_s=value)
+                self.assertEqual(settings.idle_grace_s, int(value))
+
+        for value in ("0", "-1", "6", "100"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._settings(idle_grace_s=value)
 
     def test_renew_at_ratio_must_be_strictly_between_zero_and_one(self):
         for value in ("0", "0.0", "1", "1.0", "-0.1", "1.5", "2"):
@@ -252,7 +262,7 @@ class IndependentEnvTest(unittest.TestCase):
     def test_prefixed_env_overrides_defaults(self):
         env = {
             "PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7999",
-            "PADDLEOCR_CTRL_IDLE_GRACE_S": "7",
+            "PADDLEOCR_CTRL_IDLE_GRACE_S": "3",
             "PADDLEOCR_CTRL_ACTIVITY_STALE_S": "12000",
             "PADDLEOCR_CTRL_GPU_FREE_MB_THRESHOLD": "2048",
             "PADDLEOCR_CTRL_RECOVERY_GRACE_S": "30",
@@ -264,7 +274,7 @@ class IndependentEnvTest(unittest.TestCase):
             settings = ControllerSettings.from_env()
 
         self.assertEqual(settings.control_listen, "127.0.0.1:7999")
-        self.assertEqual(settings.idle_grace_s, 7)
+        self.assertEqual(settings.idle_grace_s, 3)
         self.assertEqual(settings.activity_stale_s, 12000)
         self.assertEqual(settings.gpu_free_mb_threshold, 2048)
         self.assertEqual(settings.recovery_grace_s, 30)
