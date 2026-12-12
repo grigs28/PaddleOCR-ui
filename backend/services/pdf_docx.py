@@ -162,12 +162,33 @@ def docx_to_text(docx_path: str, max_chars: int = 200_000) -> str:
         return ""
 
 
+def should_use_pdf_docx_direct(
+    *,
+    is_pdf: bool,
+    output_formats: list[str],
+    direct_enabled: bool,
+    force_ocr: bool,
+) -> bool:
+    """判断前置 PDF→DOCX 是否走 exactdoc 直转。
+
+    只有“PDF、恰好只请求 DOCX、直转已开启、未强制 OCR”四条同时成立时
+    才允许直转；其余情况交给 OCR 引擎生成 Markdown 再导出 DOCX。
+    """
+    return (
+        is_pdf
+        and list(output_formats) == ["docx"]
+        and direct_enabled
+        and not force_ocr
+    )
+
+
 async def generate_docx(
     pdf_path: str,
     out_path: str,
     md_text: str,
     *,
     enabled: bool = True,
+    force_ocr: bool = False,
     min_chars: int = 50,
     refine_rounds: int = 3,
     max_pages: Optional[int] = None,
@@ -175,13 +196,13 @@ async def generate_docx(
 ) -> str:
     """生成 DOCX，返回实际使用的路径：``exactdoc`` 或 ``markdown``。
 
-    仅当 enabled=True 且 PDF 有文本层时尝试 exactdoc；其余情况（图片型
-    PDF、exactdoc 未安装、超时、页数超限、转换失败）回退到原有的
-    Markdown → DOCX，保证任务仍然完成。
+    仅当 enabled=True、force_ocr=False 且 PDF 有文本层时尝试 exactdoc；
+    其余情况（强制 OCR、图片型 PDF、exactdoc 未安装、超时、页数超限、
+    转换失败）回退到原有的 Markdown → DOCX，保证任务仍然完成。
     """
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    if enabled and await try_exactdoc(
+    if enabled and not force_ocr and await try_exactdoc(
         pdf_path,
         out_path,
         min_chars=min_chars,
