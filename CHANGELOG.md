@@ -4,6 +4,20 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.3] - 2026-12-12
+
+### 新增
+- 非 PDF 多页任务也可通过右栏上一页/下一页和页码指示翻页，首末页按钮正确禁用
+- 完成 300 页合成长文档与权限/路由回归，保持单 PDF canvas、当前页结果 DOM 和 JSON 惰性加载
+- API 指南补充 `force_ocr` 字段，项目文档更新预览组件分工
+
+### 修复
+- PP-OCRv6 下一页按钮按 `pageTotal` 正确禁用；JSON 缺页文案明确为当前页无结果
+- Markdown 复制增加 HTTP 下 `execCommand` 回退，PDF cleanup Promise rejection 安全忽略
+
+### 测试
+- 前端 50 项、后端 8 项、浏览器 31+29 项回归通过；包含真实坐标样本与非 PDF 翻页验证
+
 ## [1.5.2] - 2026-12-12
 
 ### 新增

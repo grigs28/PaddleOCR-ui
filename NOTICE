@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.2
+PaddleOCR Web UI v1.5.3
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -66,3 +66,5 @@ Copyright (c) 2026 grigs28
            中右等宽；补充 cMap/standard_fonts/wasm 及异常页资源限制。
 2026-12-12  v1.5.2 实现 PDF 与 Markdown/JSON 双向联动，新增 DOMPurify
            HTML 消毒和 JSON 大图片字段投影；外部 API 不变。
+2026-12-12  v1.5.3 补齐非 PDF 多页翻页、长文档与权限回归，完善 API
+           指南和预览组件文档；外部 API 不变。
