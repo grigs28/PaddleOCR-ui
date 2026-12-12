@@ -74,8 +74,54 @@ html, body, #app {
   border-radius: var(--ocr-radius-control);
 }
 
+/* Element Plus 在 .el-checkbox 上定义该变量，需在更近的作用域覆盖为 3px */
+.ocr-workbench .el-checkbox {
+  --el-checkbox-border-radius: 3px;
+}
+
 .ocr-workbench .el-button {
   box-shadow: none;
+}
+
+/* Teleport 到 body 的浮层沿用工作台青绿：引擎下拉、批操作菜单、确认框 */
+.ocr-select-popper,
+.ocr-dropdown-popper,
+.ocr-message-box {
+  --el-color-primary: var(--ocr-accent);
+  --el-color-primary-light-3: #569da0;
+  --el-color-primary-light-5: #86b9bb;
+  --el-color-primary-light-7: #b6d5d6;
+  --el-color-primary-light-8: #cee3e4;
+  --el-color-primary-light-9: #e6f1f1;
+  --el-color-primary-dark-2: var(--ocr-accent-strong);
+  --el-border-radius-base: var(--ocr-radius-control);
+}
+
+.ocr-select-popper .el-select-dropdown__item.is-hovering,
+.ocr-select-popper .el-select-dropdown__item:hover {
+  color: var(--ocr-accent-strong);
+  background: var(--ocr-accent-soft);
+}
+
+.ocr-select-popper .el-select-dropdown__item.is-selected {
+  color: var(--ocr-accent);
+  background: var(--ocr-accent-soft);
+  font-weight: 600;
+}
+
+.ocr-dropdown-popper .el-dropdown-menu__item:not(.is-disabled):focus,
+.ocr-dropdown-popper .el-dropdown-menu__item:not(.is-disabled):hover {
+  color: var(--ocr-accent);
+  background-color: var(--ocr-accent-soft);
+}
+
+.ocr-message-box .el-button--primary {
+  --el-button-bg-color: var(--ocr-accent);
+  --el-button-border-color: var(--ocr-accent);
+  --el-button-hover-bg-color: var(--ocr-accent-strong);
+  --el-button-hover-border-color: var(--ocr-accent-strong);
+  --el-button-active-bg-color: #084a4d;
+  --el-button-active-border-color: #084a4d;
 }
 
 .ocr-pane {

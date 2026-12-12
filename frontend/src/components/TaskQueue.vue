@@ -14,7 +14,7 @@
             <el-icon><Download /></el-icon>
           </button>
         </el-tooltip>
-        <el-dropdown trigger="click" @command="handleBatchCommand">
+        <el-dropdown trigger="click" popper-class="ocr-dropdown-popper" @command="handleBatchCommand">
           <button type="button" class="ocr-queue-action" title="更多批量操作">
             <el-icon><MoreFilled /></el-icon>
           </button>
@@ -118,7 +118,7 @@ const toggleSelectAll = () => {
 }
 
 const deleteOne = async (id) => {
-  await ElMessageBox.confirm('确认删除？', '提示', { type: 'warning' })
+  await ElMessageBox.confirm('确认删除？', '提示', { type: 'warning', customClass: 'ocr-message-box' })
   try {
     await axios.delete(`/api/v1/files/${id}`)
   } catch {}
@@ -128,7 +128,7 @@ const deleteOne = async (id) => {
 }
 
 const batchDelete = async () => {
-  await ElMessageBox.confirm(`确认删除 ${selectedIds.value.length} 个任务？`, '批量删除', { type: 'warning' })
+  await ElMessageBox.confirm(`确认删除 ${selectedIds.value.length} 个任务？`, '批量删除', { type: 'warning', customClass: 'ocr-message-box' })
   for (const id of selectedIds.value) {
     try { await axios.delete(`/api/v1/files/${id}`) } catch {}
     taskStore.removeTask(id)

@@ -49,54 +49,55 @@
       </div>
     </section>
 
-    <!-- 识别设置 -->
-    <section class="ocr-upload-section">
-      <div class="ocr-section-head">
-        <span>识别设置</span>
+    <!-- 识别设置（默认折叠，避免窄栏把主操作与文件列表推出视口） -->
+    <section class="ocr-upload-section ocr-settings-section">
+      <button type="button" class="ocr-settings-toggle"
+        :aria-expanded="settingsOpen ? 'true' : 'false'"
+        aria-controls="ocr-recognition-settings"
+        @click="settingsOpen = !settingsOpen">
+        <span class="ocr-section-title">识别设置</span>
+        <span class="ocr-settings-summary">{{ settingsSummary }}</span>
+        <el-icon class="ocr-settings-caret">
+          <ArrowUp v-if="settingsOpen" />
+          <ArrowDown v-else />
+        </el-icon>
+      </button>
+      <div v-show="settingsOpen" id="ocr-recognition-settings" class="ocr-settings-body">
+        <label class="ocr-field">
+          <span class="ocr-field-label">引擎</span>
+          <el-select v-model="uploadStore.engine" size="small" class="ocr-engine-select"
+            popper-class="ocr-select-popper">
+            <el-option label="PaddleOCR-VL 1.8" value="vl16" />
+            <el-option label="PP-OCRv6" value="ppocrv6" />
+            <el-option label="MinerU" value="mineru" />
+          </el-select>
+        </label>
+        <el-tooltip
+          content="适用于 AutoCAD 图纸、密集小字表格等场景，VLM 输入分辨率提升至 ~10MP，识别更清晰但耗时增加约 50%。仅 PaddleOCR-VL 引擎生效。"
+          placement="top">
+          <div class="ocr-switch-row">
+            <div class="ocr-switch-text">
+              <span class="ocr-switch-title">高精度</span>
+              <span class="ocr-switch-desc">仅 VL 引擎 · CAD / 密集小字</span>
+            </div>
+            <el-switch v-model="uploadStore.highPrecision" size="small" />
+          </div>
+        </el-tooltip>
+        <el-tooltip :content="forceOcrTip" placement="top">
+          <div class="ocr-switch-row" :class="{ 'is-disabled': !uploadStore.hasPdfFiles }">
+            <div class="ocr-switch-text">
+              <span class="ocr-switch-title">强制 OCR</span>
+              <span class="ocr-switch-desc">{{ forceOcrDesc }}</span>
+            </div>
+            <el-switch v-model="uploadStore.forceOcr" size="small" :disabled="!uploadStore.hasPdfFiles" />
+          </div>
+        </el-tooltip>
       </div>
-      <label class="ocr-field">
-        <span class="ocr-field-label">引擎</span>
-        <el-select v-model="uploadStore.engine" size="small" class="ocr-engine-select">
-          <el-option label="PaddleOCR-VL 1.8" value="vl16" />
-          <el-option label="PP-OCRv6" value="ppocrv6" />
-          <el-option label="MinerU" value="mineru" />
-        </el-select>
-      </label>
-      <el-tooltip
-        content="适用于 AutoCAD 图纸、密集小字表格等场景，VLM 输入分辨率提升至 ~10MP，识别更清晰但耗时增加约 50%。仅 PaddleOCR-VL 引擎生效。"
-        placement="top">
-        <div class="ocr-switch-row">
-          <div class="ocr-switch-text">
-            <span class="ocr-switch-title">高精度</span>
-            <span class="ocr-switch-desc">仅 VL 引擎 · CAD / 密集小字</span>
-          </div>
-          <el-switch v-model="uploadStore.highPrecision" size="small" />
-        </div>
-      </el-tooltip>
-      <el-tooltip :content="forceOcrTip" placement="top">
-        <div class="ocr-switch-row" :class="{ 'is-disabled': !uploadStore.hasPdfFiles }">
-          <div class="ocr-switch-text">
-            <span class="ocr-switch-title">强制 OCR</span>
-            <span class="ocr-switch-desc">{{ forceOcrDesc }}</span>
-          </div>
-          <el-switch v-model="uploadStore.forceOcr" size="small" :disabled="!uploadStore.hasPdfFiles" />
-        </div>
-      </el-tooltip>
     </section>
 
-    <!-- 提交与文件列表 -->
-    <section v-if="uploadStore.files.length" class="ocr-upload-section">
-      <div class="ocr-upload-actions">
-        <el-button type="primary" size="small" class="ocr-submit-button"
-          @click="uploadStore.startUpload()"
-          :loading="uploadStore.uploading"
-          :disabled="uploadStore.pendingFiles.length === 0 || (!uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0) || uploadStore.hasMixedCadPdf">
-          开始转换 ({{ uploadStore.pendingFiles.length }})
-        </el-button>
-        <el-button size="small" @click="uploadStore.clearCompleted()">清除已完成</el-button>
-      </div>
-      <div class="ocr-file-meta">共 {{ uploadStore.files.length }} 个文件</div>
-      <div class="ocr-file-list">
+    <!-- 提交与文件列表：主操作放在吸底条，文件项加入后自动滚入可视区 -->
+    <section v-if="uploadStore.files.length" class="ocr-upload-section ocr-files-section">
+      <div ref="fileListRef" class="ocr-file-list">
         <div v-for="f in uploadStore.files" :key="f.id" class="ocr-file-item">
           <div class="ocr-file-main">
             <span class="ocr-file-name" :title="f.name">{{ f.name }}</span>
@@ -110,16 +111,49 @@
         </div>
       </div>
     </section>
+    <div v-if="uploadStore.files.length" class="ocr-upload-footer">
+      <div class="ocr-upload-actions">
+        <el-button type="primary" size="small" class="ocr-submit-button"
+          @click="uploadStore.startUpload()"
+          :loading="uploadStore.uploading"
+          :disabled="uploadStore.pendingFiles.length === 0 || (!uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0) || uploadStore.hasMixedCadPdf">
+          开始转换 ({{ uploadStore.pendingFiles.length }})
+        </el-button>
+        <el-button size="small" @click="uploadStore.clearCompleted()">清除已完成</el-button>
+      </div>
+      <div class="ocr-file-meta">共 {{ uploadStore.files.length }} 个文件 · 待转换 {{ uploadStore.pendingFiles.length }}</div>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { computed } from 'vue'
-import { UploadFilled } from '@element-plus/icons-vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { ArrowDown, ArrowUp, UploadFilled } from '@element-plus/icons-vue'
 import { useUploadStore } from '../stores/upload'
 import { formatSize } from '../utils/format'
 
+const ENGINE_LABELS = { mineru: 'MinerU', vl16: 'PaddleOCR-VL', vl18: 'PaddleOCR-VL', ppocrv6: 'PP-OCRv6' }
+
 const uploadStore = useUploadStore()
+const settingsOpen = ref(false)
+const fileListRef = ref(null)
+
+const settingsSummary = computed(() => {
+  const parts = [ENGINE_LABELS[uploadStore.engine] || uploadStore.engine]
+  parts.push(uploadStore.highPrecision ? '高精度' : '标准')
+  if (uploadStore.forceOcr) parts.push('强制 OCR')
+  return parts.join(' · ')
+})
+
+// 新文件加入后把首个文件滚入可视区，确保吸底操作条旁至少能看到第一个文件
+watch(() => uploadStore.files.length, async (next, prev) => {
+  if (next <= prev) return
+  await nextTick()
+  fileListRef.value?.querySelector('.ocr-file-item')?.scrollIntoView({
+    block: 'nearest',
+    behavior: 'smooth',
+  })
+})
 
 const forceOcrTip = computed(() => uploadStore.hasPdfFiles
   ? '跳过 PDF 原生文本直转，使用所选识别引擎生成结果；耗时可能增加，DOCX 不再由 exactdoc 保留原版式。'
@@ -204,6 +238,60 @@ const fileStateText = (f) => {
   color: var(--ocr-text);
   font-size: 12px;
   font-weight: 600;
+}
+
+.ocr-settings-section { gap: 4px; }
+
+.ocr-settings-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ocr-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ocr-settings-toggle:focus-visible {
+  outline: 2px solid var(--ocr-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.ocr-settings-summary {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ocr-muted);
+  font-size: 10.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ocr-settings-caret {
+  flex: 0 0 auto;
+  color: var(--ocr-muted);
+  font-size: 12px;
+}
+
+.ocr-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* 展开设置时给吸底操作条留出空间，控件滚入后不被操作条遮挡 */
+.ocr-settings-body .ocr-field,
+.ocr-settings-body .ocr-switch-row {
+  scroll-margin-bottom: 76px;
 }
 
 .ocr-section-note {
@@ -329,6 +417,21 @@ const fileStateText = (f) => {
   border: 1px solid var(--ocr-border);
   border-radius: var(--ocr-radius-item);
   background: #fbfcfd;
+  scroll-margin-bottom: 76px;
+}
+
+/* 吸底主操作条：窄栏内部滚动时始终可见，文件列表向上滚动不被裁切 */
+.ocr-upload-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px -12px -12px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--ocr-border);
+  background: var(--ocr-panel);
 }
 
 .ocr-file-main {
