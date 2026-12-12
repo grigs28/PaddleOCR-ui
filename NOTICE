@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.3.16
+PaddleOCR Web UI v1.3.17
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -48,3 +48,5 @@ Copyright (c) 2026 grigs28
            外部 API 不变，无新增依赖。
 2026-12-12  v1.3.16 新增独立 PaddleOCR 域控制器基础包，复用 httpx/aiohttp/
            pydantic-settings；默认禁用真实租约和容器操作，不改变现有 UI。
+2026-12-12  v1.3.17 实现租约与 VL/旧 v6 引擎客户端；仅 mock 验证，
+           不改变生产生命周期，无新增第三方依赖。
