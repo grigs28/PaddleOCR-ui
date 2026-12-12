@@ -13,6 +13,13 @@ const STATUS_ORDER = {
 }
 
 const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'bmp', 'tiff', 'tif', 'webp'])
+const OFFICE_EXTENSIONS = new Set(['doc', 'docx'])
+const OFFICE_POLL_INTERVAL = 2000
+const OFFICE_POLL_MAX_ATTEMPTS = 100
+
+function isEmptyOffice() {
+  return { taskId: null, status: 'idle', error: '' }
+}
 
 function sortTasks(tasks) {
   return [...tasks].sort((a, b) => {
@@ -35,6 +42,10 @@ function buildPreview(task, taskId) {
   if (IMAGE_EXTENSIONS.has(ext)) {
     return { url: `/api/v1/files/${taskId}/preview`, type: 'image' }
   }
+  if (OFFICE_EXTENSIONS.has(ext)) {
+    // 状态由 store 的 officePreview 维护；ready 后同一 URL 交给 PdfViewer
+    return { url: `/api/v1/files/${taskId}/preview`, type: 'office' }
+  }
   return null
 }
 
@@ -46,10 +57,16 @@ export const useTaskStore = defineStore('task', {
     selectedResult: '',
     selectedResultJson: '',
     selectedPpocrData: null,  // PP-OCRv6 可视化坐标数据
-    selectedPreview: null,  // { url, type: 'pdf'|'image' }
+    selectedPreview: null,  // { url, type: 'pdf'|'image'|'office' }
+    officePreview: isEmptyOffice(),  // DOC/DOCX: { taskId, status: idle/running/ready/failed/unsupported, error }
     selectionLoading: false,  // 仅表示元数据请求
     resultLoading: false,     // 识别结果独立请求
     resultError: '',          // 识别结果加载失败信息（不清空原文件）
+    _officePollTimer: null,
+    _officePollAttempts: 0,
+    _officePollPaused: false,
+    _officeRequestSeq: 0,
+    _officeInFlight: null,
     // 三窗格共享联动状态
     currentPage: 1,
     activeBlockKey: null,
@@ -85,6 +102,165 @@ export const useTaskStore = defineStore('task', {
       this.pdfPageSize = null
       this.resultLoading = false
       this.resultError = ''
+      this._resetOfficePreview()
+    },
+    _resetOfficePreview() {
+      this._officeRequestSeq += 1
+      this._officeInFlight = null
+      this._officePollPaused = false
+      this._stopOfficePoll()
+      this.officePreview = isEmptyOffice()
+    },
+    _stopOfficePoll() {
+      if (this._officePollTimer != null) {
+        try {
+          clearTimeout(this._officePollTimer)
+        } catch {
+          // 非浏览器/测试环境可能没有 timer，忽略
+        }
+        this._officePollTimer = null
+      }
+      this._officePollAttempts = 0
+    },
+    // 工作区卸载时暂停轮询；重新挂载后 restoreFromApi 会恢复
+    stopOfficePolling() {
+      this._officePollPaused = true
+      this._stopOfficePoll()
+    },
+    _isOfficeFilename(filename) {
+      if (!filename || typeof filename !== 'string') return false
+      const ext = filename.split('.').pop().toLowerCase()
+      return OFFICE_EXTENSIONS.has(ext)
+    },
+    _officeTaskSnapshot(taskId) {
+      if (this.selectedTaskId === taskId && this.selectedTask) return this.selectedTask
+      return this.activeTasks.find((item) => item.id === taskId) || null
+    },
+    _isCurrentOffice(taskId, requestId) {
+      return this.selectedTaskId === taskId && this._officeRequestSeq === requestId
+    },
+    _setOfficeState(taskId, status, error = '') {
+      // 任务切换后迟到响应不得串状态
+      if (this.selectedTaskId !== taskId) return
+      this.officePreview = { taskId, status, error }
+    },
+    // 只在 idle（含卸载后 running 无轮询）时自动 ensure；failed 需用户手动重试
+    _maybeEnsureOffice(taskId) {
+      if (taskId == null) return
+      const task = this._officeTaskSnapshot(taskId)
+      if (!this._isOfficeFilename(task?.input_filename)) return
+      if (task.status !== 'completed') {
+        this._setOfficeState(taskId, 'idle', 'task_not_completed')
+        return
+      }
+      const state = this.officePreview
+      if (state.taskId === taskId) {
+        if (state.status === 'ready' || state.status === 'failed' || state.status === 'unsupported') return
+        // 仍在有界轮询中，不重复 ensure
+        if (state.status === 'running' && this._officePollTimer != null) return
+      }
+      if (this._officeInFlight === taskId) return
+      this._ensureOfficePreview(taskId)
+    },
+    async _ensureOfficePreview(taskId) {
+      const task = this._officeTaskSnapshot(taskId)
+      if (!this._isOfficeFilename(task?.input_filename)) return
+      if (task.status !== 'completed') {
+        this._setOfficeState(taskId, 'idle', 'task_not_completed')
+        return
+      }
+      if (this._officeInFlight === taskId) return
+      this._officeInFlight = taskId
+      this._officePollPaused = false
+      const requestId = ++this._officeRequestSeq
+      this._stopOfficePoll()
+      this._setOfficeState(taskId, 'running')
+      try {
+        const { data } = await axios.post(`/api/v1/files/${taskId}/preview/ensure`)
+        if (!this._isCurrentOffice(taskId, requestId)) return
+        this._applyOfficeResponse(taskId, data || {}, requestId)
+      } catch (error) {
+        if (!this._isCurrentOffice(taskId, requestId)) return
+        const detail = error?.response?.data?.detail
+        if (detail === 'unsupported') {
+          this._setOfficeState(taskId, 'unsupported', 'unsupported')
+        } else if (detail === 'task_not_completed') {
+          this._setOfficeState(taskId, 'idle', 'task_not_completed')
+        } else {
+          this._setOfficeState(taskId, 'failed', 'request_failed')
+        }
+      } finally {
+        if (this._officeInFlight === taskId) this._officeInFlight = null
+      }
+    },
+    _applyOfficeResponse(taskId, data, requestId) {
+      if (!this._isCurrentOffice(taskId, requestId)) return
+      const status = data.status
+      if (status === 'ready') {
+        this._stopOfficePoll()
+        this._setOfficeState(taskId, 'ready')
+        return
+      }
+      if (status === 'failed') {
+        this._stopOfficePoll()
+        this._setOfficeState(taskId, 'failed', data.error || 'convert_failed')
+        return
+      }
+      if (status === 'unsupported') {
+        this._stopOfficePoll()
+        this._setOfficeState(taskId, 'unsupported', 'unsupported')
+        return
+      }
+      if (status === 'idle') {
+        this._stopOfficePoll()
+        this._setOfficeState(taskId, 'idle')
+        // 服务端状态丢失（如进程重启）时重新 ensure，避免空转到轮询上限
+        this._maybeEnsureOffice(taskId)
+        return
+      }
+      // running
+      this._setOfficeState(taskId, 'running')
+      this._scheduleOfficePoll(taskId, requestId)
+    },
+    _scheduleOfficePoll(taskId, requestId) {
+      if (!this._isCurrentOffice(taskId, requestId)) return
+      // 工作区已卸载：不在后台恢复定时器，等 restoreFromApi 主动恢复
+      if (this._officePollPaused) return
+      if (this._officePollAttempts >= OFFICE_POLL_MAX_ATTEMPTS) {
+        this._stopOfficePoll()
+        this._setOfficeState(taskId, 'failed', 'timeout')
+        return
+      }
+      this._officePollAttempts += 1
+      if (this._officePollTimer != null) {
+        try {
+          clearTimeout(this._officePollTimer)
+        } catch {
+          // ignore
+        }
+      }
+      this._officePollTimer = setTimeout(() => {
+        this._pollOfficeStatus(taskId, requestId)
+      }, OFFICE_POLL_INTERVAL)
+    },
+    async _pollOfficeStatus(taskId, requestId) {
+      this._officePollTimer = null
+      if (!this._isCurrentOffice(taskId, requestId)) return
+      try {
+        const { data } = await axios.get(`/api/v1/files/${taskId}/preview/status`)
+        if (!this._isCurrentOffice(taskId, requestId)) return
+        this._applyOfficeResponse(taskId, data || {}, requestId)
+      } catch {
+        if (!this._isCurrentOffice(taskId, requestId)) return
+        // 网络抖动仍按转换中继续有界轮询
+        this._scheduleOfficePoll(taskId, requestId)
+      }
+    },
+    async retryOfficePreview() {
+      const taskId = this.selectedTaskId
+      if (taskId == null) return
+      this._officeInFlight = null
+      await this._ensureOfficePreview(taskId)
     },
     // 用任务列表里的现有元数据立即填充选中态，原文件预览无需等待任何请求
     _seedFromActiveTask(taskId) {
@@ -115,6 +291,8 @@ export const useTaskStore = defineStore('task', {
           const preview = buildPreview(task, taskId)
           if (preview) this.selectedPreview = preview
         }
+        // Office 预览不阻塞元数据/结果；已完成任务自动 ensure
+        this._maybeEnsureOffice(taskId)
       } catch {
         // 陈旧请求的失败不得清空当前最新选中的结果
         if (requestId !== this._selectionSeq || this.selectedTaskId !== taskId) return
@@ -180,6 +358,8 @@ export const useTaskStore = defineStore('task', {
         // 先用 activeTasks 元数据填充 task 与预览，重结果请求随后独立进行
         this._seedFromActiveTask(taskId)
       }
+      // 后台触发 office 预览（不 await，不影响识别结果加载）
+      this._maybeEnsureOffice(taskId)
       // 元数据与结果彼此独立；任一失败都不能取消另一个
       await Promise.allSettled([
         this._loadTaskMeta(taskId, requestId, signal, sameTask),
@@ -271,6 +451,8 @@ export const useTaskStore = defineStore('task', {
         await this.selectTask(this.selectedTaskId)
         return
       }
+      // 卸载期间停止的 Office 轮询在返回时恢复；ready/failed 不自动重试
+      this._maybeEnsureOffice(this.selectedTaskId)
       // 工作区重新挂载但结果为空：只补结果，不重置页码/活动块
       if (this.selectedResult || this.selectedResultJson || this.selectedPpocrData) return
       await this.reloadSelectedResult()

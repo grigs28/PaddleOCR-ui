@@ -5,6 +5,38 @@
       <div>选择任务查看原文件</div>
     </div>
     <img v-else-if="preview.type === 'image'" :src="preview.url" class="file-preview-image" />
+    <template v-else-if="preview.type === 'office'">
+      <PdfViewer v-if="officeStatus === 'ready' && preview.url" class="file-preview-pdf"
+        :src="preview.url" :task-id="taskId" :pages="pages" :current-page="currentPage"
+        :active-block-key="activeBlockKey" :scale="scale" :overlay-enabled="overlayEnabled"
+        :sync-source="syncSource"
+        @page-change="$emit('page-change', $event)"
+        @scale-change="$emit('scale-change', $event)"
+        @block-select="$emit('block-select', $event)"
+        @page-size="$emit('page-size', $event)" />
+      <div v-else-if="officeStatus === 'unsupported'" class="file-preview-unsupported">
+        无法预览此文件类型，可下载原文件查看
+      </div>
+      <div v-else class="file-preview-office">
+        <template v-if="officeStatus === 'failed'">
+          <div class="file-preview-office-title">预览生成失败</div>
+          <div class="file-preview-office-hint">{{ officeErrorText }}</div>
+          <div class="file-preview-office-actions">
+            <el-button size="small" type="primary" plain @click="$emit('retry-office')">重试</el-button>
+            <a class="file-preview-office-download"
+              :href="`/api/v1/files/${taskId}/original`" download>下载原文件</a>
+          </div>
+        </template>
+        <template v-else-if="officeStatus === 'idle' && officeError === 'task_not_completed'">
+          <div class="file-preview-office-title">任务完成后可生成原文件预览</div>
+          <div class="file-preview-office-hint">识别结果可先行查看</div>
+        </template>
+        <template v-else>
+          <div class="file-preview-office-title">正在生成原文件预览…</div>
+          <div class="file-preview-office-hint">首次生成可能需要几十秒，识别结果可先行查看</div>
+        </template>
+      </div>
+    </template>
     <PdfViewer v-else-if="preview.type === 'pdf' && preview.url" class="file-preview-pdf"
       :src="preview.url" :task-id="taskId" :pages="pages" :current-page="currentPage"
       :active-block-key="activeBlockKey" :scale="scale" :overlay-enabled="overlayEnabled"
@@ -18,7 +50,7 @@
 </template>
 
 <script setup>
-import { defineAsyncComponent, h } from 'vue'
+import { computed, defineAsyncComponent, h } from 'vue'
 import { Document } from '@element-plus/icons-vue'
 
 const centeredStyle = 'flex:1 1 auto;display:flex;align-items:center;justify-content:center;'
@@ -43,7 +75,7 @@ const PdfViewer = defineAsyncComponent({
   timeout: 30000,
 })
 
-defineProps({
+const props = defineProps({
   preview: { type: Object, default: null },
   taskId: { type: Number, default: null },
   pages: { type: Array, default: () => [] },
@@ -52,9 +84,25 @@ defineProps({
   scale: { type: Number, default: 1 },
   overlayEnabled: { type: Boolean, default: true },
   syncSource: { type: String, default: null },
+  officeStatus: { type: String, default: 'idle' },
+  officeError: { type: String, default: '' },
 })
 
-defineEmits(['page-change', 'scale-change', 'block-select', 'page-size'])
+defineEmits(['page-change', 'scale-change', 'block-select', 'page-size', 'retry-office'])
+
+// 只负责把稳定错误码转成文案，不包含任何 ensure/轮询逻辑
+const OFFICE_ERROR_MESSAGES = {
+  convert_failed: '转换失败，可重试或下载原文件',
+  invalid_output: '转换结果无效，可重试',
+  timeout: '转换超时，可重试',
+  unavailable: '服务器暂不支持转换，可下载原文件',
+  request_failed: '请求失败，可重试',
+  cancelled: '转换已取消，可重试',
+}
+
+const officeErrorText = computed(() => (
+  OFFICE_ERROR_MESSAGES[props.officeError] || '预览生成失败，可重试或下载原文件'
+))
 </script>
 
 <style scoped>
@@ -91,6 +139,45 @@ defineEmits(['page-change', 'scale-change', 'block-select', 'page-size'])
   max-height: 100%;
   margin: auto;
   object-fit: contain;
+}
+
+.file-preview-office {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  color: #606266;
+  text-align: center;
+}
+
+.file-preview-office-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.file-preview-office-hint {
+  font-size: 12px;
+  color: #909399;
+}
+
+.file-preview-office-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.file-preview-office-download {
+  font-size: 12px;
+  color: #409eff;
+  text-decoration: none;
+}
+
+.file-preview-office-download:hover {
+  text-decoration: underline;
 }
 
 .file-preview-pdf {

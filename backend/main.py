@@ -15,6 +15,7 @@ from backend.api.admin_settings_router import router as admin_settings_router
 from backend.api.admin_log_router import router as admin_log_router
 from backend.api.convert_router import router as convert_router
 from backend.services.task_engine import task_engine
+from backend.services.preview_service import preview_service
 
 # 配置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
@@ -114,7 +115,10 @@ async def lifespan(app: FastAPI):
     await _auto_migrate()
 
     await task_engine.start()
+    await preview_service.start()
     yield
+    # 先停预览转换，确保取消并 kill 所有派生 LibreOffice 子进程
+    await preview_service.shutdown()
     await task_engine.stop()
 
 

@@ -4,6 +4,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.6] - 2026-12-12
+
+### 新增
+- DOC/DOCX 原文件异步预览缓存：新增 `POST /api/v1/files/{id}/preview/ensure`、`GET /api/v1/files/{id}/preview/status`、`GET /api/v1/files/{id}/original`；首次由后台 LibreOffice 转 PDF，缓存到结果目录 `.preview/preview.pdf`，并兼容 VL 已保留的 `<basename>.pdf`
+- Office 预览使用独立 `office_preview_timeout=180` 秒超时，可在管理面板在线修改；预览转换全局并发 1、每任务单飞，用户 ensure 优先于后台预热
+- 前端新增 Office 预览状态：转换中提示“识别结果可先行查看”，失败可重试或下载原文件，ready 后复用 PDF.js；工作区卸载停止有界轮询，返回时恢复
+- Office 直转任务完成后在后台预热预览，不延迟任务完成；MinerU / PP-OCRv6 的 Office 临时 PDF 删除前保存到结果目录
+
+### 修复
+- 预览转换先生成到结果目录内独立临时目录，校验非空且带 `%PDF` 头后 `os.replace` 原子发布；失败只返回稳定错误码，不泄露路径或 stderr
+- 结果 ZIP 与批量下载排除 `.preview` 缓存目录；ensure/status/preview/original 复用同一任务归属校验
+
+### 测试
+- 前端 76 项、后端 41 项全部通过，生产构建成功；覆盖单飞、全局并发 1、失败重试、原子发布、缓存复用、权限、未 ready 409、超时/取消 kill 子进程与真实 LibreOffice 3 页 DOCX 转换
+
 ## [1.5.5] - 2026-12-12
 
 ### 新增

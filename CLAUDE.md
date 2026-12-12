@@ -76,6 +76,15 @@ bash start.sh
 
 扩展名分类集中在 `backend/utils/file_utils.py`（`IMAGE_EXTENSIONS` / `PDF_EXTENSIONS` / `CAD_EXTENSIONS` / `DOC_EXTENSIONS`）。
 
+### Office 原文件预览缓存 (`backend/services/preview_service.py`)
+
+- 只管理 DOC/DOCX：缓存固定为 `data/results/<task_id>/.preview/preview.pdf`，同时兼容 VL 流程保留的 `<basename>.pdf`。
+- `POST /api/v1/files/{id}/preview/ensure`（ready 200、转换中 202、不支持 409）、`GET .../preview/status`、`GET .../original`；原 `GET .../preview` 对 Office 仅在 ready 时返回缓存 PDF，未 ready 返回 409 且绝不同步转换。
+- 每 task 单飞、全局转换并发 1；用户 ensure 优先于后台预热；只允许 completed 任务，`priority=1`（API 任务）不预热。
+- 独立超时 `office_preview_timeout`（默认 180 秒，已加入管理面板白名单）；转换在结果目录内独立临时目录完成，校验非空与 `%PDF` 头后 `os.replace` 原子发布，失败/取消会 kill 并等待 LibreOffice 子进程、清理 profile。
+- Office 直转完成后后台预热，不延迟任务完成；MinerU / PP-OCRv6 的 Office 临时 PDF 删除前保存到结果目录。结果 ZIP 与批量下载排除 `.preview`。
+- 状态只存进程内，不新增数据库字段；进程重启后已有缓存仍为 ready，无缓存可由用户 ensure 重新生成。
+
 ### 三引擎路由
 
 任务级 `engine` 字段（前端下拉，默认 `mineru`；后端非法值也回落 `mineru`）：
@@ -158,7 +167,10 @@ bash start.sh
 | `POST/GET /api/v1/tasks` | 提交 / 列出任务（表单字段含 `engine`、`high_precision`、`force_ocr`、`merge_pdf`、`output_formats`） |
 | `GET/DELETE /api/v1/tasks/{id}` | 详情（含 `result`、`result_json`、`ppocr_data`）/ 取消 |
 | `GET /api/v1/files` | 文件管理分页列表 |
-| `GET /api/v1/files/{id}/preview` | 原文件预览（图片/PDF） |
+| `GET /api/v1/files/{id}/preview` | 原文件预览（图片/PDF）；DOC/DOCX 仅在预览缓存 ready 时返回 PDF，否则 409 |
+| `POST /api/v1/files/{id}/preview/ensure` | 请求生成 DOC/DOCX 预览：ready 200、转换中 202、不支持 409 |
+| `GET /api/v1/files/{id}/preview/status` | DOC/DOCX 预览状态 `idle/running/ready/failed/unsupported`（不触发转换） |
+| `GET /api/v1/files/{id}/original` | 下载真实上传的原文件（预览失败时使用） |
 | `GET /api/v1/files/{id}/download?format=` | zip（默认；`md` 同样返回整目录 zip）/ txt / json / docx |
 | `POST /api/v1/files/batch-download` | 批量打包结果目录 |
 | `DELETE /api/v1/files/{id}` | 管理员硬删（删文件 + `deleted=2`）/ 用户软删 |
@@ -177,7 +189,7 @@ bash start.sh
 - 路由只有 `/login` 和 `/`；`/` 由 `MainView.vue` 用 `activeTab` 切换子视图：`TaskWorkspace`（上传 + 任务队列）、`FileManagement`、`ApiGuide`（API 调用说明，含 DWG/DXF）、`AdminPanel`（仅管理员）。
 - 路由守卫检查 `document.cookie` 里是否有 `paddleocr_session`。
 - Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。
-- 预览组件分工：`FilePreview.vue` 负责源文件空态/图片；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。
+- 预览组件分工：`FilePreview.vue` 负责源文件空态/图片/Office 状态文案（仅渲染，ensure 与有界轮询在 `stores/task.js`）；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。工作区卸载会停止 Office 轮询，`restoreFromApi` 在未 ready 时恢复。
 - 任务状态排序权重在 `stores/task.js::STATUS_ORDER`（processing > queued > pending > completed > failed > cancelled）。
 
 ## 关键外部依赖

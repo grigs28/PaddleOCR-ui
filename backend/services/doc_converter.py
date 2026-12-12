@@ -366,53 +366,91 @@ async def _convert_dwg_via_cad2x(input_path: str, output_dir: str) -> str | None
     return None
 
 
-async def convert_to_pdf(input_path: str, output_dir: str) -> str | None:
+async def _terminate_subprocess(proc) -> None:
+    """kill 子进程并等待其真正退出，避免留下孤儿 soffice。"""
+    if proc is None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=10)
+    except (asyncio.TimeoutError, ProcessLookupError):
+        pass
+    except Exception:
+        pass
+
+
+async def convert_to_pdf(
+    input_path: str, output_dir: str, timeout_seconds: int | None = None
+) -> str | None:
     """
     用 LibreOffice headless 将 Office 文件转 PDF。
     返回 PDF 路径，失败返回 None。
+
+    timeout_seconds 为 None 时沿用 libreoffice_timeout（保持旧调用行为）；
+    预览等短任务应显式传入更小的独立超时。
     """
     if not is_libreoffice_available():
         return None
 
-    cmd = [
-        _libreoffice_path,
-        "--headless",
-        "--convert-to", "pdf",
-        "--outdir", output_dir,
-        input_path,
-    ]
+    import tempfile
+
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().libreoffice_timeout
+    )
+    profile_dir = None
+    proc = None
     try:
-        import tempfile
         # 用临时目录做 user profile，避免多实例锁冲突
         profile_dir = tempfile.mkdtemp(prefix="lo_profile_")
-        full_cmd = [_libreoffice_path, f"-env:UserInstallation=file://{profile_dir}"] + cmd[1:]
+        cmd = [
+            _libreoffice_path,
+            f"-env:UserInstallation=file://{profile_dir}",
+            "--headless",
+            "--convert-to", "pdf",
+            "--outdir", output_dir,
+            input_path,
+        ]
         proc = await asyncio.create_subprocess_exec(
-            *full_cmd,
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=get_settings().libreoffice_timeout)
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=effective_timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning(f"LibreOffice 转换超时({effective_timeout}s)")
+            await _terminate_subprocess(proc)
+            return None
+
         if proc.returncode == 0:
             base = os.path.splitext(os.path.basename(input_path))[0]
             pdf_path = os.path.join(output_dir, f"{base}.pdf")
             if os.path.exists(pdf_path):
                 return pdf_path
         logger.warning(f"LibreOffice 转换失败: rc={proc.returncode}, stderr={stderr.decode()[:200]}")
-    except asyncio.TimeoutError:
-        logger.warning("LibreOffice 转换超时(3600s)")
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    except asyncio.CancelledError:
+        # 外层取消（服务 shutdown / 超时）同样必须 kill 并等待子进程退出
+        await _terminate_subprocess(proc)
+        raise
     except Exception as e:
         logger.warning(f"LibreOffice 异常: {e}")
+        await _terminate_subprocess(proc)
     finally:
         # 清理临时 profile
-        try:
-            import shutil
-            shutil.rmtree(profile_dir, ignore_errors=True)
-        except Exception:
-            pass
+        if profile_dir:
+            try:
+                shutil.rmtree(profile_dir, ignore_errors=True)
+            except Exception:
+                pass
     return None
 
 

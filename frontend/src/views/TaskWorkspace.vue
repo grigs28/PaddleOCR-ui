@@ -50,8 +50,10 @@
           :pages="scopedPages" :current-page="taskStore.currentPage"
           :active-block-key="taskStore.activeBlockKey" :scale="taskStore.pdfScale"
           :overlay-enabled="pdfOverlayEnabled" :sync-source="taskStore.syncSource"
+          :office-status="officePreviewStatus" :office-error="officePreviewError"
           @page-change="onPageChange" @scale-change="onScaleChange"
-          @block-select="onPdfBlockSelect" @page-size="onPdfPageSize" />
+          @block-select="onPdfBlockSelect" @page-size="onPdfPageSize"
+          @retry-office="onRetryOffice" />
       </div>
     </section>
 
@@ -82,7 +84,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Expand, Fold } from '@element-plus/icons-vue'
 import { useTaskStore } from '../stores/task'
 import { useWebSocket } from '../composables/useWebSocket'
@@ -171,5 +173,22 @@ function onPdfPageSize(size) {
   taskStore.setPdfPageSize(size)
 }
 
+// Office 预览状态只取当前任务，避免 A→B 切换时串状态
+const officePreviewStatus = computed(() => (
+  taskStore.officePreview.taskId === taskStore.selectedTaskId
+    ? taskStore.officePreview.status
+    : 'idle'
+))
+const officePreviewError = computed(() => (
+  taskStore.officePreview.taskId === taskStore.selectedTaskId
+    ? taskStore.officePreview.error
+    : ''
+))
+function onRetryOffice() {
+  taskStore.retryOfficePreview()
+}
+
 onMounted(() => { taskStore.restoreFromApi() })
+// 工作区卸载（切换页签）时停止 Office 轮询；返回时 restoreFromApi 恢复
+onUnmounted(() => { taskStore.stopOfficePolling() })
 </script>

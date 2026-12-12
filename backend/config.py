@@ -91,6 +91,8 @@ class Settings(BaseSettings):
 
     # Office 文档直转（DOCX→Markdown / DOC→DOCX）超时
     office_markdown_timeout: int = 300
+    # Office 原文件预览缓存（DOC/DOCX→PDF）独立超时，避免沿用 3600 秒
+    office_preview_timeout: int = 180
 
     # 日志配置
     log_file: str = "data/logs/app.log"

@@ -29,6 +29,7 @@ EDITABLE_SETTINGS = {
     "pdf_docx_max_pages": {"label": "PDF→DOCX 最大页数（0=不限）", "type": "int", "min": 0, "max": 5000},
     "pdf_docx_timeout": {"label": "PDF→DOCX 转换超时（秒）", "type": "int", "min": 60, "max": 7200},
     "office_markdown_timeout": {"label": "Office→Markdown 超时（秒）", "type": "int", "min": 10, "max": 3600},
+    "office_preview_timeout": {"label": "Office 预览转换超时（秒）", "type": "int", "min": 30, "max": 3600},
     # 并发配置
     "image_semaphore_size": {"label": "图片并发数", "type": "int", "min": 1, "max": 20},
     "pdf_semaphore_size": {"label": "PDF 并发数", "type": "int", "min": 1, "max": 20},

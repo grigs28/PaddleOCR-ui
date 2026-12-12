@@ -5,7 +5,7 @@ import io
 import tempfile
 from urllib.parse import quote
 from fastapi import APIRouter, Request, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from sqlalchemy import select, desc, func, or_
 
 from backend.api.ocr_router import _get_user_id
@@ -14,6 +14,13 @@ from backend.config import get_settings
 from backend.database import async_session
 from backend.models.task import Task
 from backend.services.export_service import ExportService
+from backend.services.preview_service import (
+    PREVIEW_DIRNAME,
+    PREVIEW_TEMP_PREFIX,
+    preview_request_from_task,
+    preview_service,
+)
+from backend.utils.file_utils import get_file_extension, get_mime_type
 
 router = APIRouter(prefix="/api/v1/files", tags=["文件管理"])
 
@@ -57,6 +64,43 @@ def _get_mime_type(filename: str) -> str:
         ".webp": "image/webp",
     }
     return mime_map.get(ext, "application/octet-stream")
+
+
+def _zip_entries(root: str):
+    """遍历结果目录，排除预览缓存及其临时目录；返回 (绝对路径, 相对路径)。"""
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [
+            d for d in dirs
+            if d != PREVIEW_DIRNAME and not d.startswith(PREVIEW_TEMP_PREFIX)
+        ]
+        for fname in files:
+            fpath = os.path.join(dirpath, fname)
+            yield fpath, os.path.relpath(fpath, root)
+
+
+async def _get_owned_task(file_id: int, request: Request) -> Task:
+    """ensure/status/preview/original 共用同一任务归属过滤。"""
+    user_id, is_admin = await _get_user_id_and_role(request)
+    async with async_session() as session:
+        query = select(Task).where(Task.id == file_id)
+        if not is_admin:
+            query = query.where(Task.user_id == user_id)
+        result = await session.execute(query)
+        task = result.scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return task
+
+
+def _office_preview_payload(task_id: int, result) -> dict:
+    """只暴露稳定状态码与 ready URL，不返回缓存路径。"""
+    payload = {"status": result.status}
+    if result.status == "ready":
+        payload["type"] = "pdf"
+        payload["url"] = f"/api/v1/files/{task_id}/preview"
+    if result.error:
+        payload["error"] = result.error
+    return payload
 
 
 @router.get("")
@@ -127,19 +171,54 @@ async def list_files(
 
 @router.get("/{file_id}/preview")
 async def preview_file(file_id: int, request: Request):
-    """原文件预览（图片/PDF）"""
-    user_id, is_admin = await _get_user_id_and_role(request)
-    async with async_session() as session:
-        query = select(Task).where(Task.id == file_id)
-        if not is_admin:
-            query = query.where(Task.user_id == user_id)
-        result = await session.execute(query)
-        task = result.scalar_one_or_none()
-        if not task or not task.input_file_path or not os.path.exists(task.input_file_path):
-            raise HTTPException(status_code=404, detail="文件不存在")
+    """原文件预览：图片/PDF 行为不变；DOC/DOCX 只返回已生成的缓存 PDF。"""
+    task = await _get_owned_task(file_id, request)
+    if not task.input_file_path or not os.path.exists(task.input_file_path):
+        raise HTTPException(status_code=404, detail="文件不存在")
 
-        mime = _get_mime_type(task.input_filename or "")
-        return FileResponse(task.input_file_path, media_type=mime)
+    if get_file_extension(task.input_filename or "") in ("doc", "docx"):
+        # 绝不同步触发转换：未 ready 一律 409，由 ensure + 轮询负责生成
+        result = preview_service.status(preview_request_from_task(task))
+        if result.status != "ready" or not result.path:
+            raise HTTPException(status_code=409, detail="preview_not_ready")
+        return FileResponse(result.path, media_type="application/pdf")
+
+    mime = _get_mime_type(task.input_filename or "")
+    return FileResponse(task.input_file_path, media_type=mime)
+
+
+@router.post("/{file_id}/preview/ensure")
+async def ensure_preview(file_id: int, request: Request):
+    """请求生成 DOC/DOCX 预览；ready 200，新建/转换中 202，不支持 409。"""
+    task = await _get_owned_task(file_id, request)
+    result = await preview_service.ensure(preview_request_from_task(task))
+    if result.status == "unsupported":
+        raise HTTPException(status_code=409, detail="unsupported")
+    if result.error == "task_not_completed":
+        raise HTTPException(status_code=409, detail="task_not_completed")
+    status_code = 200 if result.status == "ready" else 202
+    return JSONResponse(_office_preview_payload(file_id, result), status_code=status_code)
+
+
+@router.get("/{file_id}/preview/status")
+async def preview_status(file_id: int, request: Request):
+    """查询 DOC/DOCX 预览状态（不触发转换）。"""
+    task = await _get_owned_task(file_id, request)
+    result = preview_service.status(preview_request_from_task(task))
+    return _office_preview_payload(file_id, result)
+
+
+@router.get("/{file_id}/original")
+async def original_file(file_id: int, request: Request):
+    """下载真实上传的原文件（供预览失败时使用）。"""
+    task = await _get_owned_task(file_id, request)
+    if not task.input_file_path or not os.path.exists(task.input_file_path):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(
+        task.input_file_path,
+        media_type=get_mime_type(task.input_filename or ""),
+        filename=task.input_filename or os.path.basename(task.input_file_path),
+    )
 
 
 @router.get("/{file_id}/download")
@@ -165,11 +244,8 @@ async def download_file(file_id: int, request: Request, format: str = Query("zip
                 raise HTTPException(status_code=404, detail="结果文件不存在")
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                for root, dirs, files in os.walk(task.result_path):
-                    for fname in files:
-                        fpath = os.path.join(root, fname)
-                        arcname = os.path.relpath(fpath, task.result_path)
-                        zf.write(fpath, f"{base_name}/{arcname}")
+                for fpath, arcname in _zip_entries(task.result_path):
+                    zf.write(fpath, f"{base_name}/{arcname}")
             buf.seek(0)
             return StreamingResponse(
                 buf,
@@ -256,13 +332,10 @@ async def batch_download(request: Request):
                     continue
                 base_name = os.path.splitext(task.input_filename or "result")[0]
 
-                # 打包结果目录中的所有文件（源文件 + 图片 + 结果文件）
+                # 打包结果目录中的所有文件（源文件 + 图片 + 结果文件），排除预览缓存
                 if os.path.isdir(task.result_path):
-                    for root, dirs, files in os.walk(task.result_path):
-                        for fname in files:
-                            fpath = os.path.join(root, fname)
-                            arcname = os.path.relpath(fpath, task.result_path)
-                            zf.write(fpath, f"{base_name}/{arcname}")
+                    for fpath, arcname in _zip_entries(task.result_path):
+                        zf.write(fpath, f"{base_name}/{arcname}")
 
     buf.seek(0)
     return StreamingResponse(

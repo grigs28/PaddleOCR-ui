@@ -16,6 +16,7 @@ from backend.models.task import Task
 from backend.services.ocr_client import ocr_client
 from backend.services.pdf_docx import generate_docx, should_use_pdf_docx_direct
 from backend.services.progress_estimator import progress_estimator
+from backend.services.preview_service import PreviewRequest, preview_service
 from backend.services.doc_converter import (
     is_libreoffice_available, convert_to_pdf, is_legacy_office,
     extract_docx_text, extract_xlsx_text,
@@ -40,6 +41,11 @@ async def _count_pdf_pages(path: str) -> int:
             return 0
 
     return await asyncio.to_thread(_read)
+
+
+def _preview_supported(filename: str) -> bool:
+    """预览服务只管理 DOC/DOCX。"""
+    return get_file_extension(filename) in ("doc", "docx")
 
 
 class TaskEngine:
@@ -701,11 +707,21 @@ class TaskEngine:
         # API 任务：延迟清理（与正常流程一致）
         async with async_session() as s:
             r = await s.execute(select(Task.priority).where(Task.id == task_id))
-            priority = r.scalar_one_or_none()
+            priority = r.scalar_one_or_none() or 0
         if priority == 1:
             asyncio.create_task(
                 self._cleanup_api_task(task_id, result_dir, file_path)
             )
+        elif _preview_supported(filename):
+            # Office 直转完成后后台预热原文件预览；只调度不等待，不延迟任务完成
+            preview_service.prewarm(PreviewRequest(
+                task_id=task_id,
+                input_filename=filename,
+                input_file_path=file_path,
+                result_path=result_dir,
+                task_status="completed",
+                task_priority=priority,
+            ))
 
     async def _process_engine_task(self, task_id: int, user_id: int, filename: str, file_path: str, engine: str):
         """PP-OCRv6 / MinerU 引擎处理流程（独立于 VL 流程）
@@ -820,6 +836,18 @@ class TaskEngine:
             # 保留源文件
             source_dest = os.path.join(result_dir, f"source_{filename}")
             shutil.copy2(file_path, source_dest)
+
+            # Office 转换的临时 PDF 在删除前保存到结果目录，供原文件预览复用
+            if (
+                is_doc_file(filename)
+                and work_path != file_path
+                and os.path.exists(work_path)
+            ):
+                base_name = os.path.splitext(filename)[0]
+                try:
+                    shutil.copy2(work_path, os.path.join(result_dir, f"{base_name}.pdf"))
+                except OSError as e:
+                    logger.warning(f"任务 {task_id} 保存预览 PDF 失败: {e}")
 
             # 清理转换产生的临时 PDF（非源文件）
             if work_path != file_path and os.path.exists(work_path):
