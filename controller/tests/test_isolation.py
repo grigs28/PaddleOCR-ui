@@ -166,6 +166,7 @@ class DeployFileTest(unittest.TestCase):
             "PADDLEOCR_CTRL_V6_CONTAINERS=",
             "PADDLEOCR_CTRL_V6_HEALTH_PORTS=",
             "PADDLEOCR_CTRL_AGENT_URL=",
+            "PADDLEOCR_CTRL_AGENT_URL=http://192.168.0.71:5578",
             "PADDLEOCR_CTRL_CENTER_URL=",
             "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE=",
             "PADDLEOCR_CTRL_WATCHDOG_STATUS_URL=http://127.0.0.1:7870/status",
@@ -740,6 +741,7 @@ class WatchdogSecurityTest(unittest.TestCase):
                     stream.close()
 
     def test_agent_base_url_is_normalized_without_double_path(self) -> None:
+        local_ips = {"127.0.0.1", "192.168.0.71"}
         expected = (
             "127.0.0.1",
             5578,
@@ -752,12 +754,28 @@ class WatchdogSecurityTest(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(
-                    self.wd.parse_loopback_base_url(value), expected
+                    self.wd.parse_loopback_base_url(
+                        value, local_ips=local_ips
+                    ),
+                    expected,
                 )
                 self.assertEqual(
                     self.wd.agent_exec_url(value),
                     "http://127.0.0.1:5578/agent/exec",
                 )
+
+        lan = self.wd.parse_loopback_base_url(
+            "http://192.168.0.71:5578", local_ips=local_ips
+        )
+        self.assertEqual(
+            lan, ("192.168.0.71", 5578, "http://192.168.0.71:5578")
+        )
+        self.assertEqual(
+            self.wd.agent_exec_url(
+                "http://192.168.0.71:5578", local_ips=local_ips
+            ),
+            "http://192.168.0.71:5578/agent/exec",
+        )
 
         for value in (
             "http://0.0.0.0:5578",
@@ -767,9 +785,102 @@ class WatchdogSecurityTest(unittest.TestCase):
             "http://127.0.0.1:5578/agent/exec?x=1",
             "http://user@127.0.0.1:5578",
             "http://127.0.0.1/agent/exec",
+            "http://192.168.0.72:5578",
+            "http://example.com:5578",
         ):
             with self.subTest(value=value):
-                self.assertIsNone(self.wd.parse_loopback_base_url(value))
+                self.assertIsNone(
+                    self.wd.parse_loopback_base_url(
+                        value, local_ips=local_ips
+                    )
+                )
+
+    def test_agent_base_url_accepts_only_local_literal_ips(self) -> None:
+        local_ips = {"192.168.0.71"}
+        self.assertEqual(
+            self.wd.parse_loopback_base_url(
+                "http://192.168.0.71:5578", local_ips=local_ips
+            ),
+            ("192.168.0.71", 5578, "http://192.168.0.71:5578"),
+        )
+        self.assertIsNone(
+            self.wd.parse_loopback_base_url(
+                "http://192.168.0.72:5578", local_ips=local_ips
+            )
+        )
+        self.assertIsNone(
+            self.wd.parse_loopback_base_url(
+                "http://agent.local:5578", local_ips=local_ips
+            )
+        )
+
+    def test_local_interface_ips_use_getaddrinfo_and_ip_addr(self) -> None:
+        with mock.patch.object(
+            self.wd.socket,
+            "getaddrinfo",
+            return_value=[
+                (self.wd.socket.AF_INET, 0, 0, "", ("192.168.0.71", 0)),
+            ],
+        ) as getaddrinfo:
+            with mock.patch.object(
+                self.wd.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    returncode=1, stdout=""
+                ),
+            ):
+                ips = self.wd.local_interface_ips()
+        self.assertIn("192.168.0.71", ips)
+        getaddrinfo.assert_called_once()
+
+        output = (
+            "2: eth0    inet 192.168.0.71/24 brd 192.168.0.255 scope global eth0\n"
+            "2: eth0    inet6 fe80::1/64 scope link\n"
+        )
+        with mock.patch.object(
+            self.wd.socket, "getaddrinfo", side_effect=OSError
+        ):
+            with mock.patch.object(
+                self.wd.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=output),
+            ):
+                ips = self.wd.local_interface_ips()
+        self.assertIn("192.168.0.71", ips)
+        self.assertIn("fe80::1", ips)
+
+    def test_inspect_peer_accepts_local_interface_ip_but_not_remote(self) -> None:
+        local_ips = {"192.168.0.71"}
+        with mock.patch.object(
+            self.wd, "_connection_inodes", return_value=[123]
+        ) as inodes:
+            with mock.patch.object(
+                self.wd, "_pid_for_inode", return_value=321
+            ):
+                with mock.patch.object(
+                    self.wd, "_process_uid", return_value=0
+                ):
+                    identity = self.wd.inspect_peer_connection(
+                        "192.168.0.71",
+                        5578,
+                        local_address=("192.168.0.71", 40000),
+                        peer_address=("192.168.0.71", 5578),
+                        local_ips=local_ips,
+                    )
+        self.assertEqual(identity, {"uid": 0, "pid": 321})
+        inodes.assert_called_once_with(
+            ("192.168.0.71", 5578), ("192.168.0.71", 40000)
+        )
+
+        self.assertIsNone(
+            self.wd.inspect_peer_connection(
+                "192.168.0.72",
+                5578,
+                local_address=("192.168.0.72", 40000),
+                peer_address=("192.168.0.72", 5578),
+                local_ips=local_ips,
+            )
+        )
 
     def test_status_probe_refuses_untrusted_listener_before_sending_token(self) -> None:
         url = "http://127.0.0.1:7870/status"

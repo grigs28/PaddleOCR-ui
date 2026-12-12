@@ -19,10 +19,12 @@ root 进程；只有确认后才发送 token 并解析状态。``error``/``lease
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -106,11 +108,74 @@ def parse_loopback_url(url: str, *, expected_path: str):
     return parts.hostname, port
 
 
-def parse_loopback_base_url(url: str):
-    """接受 Agent base URL（可选尾斜杠或已带 ``/agent/exec``）。
+def _normalize_ip(value):
+    try:
+        return ipaddress.ip_address(str(value))
+    except (ValueError, TypeError):
+        return None
 
-    返回 ``(host, port, normalized_base)``；只允许精确回环 host，内部统一
-    通过 :func:`agent_exec_url` 拼接一次路径，避免双 ``/agent/exec``。
+
+def local_interface_ips() -> frozenset[str]:
+    """枚举本机接口字面 IP（getaddrinfo + ``ip -o addr show``）。"""
+
+    addresses: set[str] = set()
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None)
+    except OSError:
+        infos = ()
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        if not sockaddr:
+            continue
+        candidate = str(sockaddr[0]).split("%", 1)[0]
+        ip = _normalize_ip(candidate)
+        if ip is not None:
+            addresses.add(str(ip))
+
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        for line in result.stdout.splitlines():
+            for token in line.split():
+                if token in ("inet", "inet6"):
+                    continue
+                candidate = token.split("/", 1)[0].split("%", 1)[0]
+                ip = _normalize_ip(candidate)
+                if ip is not None:
+                    addresses.add(str(ip))
+    return frozenset(addresses)
+
+
+def is_local_interface_ip(address, *, local_ips=None) -> bool:
+    """字面 IP 必须属于本机接口；loopback 恒允许，hostname 一律拒绝。"""
+
+    ip = _normalize_ip(address)
+    if ip is None:
+        return False
+    if ip.is_loopback:
+        return True
+    candidates = local_interface_ips() if local_ips is None else local_ips
+    for item in candidates:
+        other = _normalize_ip(item)
+        if other is not None and other == ip:
+            return True
+    return False
+
+
+def parse_loopback_base_url(url: str, *, local_ips=None):
+    """接受 Agent base URL：字面 IP 且必须属于本机接口。
+
+    可选尾斜杠或已带 ``/agent/exec``；hostname/远程 IP 一律拒绝。返回
+    ``(host, port, normalized_base)``，内部统一通过 :func:`agent_exec_url`
+    拼接一次路径，避免双 ``/agent/exec``。
     """
 
     if not isinstance(url, str) or not url:
@@ -119,7 +184,10 @@ def parse_loopback_base_url(url: str):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != "http":
             return None
-        if parts.hostname != "127.0.0.1":
+        host = _normalize_ip(parts.hostname or "")
+        if host is None or not is_local_interface_ip(
+            host, local_ips=local_ips
+        ):
             return None
         if parts.username is not None or parts.password is not None:
             return None
@@ -132,14 +200,18 @@ def parse_loopback_base_url(url: str):
         return None
     if port is None or port < 1 or port > 65535:
         return None
-    base = f"http://127.0.0.1:{port}"
-    return parts.hostname, port, base
+    host_text = str(host)
+    if host.version == 6:
+        base = f"http://[{host_text}]:{port}"
+    else:
+        base = f"http://{host_text}:{port}"
+    return host_text, port, base
 
 
-def agent_exec_url(base_url: str) -> str | None:
+def agent_exec_url(base_url: str, *, local_ips=None) -> str | None:
     """把 Agent base URL 规范化为唯一的 ``.../agent/exec``。"""
 
-    parsed = parse_loopback_base_url(base_url)
+    parsed = parse_loopback_base_url(base_url, local_ips=local_ips)
     if parsed is None:
         return None
     return f"{parsed[2]}{AGENT_EXEC_PATH}"
@@ -284,21 +356,34 @@ def _process_uid(pid: int) -> int | None:
     return None
 
 
-def inspect_peer_connection(host, port, *, local_address, peer_address):
+def inspect_peer_connection(
+    host, port, *, local_address, peer_address, local_ips=None
+):
     """生产连接验证：按服务端 accepted socket 四元组解析对端进程/UID。
 
-    ``local_address`` 是本地客户端地址，``peer_address`` 是服务端地址；
-    /proc 匹配使用服务端视角 ``local=peer``、``remote=local``。任何信息缺失、
-    非回环地址、非预期端口都返回 ``None``，调用方不得发送 token。该检查发生
-    在 **connect 之后、写入任何 HTTP 字节之前**。
+    ``host`` 必须是本机字面 IP（loopback 或接口地址）；``local_address`` 是
+    本地客户端地址，``peer_address`` 是服务端地址；/proc 匹配使用服务端视角
+    ``local=peer``、``remote=local``。任何信息缺失、非本机地址、非预期端口都
+    返回 ``None``，调用方不得发送 token。该检查发生在 **connect 之后、写入任何
+    HTTP 字节之前**。
     """
 
-    loopback = {"127.0.0.1", "::1"}
-    if host not in loopback:
+    host_ip = _normalize_ip(host)
+    if host_ip is None or not is_local_interface_ip(
+        host_ip, local_ips=local_ips
+    ):
         return None
     if not local_address or not peer_address:
         return None
-    if local_address[0] not in loopback or peer_address[0] not in loopback:
+    local_ip = _normalize_ip(local_address[0])
+    peer_ip = _normalize_ip(peer_address[0])
+    if local_ip is None or peer_ip is None:
+        return None
+    if peer_ip != host_ip:
+        return None
+    if not is_local_interface_ip(
+        local_ip, local_ips=local_ips
+    ) or not is_local_interface_ip(peer_ip, local_ips=local_ips):
         return None
     try:
         if int(peer_address[1]) != int(port):
