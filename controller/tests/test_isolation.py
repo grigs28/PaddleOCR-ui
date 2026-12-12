@@ -1307,9 +1307,38 @@ class WatchdogSecurityTest(unittest.TestCase):
         )
 
     def test_default_failure_threshold_exceeds_startup_retry_window(self) -> None:
-        window = self.wd.DEFAULT_FAILURE_THRESHOLD * self.wd.DEFAULT_INTERVAL_S
+        # N 次失败检查之间只有 N-1 个 sleep 间隔；阈值必须按真实间隔数
+        # 计算，否则 13 × 5 实际只覆盖 12 × 5 = 60 秒，等于而非大于
+        # startup_retry_max_s，正常 backoff 会被误判为挂死。
+        window = (
+            self.wd.DEFAULT_FAILURE_THRESHOLD - 1
+        ) * self.wd.DEFAULT_INTERVAL_S
         self.assertGreater(window, 60)
         self.assertEqual(window, 65)
+
+    def test_consecutive_failures_sleep_between_checks_only(self) -> None:
+        """13 次失败检查只 sleep 12 次，总窗口必须按 12 × 5 = 60 秒计。"""
+
+        events: list = []
+        factory = _factory(events, lambda *args: (503, b"{}"))
+        sleeps: list = []
+        with mock.patch.object(
+            self.wd.time, "sleep", side_effect=sleeps.append
+        ):
+            ok = self.wd.consecutive_control_plane_checks(
+                "http://127.0.0.1:7870/status",
+                "TOKEN",
+                13,
+                5,
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(sleeps, [5] * 12)
+        self.assertEqual(sum(sleeps), 60)
 
     def _run_real_watchdog(self, token: Path, responder, *, env=None):
         events: list = []

@@ -4,13 +4,27 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.12] - 2026-12-13
+
+### 修复
+- watchdog 默认失败阈值从 13 改为 14 次检查：N 次检查之间只有 N-1 个 sleep 间隔，13 次实际只覆盖 12 × 5 = 60 秒，等于而非严格大于 `startup_retry_max_s=60`；14 次检查 = 13 × 5 = 65 秒。仅修正阈值，stop 语义、恢复锁、DRY_RUN 只记录与 stop 前 `owner_verified=true` 门禁均不变。
+- `.dockerignore` 增加真实 `.env` 排除，避免含密码/`SECRET_KEY` 的 `.env` 作为构建上下文发送给 daemon/BuildKit；`.env.example` 不排除且继续由 Dockerfile COPY 到镜像，与“不 COPY 真实 `.env`”形成双重防护。
+- 同步旧域控制器设计文档 `/health` 契约：公开 `/health` 仅返回 controller/version 与 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间、`last_error` 与脱敏 `owner_verified` 仅在鉴权 `/status` 返回。
+- 更新外部接入文档 §19.10 末尾“当前状态”为 0.4.0 真实接管；修正 NOTICE 末尾残留的“真实接管未开启”历史文案。
+
+### 部署
+- 71 生产 `/etc/paddleocr/controller.env` 的 `PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD` 仍为 13，需由控制器部署流程同步为 14；本版本未执行生产部署。
+
+### 测试
+- 控制器 346 项、后端 72 通过（1 skip 为容器内运行时检查，46 subtests）、前端 113 项全部通过；前端生产构建成功。断言按 `(threshold - 1) * interval` 计算窗口，并锁定 13 次失败检查只 sleep 12 次（60 秒）。
+
 ## [1.5.11] - 2026-12-13
 
 ### 新增
 - 完成 VL/v6 真实独立域接管：71 控制器统一持有 PADDLEOCR 租约并管理 VL 与旧 v6，Aster 5562 升级为 0.4.0 纯转发 + health + ensure/touch，旧租约和容器管理路径退出。
 - 每引擎独立按需加载与最多 5 秒空闲回收：一个引擎活跃时另一个可独立停止，域租约保留；仅全部引擎回收、全队列清空且整卡 GPU 达标后才释放域租约。
 - 旧 v6 重建为 `127.0.0.1:5561`、`RestartPolicy=no`；VL 服务端口仅本机可达，业务统一经 5562，防止绕过 ensure/lease。
-- 新增 `takeover_pending` 与 `owner_verified` 安全信号：owner 未验证只等待不执行破坏性 stop；watchdog stop 前重新读取 `/status` 并要求 owner_verified=true，默认失败阈值 65 秒。
+- 新增 `takeover_pending` 与 `owner_verified` 安全信号：owner 未验证只等待不执行破坏性 stop；watchdog stop 前重新读取 `/status` 并要求 owner_verified=true，默认失败阈值 13 次检查（1.5.12 修正为 14 次以满足严格大于 60 秒）。
 - startup stored lease 在任何探针/persist 前缓存，pending 期间保持租约字段；状态文件不可读时禁止写盘覆盖原始字节，修复后可重读续租。
 
 ### 验证
@@ -70,7 +84,7 @@
 - startup 在任何探针/persist 之前缓存 state file 中的 stored lease；pending 且未 explicit lost 期间 `_persist_state()` 继续写 pending lease，`touch(end)`、探针暂时失败、owner 字段失配不再抹掉磁盘租约，下一轮续租恢复而不误停引擎；adopt 成功/explicit lost/startup 完成时清理缓存
 - 新增 `takeover_pending` 区分 owner 尚未验证（探针失败/`takeover.ok` 缺失）：阻断 ensure/touch/release，但 watchdog 不执行破坏性动作；owner 验证后的对账失败仍为 `startup_incomplete` 并按 backoff 重试
 - `/status` 增加脱敏 `owner_verified` 布尔：仅 takeover 探针 + owner 三字段 + `takeover.ok` 真实成功才为 true，重启/失配为 false；watchdog 实际 stop 前重新读取 `/status` 并要求 `owner_verified=true`，不能只靠环境变量
-- watchdog 默认失败阈值改为 13 × 5 秒 = 65 秒（大于 startup 退避上限 60 秒），保留连续恢复、recovery lock、DRY_RUN 只记录；`takeover_pending`、owner 未验证、状态不可读均只记录不动作
+- watchdog 默认失败阈值改为 13 次 × 5 秒（1.5.11 实际只产生 12 个间隔 = 60 秒；1.5.12 修正为 14 次检查 = 13 × 5 = 65 秒，严格大于 startup 退避上限 60 秒），保留连续恢复、recovery lock、DRY_RUN 只记录；`takeover_pending`、owner 未验证、状态不可读均只记录不动作
 
 ### 测试
 - 控制器 345 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避与 retry/ensure 并发、drain 死锁与取消计数、release 前/中途 owner 失配、load 未完成 force release、startup/adopted `docker.ps` 与 stop 瞬时失败恢复、stored lease 暂时失败 pending 与 explicit lost 受控清理、startup pending 期间探针失败/`touch(end)`/owner 失配保留磁盘租约与 next retry 续租、不可读状态文件原子字节保持与恢复、takeover_pending 不 stop、owner_verified 复位/恢复、watchdog takeover_pending/owner_verified=false 不停容器、owner_verified=true startup_incomplete 超阈值停容器与连续恢复、startup_pending health/status 与 watchdog/DRY_RUN fail-safe、lease_lost 受控恢复、owner_mismatch 恢复/取消 retry、recovery_until 与 shutdown/aclose 派生任务清理

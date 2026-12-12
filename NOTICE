@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.11
+PaddleOCR Web UI v1.5.12
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.5.12 修正 watchdog 默认失败阈值：N 次检查之间只有 N-1 个
+           间隔，13 次实际仅 60 秒；改为 14 次检查 = 13 × 5 = 65 秒，
+           严格大于 startup 重试上限 60 秒，stop 语义与 owner_verified
+           门禁不变。.dockerignore 排除真实 .env，.env.example 仍 COPY。
 2026-12-13  v1.5.10 新增 PP-OCRv6 全局启用开关（新安装默认 false）与
            capabilities 脱敏接口；任务路由与转换 PDF 分支写盘前校验
            引擎，禁用 v6 返回 409、非法引擎返回 400；DOCX/DOC 直转
@@ -97,4 +101,5 @@ Copyright (c) 2026 grigs28
 2026-12-12  v1.5.4 三栏 OCR 工作台实施计划全部完成，最终文档发布。
 2026-12-13  控制器 startup pending 期间持久化 stored lease，新增 takeover_pending
            与 owner_verified 信号；watchdog stop 前强制复核 owner，默认失败
-           阈值改为 65 秒；不改 Aster/MinerU/08 地址，真实接管未开启。
+           阈值改为 65 秒；不改 Aster/MinerU/08 地址。该条记录 1.5.9 当时状态，
+           真实接管已由 1.5.11 完成并持续有效。

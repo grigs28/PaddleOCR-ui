@@ -19,8 +19,9 @@ owner 三字段与 ``takeover.ok`` 校验后设置；控制器重启/owner 失�
 
 - ``ENABLED=1, DRY_RUN=0, TAKEOVER=1`` 时才可能真正执行容器 stop；
   P1/DRY_RUN 下只记录“将停止”，不连接 Agent、不执行任何变更。
-- 默认连续失败阈值为 13 次 × 5 秒 = 65 秒，必须大于控制器 startup 退避
-  上限（默认 60 秒），避免 startup pending 的正常退避被误判为挂死。
+- 默认连续失败阈值为 14 次检查 × 5 秒间隔；N 次检查之间只有 N-1 个间隔，
+  因此实际覆盖 13 × 5 = 65 秒，严格大于控制器 startup 退避上限（默认
+  60 秒），避免 startup pending 的正常退避被误判为挂死。
 - 恢复与控制器启动对账/释放阶段使用同一个 recovery flock 互斥；控制器正常
   持锁时 watchdog 直接放弃，控制器挂死（未持恢复锁）时 watchdog 才可处置。
 """
@@ -46,7 +47,7 @@ LOGGER = logging.getLogger("paddleocr.controller.watchdog")
 
 DEFAULT_STATUS_URL = "http://127.0.0.1:7870/status"
 DEFAULT_RECOVERY_LOCK_FILE = "/run/paddleocr-controller/recovery.lock"
-DEFAULT_FAILURE_THRESHOLD = 13
+DEFAULT_FAILURE_THRESHOLD = 14
 DEFAULT_INTERVAL_S = 5
 DEFAULT_EXPECTED_UID = 0
 DEFAULT_VL_CONTAINERS = ("paddle-vlm-server", "paddle-vl18")
@@ -54,7 +55,8 @@ DEFAULT_V6_CONTAINERS = ("paddleocr-gpu",)
 # takeover_pending：owner 尚未验证，不作为健康状态；但真正 stop 前还有
 # owner_verified 门禁，所以不会被误停。
 # startup_incomplete：owner 已验证，但对账/GPU/续租暂时失败；超过失败阈值
-# （默认 65 秒 > startup_retry_max_s=60）才进入 fail-safe。
+# （默认 14 次检查 = 13 个间隔 = 65 秒 > startup_retry_max_s=60）才进入
+# fail-safe。不要按 attempts * interval 估算，最后一次检查后不再 sleep。
 BAD_STATES = frozenset(
     {"error", "lease_lost", "startup_incomplete", "takeover_pending"}
 )

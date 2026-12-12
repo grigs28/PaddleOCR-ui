@@ -39,7 +39,7 @@
 - 引擎级启动/停止失败只写该引擎 `error/degraded` 与 `last_error`，不写域 `error`、不阻断另一引擎；stop 失败保持 `loaded=false`、保留租约并按指数退避重试。
 - 域租约释放分层：所有引擎 `loaded=false`、waiters/inflight 为 0、无派生任务且 GPU `free` 才 release；GPU busy 写 `release_retry_at` 持续重查，不强制 release；新 ensure/touch 在未 stopping 前取消重试并复用租约，stopping 后 ensure 等待并重新 acquire、touch 返回 409/503。
 - `lease_lost` 清理与 GPU 校验完成才回 idle 重新 acquire，否则 fail-closed；startup GPU busy、takeover 探针/`takeover.ok` 缺失改为退避重试；接管期间周期复核 5562 owner 三字段，失配进入 `owner_mismatch`，拒绝新动作但不 release、不自动 stop。
-- `/health` 使用 `health_snapshot()`：只返回 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。鉴权 `/status` 额外返回脱敏 `owner_verified`（仅完整 takeover 校验成功为 true）。watchdog 的 `BAD_STATES` 覆盖 `error/lease_lost/startup_incomplete/takeover_pending`；真实接管下 stop 前还必须要求 `owner_verified=true`，`takeover_pending`、DRY_RUN、状态不可读或 owner 未验证都只记录、不动作；引擎级 degraded 与 owner_mismatch 不会触发全域停容器。默认失败阈值 13 × 5 秒 = 65 秒，大于 startup `startup_retry_max_s=60`。
+- `/health` 使用 `health_snapshot()`：只返回 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。鉴权 `/status` 额外返回脱敏 `owner_verified`（仅完整 takeover 校验成功为 true）。watchdog 的 `BAD_STATES` 覆盖 `error/lease_lost/startup_incomplete/takeover_pending`；真实接管下 stop 前还必须要求 `owner_verified=true`，`takeover_pending`、DRY_RUN、状态不可读或 owner 未验证都只记录、不动作；引擎级 degraded 与 owner_mismatch 不会触发全域停容器。默认失败阈值 14 次检查（N 次检查之间只有 N-1 个间隔，实际 13 × 5 = 65 秒），大于 startup `startup_retry_max_s=60`；1.5.12 修正了 1.5.11 按 13 次 × 5 秒计、实际仅 12 个间隔 = 60 秒的 off-by-one，stop 语义与 `owner_verified` 门禁不变。
 - 配置新增 `OWNER_RECHECK_S`、`STOP_RETRY_BASE_S`、`RELEASE_RETRY_BASE_S`（env example 已同步），控制器 `__version__=0.2.0`。
 
 ### 审查 Fix Round 1（2026-12-13）
@@ -56,7 +56,7 @@
   - startup 在任何探针/persist 之前缓存 state file 中的 stored lease；pending 且非 explicit lost 期间 `_persist_state()` 继续写入 pending lease，`touch(end)`、`_TakeoverRetry`、`_OwnerFieldsMismatch` 不再抹掉磁盘租约；adopt 成功/explicit lost/startup 完成时清理缓存。
   - 新增 `takeover_pending`（探针失败/`takeover.ok` 缺失/owner 未验证）：阻断 ensure/touch/release，watchdog 不得执行破坏性动作；owner 验证后的对账失败仍为 `startup_incomplete`，可按 backoff 重试。
   - `/status` 增加脱敏 `owner_verified` 布尔，仅 `_check_takeover()` 真实成功才为 true，重启/失配为 false；watchdog stop 前重新读取 `/status` 并要求 `owner_verified=true`，不能只靠环境变量。
-  - watchdog 默认失败阈值改为 13 × 5 秒 = 65 秒（> startup 退避上限 60 秒），保留连续恢复、recovery lock 与 DRY_RUN 只记录；补 takeover_pending/owner_verified=false/owner_verified=true startup_incomplete/连续恢复测试。
+  - watchdog 默认失败阈值改为 13 次 × 5 秒（1.5.11 实际只产生 12 个间隔 = 60 秒，1.5.12 修正为 14 次检查 = 13 × 5 = 65 秒，> startup 退避上限 60 秒），保留连续恢复、recovery lock 与 DRY_RUN 只记录；补 takeover_pending/owner_verified=false/owner_verified=true startup_incomplete/连续恢复测试。
 - Fix Round 5（startup 状态文件不可读期间禁止写盘）：
   - `takeover_pending` 因 `StateStore.read_failed=True` 进入时，`_persist_state()` 在 startup 完成/内存 lease 接管前直接返回，不调用 `StateStore.save`、不改变原文件任何字节；成功 `load()` 后清除标记。
   - 修复“迟到的 `touch(end)` 用无 lease 空状态原子覆盖损坏文件、下一轮误判 unleased 并 stop 引擎”的 HIGH 残留；正常 pending lease 持久化与 explicit lost 清理不受影响。
@@ -80,7 +80,7 @@
 - 首轮部署曾发现包只含 `controller/`、漏掉 `deploy/` 导致旧 watchdog，补齐完整包后重新运行全部测试；该环境问题未伪装成代码通过。
 - 最终验证：版本 0.2.0、health 脱敏、`startup_pending=false`、status 含 `owner_verified=false`（DRY_RUN 未验证，符合预期）、watchdog active 且日志 `controller status OK`。
 - 真实 Agent `docker.ps/gpu.list` 只读正常：VL 两容器 exited、旧 v6 running、MinerU running；GPU used 7046MiB，部署前后 GPU 与容器状态一致，5562 仍为 0.3.2。
-- root 控制器完整测试 **345/345**；watchdog failure threshold 已从旧值 3 同步为 **13（65 秒）**，env 备份位于 `/opt/paddleocr-controller-backup-0.2.0-pre-round5/controller.env`。
+- root 控制器完整测试 **345/345**；watchdog failure threshold 已从旧值 3 同步为 **13**（当时按 13 × 5 计为 65 秒；1.5.12 发现 13 次仅 12 个间隔 = 60 秒，已改为 14 次检查 = 65 秒），env 备份位于 `/opt/paddleocr-controller-backup-0.2.0-pre-round5/controller.env`。
 - 71 回滚：恢复上述备份中的源码与 env 后 `systemctl restart paddleocr-controller`；真实接管从未开启。
 
 ### 部署（08）
@@ -120,3 +120,25 @@ ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.8 paddleocr-ui:latest && cd /opt/we
 - 保留 Aster 0.3.2 代码/env/unit、切换前控制器 env、旧 v6/VL 容器与备份；未执行回滚，真实接管持续有效。
 - 未执行整台服务器 reboot；以 Docker RestartPolicy、实际 stop/start、端口和健康证据证明不自动常驻，不冒充重启验证。
 - 外部证据已回写 `/opt/vLLM/ImageHub/docs/PaddleOCR-UI接入要求-2026-12-11.md` §19.10。
+
+## 最终审查集中修复波（1.5.12）
+
+### watchdog 失败阈值 off-by-one
+
+- 先调整测试为 `(DEFAULT_FAILURE_THRESHOLD - 1) * DEFAULT_INTERVAL_S > 60`：在阈值仍为 13 时红灯，`AssertionError: 60 not greater than 60`，证明 13 次检查只有 12 个 5 秒间隔。
+- 新增回归测试锁定 `consecutive_control_plane_checks(attempts=13)` 只 sleep 12 次、总窗口 60 秒。
+- 默认阈值改为 **14 次检查 = 13 × 5 = 65 秒**；只改阈值，stop 语义、recovery lock、DRY_RUN 只记录与 stop 前 `owner_verified=true` 门禁不变。env example、旧设计文档、本验证文档与 CHANGELOG 同步。
+- 71 生产 `controller.env` 仍为 13，需由控制器部署流程改为 14；本任务未部署生产。
+
+### Docker 构建上下文
+
+- `.dockerignore` 增加 `.env`，真实 `.env` 不再进入构建上下文；`.env.example` 不排除并继续由 Dockerfile COPY，测试改为同时断言“排除 `.env`、不排除 `.env.example`”。
+
+### 文档契约
+
+- 旧域控制器设计文档 §9 `/health` 与 `/status` 契约同步为当前脱敏实现：公开 `/health` 仅 controller/version + state/startup_pending/lease_held/engines/inflight/gpu；敏感字段仅鉴权 `/status`。
+- 外部接入文档 §19.10 末尾过期“当前状态”改为 0.4.0 真实接管；NOTICE 末尾“真实接管未开启”标注为 1.5.9 历史状态并说明 1.5.11 已完成接管。
+
+### 测试（本地绿）
+
+- 控制器 **346/346**、后端 **72 passed + 1 skipped（46 subtests）**、前端 **113/113**；`npm run build` 成功（仅既有 chunk 体积告警）。

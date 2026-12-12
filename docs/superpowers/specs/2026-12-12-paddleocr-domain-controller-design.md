@@ -134,7 +134,12 @@ PADDLEOCR_CTRL_GPU_FREE_MB_THRESHOLD=1024
 
 ### `GET /health` 与 `GET /status`
 
-返回 controller/version/state、lease 摘要、engines、inflight、gpu 和最近错误；不返回 token。状态至少包括 `disabled/idle/acquiring/loading/ready/serving/draining/stopping/releasing/lease_lost/error`。
+`GET /health` 是免鉴权公开摘要：只返回 controller/version 与
+state/startup_pending/lease_held/engines/inflight/gpu，不返回租约身份、
+operation、retry 时间、last_error 或 owner_verified。完整状态（含 lease 摘要、
+operation、retry 时间、last_error 与脱敏 `owner_verified`）仅在带控制 token 的
+`GET /status` 返回；两者都不返回 token。状态至少包括
+`disabled/idle/acquiring/loading/ready/serving/draining/stopping/releasing/lease_lost/error`。
 
 `idle/unloaded` 是正常状态；health 必须区分 controller 存活、租约、VL/v6 ready，不能用单一布尔值混淆。
 
@@ -214,7 +219,7 @@ IDLE → ACQUIRING → LOADING → READY ⇄ SERVING
 
 - systemd `Restart=always` 负责进程拉起，但进程重启本身不负责 GPU 清理。
 - 独立 systemd timer/watchdog 定期检查控制面；连续失败达到阈值后，只通过 Agent 停止受管 VL/v6，中心 TTL 负责租约最终过期。
-- 失败阈值必须大于控制器 `startup_retry_max_s`（默认 60 秒）：默认 13 次 × 5 秒 = 65 秒，避免正常 startup backoff 被误判为挂死；仍支持显式环境变量覆盖。
+- 失败阈值必须大于控制器 `startup_retry_max_s`（默认 60 秒）：默认 14 次检查 × 5 秒间隔（N 次检查之间只有 N-1 个间隔，实际 13 × 5 = 65 秒），避免正常 startup backoff 被误判为挂死；仍支持显式环境变量覆盖。
 - 执行任何容器 stop 前，watchdog 必须重新读取一次 `/status` 并要求 `owner_verified is true`；否则只记录、不动作。`takeover_pending`、DRY_RUN、状态不可读或 owner 未验证都不得触发破坏性动作，不能仅依赖 `TAKEOVER=1` 环境变量。
 - `BAD_STATES` 仍覆盖 `error/lease_lost/startup_incomplete/takeover_pending`；只有 `owner_verified=true` 的 `startup_incomplete/error/lease_lost` 才允许进入既有 fail-safe。
 - watchdog 与控制器重启需互斥，避免控制器恢复后双方同时启停。

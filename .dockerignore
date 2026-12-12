@@ -5,3 +5,5 @@
 data/
 static/
 frontend/node_modules
+# 真实 .env 含密码，绝不进入构建上下文；模板 .env.example 仍需保留供 COPY。
+.env

@@ -2,7 +2,8 @@
 
 生产容器回归发现 `/app/.env.example` 缺失会导致
 ``test_env_example_defaults_to_false`` 失败。镜像必须只复制示例文件，
-绝不把真实 `.env`（含密码）打进镜像。
+绝不把真实 `.env`（含密码）打进镜像；``.dockerignore`` 还必须把真实
+`.env` 排除出构建上下文，与不 COPY 形成双重防护。
 
 静态检查只在源码仓库执行；运行时检查只在容器 `/app` 内执行。
 """
@@ -45,13 +46,19 @@ class DockerfileSourceTest(unittest.TestCase):
                     "真实 .env 含密码，不得 COPY 进镜像",
                 )
 
-    def test_dockerignore_does_not_exclude_env_example(self):
+    def test_dockerignore_excludes_real_env_but_not_example(self):
         patterns = {
             line.strip() for line in self.dockerignore.splitlines()
             if line.strip() and not line.strip().startswith("#")
         }
-        self.assertNotIn(".env.example", patterns)
-        self.assertNotIn(".env", patterns, ".env 应通过 COPY 约束而不是忽略规则")
+        self.assertIn(
+            ".env", patterns,
+            "真实 .env 含密码，必须排除出构建上下文，不能只靠 COPY 约束",
+        )
+        self.assertNotIn(
+            ".env.example", patterns,
+            ".env.example 是配置模板，必须保留给 Dockerfile COPY",
+        )
 
     def test_copy_is_before_cmd(self):
         copy_index = re.search(
