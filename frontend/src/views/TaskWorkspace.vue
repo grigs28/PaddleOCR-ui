@@ -29,7 +29,10 @@
           class="ocr-status-chip" :class="`is-${selectedMeta.status}`">{{ statusText(selectedMeta.status) }}</span>
       </header>
       <div class="ocr-pane-body ocr-source-body">
-        <FilePreview :preview="taskStore.selectedPreview" :task-id="taskStore.selectedTaskId" />
+        <FilePreview :preview="taskStore.selectedPreview" :task-id="taskStore.selectedTaskId"
+          :pages="pdfOverlayPages" :current-page="taskStore.currentPage"
+          :active-block-key="taskStore.activeBlockKey" :scale="taskStore.pdfScale"
+          @page-change="onPageChange" @scale-change="onScaleChange" @block-select="onBlockSelect" />
       </div>
     </section>
 
@@ -56,6 +59,7 @@ import { computed, onMounted } from 'vue'
 import { useTaskStore } from '../stores/task'
 import { useWebSocket } from '../composables/useWebSocket'
 import { statusText } from '../utils/format'
+import { normalizeOcrResult } from '../utils/ocrResult'
 import UploadArea from '../components/UploadArea.vue'
 import FilePreview from '../components/FilePreview.vue'
 import TaskQueue from '../components/TaskQueue.vue'
@@ -74,6 +78,33 @@ const selectedMeta = computed(() => {
 })
 const selectedFileName = computed(() => selectedMeta.value?.input_filename || '')
 const engineLabel = computed(() => ENGINE_LABELS[selectedMeta.value?.engine] || '')
+
+// 同一份归一化结果同时供 PDF overlay 与后续结果面板消费，避免重复解析
+const normalizedResult = computed(() => normalizeOcrResult({
+  engine: selectedMeta.value?.engine,
+  resultJson: taskStore.selectedResultJson,
+  ppocrData: taskStore.selectedPpocrData,
+}))
+
+// MinerU 的 bbox 是 0–1000 自有坐标系，不进入 PDF 像素坐标 overlay
+const PDF_OVERLAY_ENGINES = new Set(['vl16', 'vl18', 'ppocrv6'])
+const pdfOverlayPages = computed(() => (
+  PDF_OVERLAY_ENGINES.has(String(selectedMeta.value?.engine || '').toLowerCase())
+    ? normalizedResult.value.pages
+    : []
+))
+
+// 只发事件，不直接改另一个组件内部状态
+function onPageChange(pageNumber) {
+  taskStore.setCurrentPage(pageNumber, 'pdf')
+}
+function onScaleChange(scale) {
+  // 缩放是全局偏好，不得顺带修改页码
+  taskStore.setPdfScale(scale)
+}
+function onBlockSelect(key) {
+  taskStore.setActiveBlock(key, 'pdf')
+}
 
 onMounted(() => { taskStore.restoreFromApi() })
 </script>

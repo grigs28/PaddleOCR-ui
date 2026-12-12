@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { bboxToPercentRect, quadToBbox } from '../src/utils/pdfGeometry.js'
+import {
+  activeOverlayKey,
+  bboxToPercentRect,
+  pageOverlayBlocks,
+  quadToBbox,
+  scaledPageSize,
+} from '../src/utils/pdfGeometry.js'
 
 test('bboxToPercentRect 按 200×400 页转换为百分比', () => {
   assert.deepEqual(bboxToPercentRect([20, 40, 60, 140], 200, 400), {
@@ -38,4 +44,51 @@ test('quadToBbox 对非法点返回 null', () => {
   assert.equal(quadToBbox([[0, 0], [10, 'x'], [10, 10]]), null)
   assert.equal(quadToBbox([[0, 0], [10]]), null)
   assert.equal(quadToBbox([[0, 0], [0, 0], [0, 0]]), null)
+})
+
+const pageWithBlocks = {
+  pageNumber: 1,
+  width: 200,
+  height: 400,
+  blocks: [
+    { key: '1:0:0', label: 'text', content: '有坐标', bbox: [20, 40, 60, 140] },
+    { key: '1:1:0', label: 'text', content: '无坐标', bbox: null },
+    { key: '1:2:0', label: 'text', content: '越界', bbox: [20, 40, 260, 140] },
+  ],
+}
+
+test('缩放只改变页面显示尺寸，百分比矩形不变', () => {
+  assert.deepEqual(scaledPageSize(200, 400, 1), { width: 200, height: 400 })
+  assert.deepEqual(scaledPageSize(200, 400, 2.5), { width: 500, height: 1000 })
+
+  const rect = pageOverlayBlocks(pageWithBlocks)[0].rect
+  assert.deepEqual(rect, { left: 10, top: 10, width: 20, height: 25 })
+  // 百分比矩形只由页内坐标决定，与显示 scale 无关
+  assert.deepEqual(pageOverlayBlocks(pageWithBlocks)[0].rect, rect)
+})
+
+test('pageOverlayBlocks 只为有效 bbox 创建热点，并支持页尺寸回退', () => {
+  const blocks = pageOverlayBlocks(pageWithBlocks)
+  assert.deepEqual(blocks.map((block) => block.key), ['1:0:0'])
+
+  // PP-OCRv6 页宽高可能为 null，使用 PDF 实际视口尺寸回退
+  const fallback = pageOverlayBlocks({ ...pageWithBlocks, width: null, height: null }, 200, 400)
+  assert.deepEqual(fallback[0].rect, { left: 10, top: 10, width: 20, height: 25 })
+
+  // 无回退尺寸时不猜坐标
+  assert.deepEqual(pageOverlayBlocks({ ...pageWithBlocks, width: null, height: null }), [])
+})
+
+test('切换任务后旧活动块 key 不产生高亮', () => {
+  const current = pageOverlayBlocks(pageWithBlocks)
+  assert.equal(activeOverlayKey(current, '1:0:0'), '1:0:0')
+  // 新任务的 key 集合里没有旧 key，即使 key 字符串格式相同也不匹配
+  const nextTask = pageOverlayBlocks({
+    pageNumber: 1,
+    width: 200,
+    height: 400,
+    blocks: [{ key: '1:9:0', label: 'text', content: '新任务', bbox: [20, 40, 60, 140] }],
+  })
+  assert.equal(activeOverlayKey(nextTask, '1:0:0'), null)
+  assert.equal(activeOverlayKey(nextTask, null), null)
 })

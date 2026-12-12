@@ -1,0 +1,614 @@
+<template>
+  <div class="pdf-viewer">
+    <div class="pdf-toolbar">
+      <div class="pdf-nav">
+        <button type="button" class="pdf-icon-btn" title="上一页" aria-label="上一页"
+          :disabled="!canPrev" @click="goPrev">‹</button>
+        <input class="pdf-page-input" type="number" min="1" :max="numPages || 1"
+          :value="pageInput" :disabled="!numPages" aria-label="页码"
+          @change="commitPageInput" @keydown.enter.prevent="commitPageInput" />
+        <span class="pdf-page-total">/ {{ numPages || '–' }}</span>
+        <button type="button" class="pdf-icon-btn" title="下一页" aria-label="下一页"
+          :disabled="!canNext" @click="goNext">›</button>
+      </div>
+      <div class="pdf-zoom">
+        <button type="button" class="pdf-icon-btn" title="缩小" aria-label="缩小"
+          :disabled="!numPages" @click="zoomOut">−</button>
+        <input class="pdf-zoom-input" type="number" min="25" max="400" step="5"
+          :value="zoomPercent" :disabled="!numPages" aria-label="缩放百分比"
+          @change="commitZoomInput" @keydown.enter.prevent="commitZoomInput" />
+        <span class="pdf-zoom-unit">%</span>
+        <button type="button" class="pdf-icon-btn" title="放大" aria-label="放大"
+          :disabled="!numPages" @click="zoomIn">＋</button>
+        <button type="button" class="pdf-fit-btn" :class="{ 'is-active': fitMode }"
+          :disabled="!numPages" @click="toggleFitWidth">适应宽度</button>
+      </div>
+    </div>
+
+    <div ref="stageRef" class="pdf-stage" :data-task-id="taskId ?? ''">
+      <div v-if="!src" class="pdf-placeholder">暂无 PDF 文件</div>
+      <div v-else-if="error" class="pdf-placeholder is-error">
+        <div>{{ error }}</div>
+        <button type="button" class="pdf-retry" @click="reload">重试</button>
+      </div>
+      <div v-else-if="!numPages" class="pdf-placeholder">PDF 加载中…</div>
+      <div v-else class="pdf-page" :style="pageStyle">
+        <canvas ref="canvasRef" class="pdf-canvas" :data-page="renderedPage || currentDisplayPage"></canvas>
+        <div class="pdf-overlay">
+          <button v-for="hotspot in overlayBlocks" :key="hotspot.key" type="button" class="pdf-hotspot"
+            :class="{ 'is-active': hotspot.key === activeKey }" :style="hotspotStyle(hotspot.rect)"
+            :data-block-key="hotspot.key" :title="hotspot.content || hotspot.label || hotspot.key"
+            :aria-label="hotspot.content || hotspot.label || hotspot.key"
+            @click="selectBlock(hotspot.key)"></button>
+        </div>
+        <div v-if="loading || rendering" class="pdf-rendering">{{ loading ? 'PDF 加载中…' : '渲染中…' }}</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { activeOverlayKey, pageOverlayBlocks, scaledPageSize } from '../utils/pdfGeometry.js'
+
+// Vite 会把 worker 作为资源输出；必须与 pdfjs-dist 同版本
+GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+
+const MIN_SCALE = 0.25
+const MAX_SCALE = 4
+const STAGE_PADDING = 12
+
+const props = defineProps({
+  src: { type: String, default: '' },
+  taskId: { type: Number, default: null },
+  pages: { type: Array, default: () => [] },
+  currentPage: { type: Number, default: 1 },
+  activeBlockKey: { type: String, default: null },
+  scale: { type: Number, default: 1 },
+})
+
+const emit = defineEmits(['page-change', 'scale-change', 'block-select'])
+
+const stageRef = ref(null)
+const canvasRef = ref(null)
+const stageSize = ref({ width: 0, height: 0 })
+const baseSize = ref({ width: 0, height: 0 })
+const pdfDoc = shallowRef(null)
+const numPages = ref(0)
+const loading = ref(false)
+const rendering = ref(false)
+const error = ref('')
+const renderedPage = ref(0)
+const pageInput = ref(1)
+const fitMode = ref(false)
+
+let loadingTask = null
+let pageProxy = null
+let renderTask = null
+let loadSeq = 0
+let renderSeq = 0
+let resizeObserver = null
+
+function clampScale(value) {
+  if (!Number.isFinite(value) || value <= 0) return 1
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(value * 100) / 100))
+}
+
+function clampPage(value) {
+  const max = numPages.value || 1
+  const parsed = Number.isFinite(value) ? Math.trunc(value) : 1
+  return Math.min(max, Math.max(1, parsed))
+}
+
+function isCancelled(reason) {
+  return reason?.name === 'RenderingCancelledException'
+    || reason?.name === 'AbortException'
+    || /Loading aborted/i.test(reason?.message || '')
+}
+
+const currentDisplayPage = computed(() => clampPage(props.currentPage))
+const canPrev = computed(() => numPages.value > 0 && currentDisplayPage.value > 1)
+const canNext = computed(() => numPages.value > 0 && currentDisplayPage.value < numPages.value)
+
+const fitScale = computed(() => {
+  const available = stageSize.value.width - 1
+  if (!baseSize.value.width || available <= 0) return null
+  return clampScale(available / baseSize.value.width)
+})
+
+const effectiveScale = computed(() => {
+  if (fitMode.value && fitScale.value) return fitScale.value
+  return clampScale(props.scale)
+})
+
+const zoomPercent = computed(() => Math.round(effectiveScale.value * 100))
+
+const pageStyle = computed(() => {
+  const display = scaledPageSize(baseSize.value.width, baseSize.value.height, effectiveScale.value)
+  if (!display) return {}
+  return { width: `${display.width}px`, height: `${display.height}px` }
+})
+
+const currentPageData = computed(() => {
+  const pageNumber = currentDisplayPage.value
+  return (props.pages || []).find((page) => page && page.pageNumber === pageNumber) || null
+})
+
+// PP-OCRv6 页宽高可能为 null；此时用 PDF 实际页尺寸回退，仍无法定位则不产生热点
+// 新页渲染完成前不展示旧页热点，避免页切换瞬间使用上一页尺寸
+const overlayBlocks = computed(() => {
+  if (renderedPage.value !== currentDisplayPage.value) return []
+  return pageOverlayBlocks(
+    currentPageData.value,
+    baseSize.value.width,
+    baseSize.value.height,
+  )
+})
+
+// 切换任务后残留的旧活动块 key 不在当前页热点中，不会高亮
+const activeKey = computed(() => activeOverlayKey(overlayBlocks.value, props.activeBlockKey))
+
+function hotspotStyle(rect) {
+  return {
+    left: `${rect.left}%`,
+    top: `${rect.top}%`,
+    width: `${rect.width}%`,
+    height: `${rect.height}%`,
+  }
+}
+
+function cancelActiveRender() {
+  if (!renderTask) return
+  try { renderTask.cancel() } catch { /* 渲染任务已结束 */ }
+  renderTask = null
+}
+
+function clearCanvas() {
+  const canvas = canvasRef.value
+  if (!canvas) return
+  canvas.width = 0
+  canvas.height = 0
+}
+
+function destroyDocument() {
+  renderSeq += 1
+  cancelActiveRender()
+  if (pageProxy?.cleanup) {
+    try { pageProxy.cleanup() } catch { /* 页面已释放 */ }
+  }
+  pageProxy = null
+  pdfDoc.value = null
+  numPages.value = 0
+  renderedPage.value = 0
+  baseSize.value = { width: 0, height: 0 }
+  clearCanvas()
+}
+
+function destroyLoadingTask() {
+  const task = loadingTask
+  loadingTask = null
+  if (!task) return
+  try {
+    const result = task.destroy()
+    if (result?.catch) result.catch(() => {})
+  } catch { /* 加载任务已销毁 */ }
+}
+
+async function renderCurrentPage() {
+  const doc = pdfDoc.value
+  if (!doc) return
+
+  const requestId = ++renderSeq
+  cancelActiveRender()
+  rendering.value = true
+
+  let page
+  try {
+    page = await doc.getPage(currentDisplayPage.value)
+  } catch (reason) {
+    if (requestId === renderSeq) {
+      rendering.value = false
+      if (!isCancelled(reason)) error.value = 'PDF 页面加载失败'
+    }
+    return
+  }
+
+  if (requestId !== renderSeq || doc !== pdfDoc.value) return
+
+  if (pageProxy && pageProxy !== page && pageProxy.cleanup) {
+    try { pageProxy.cleanup() } catch { /* 旧页已释放 */ }
+  }
+  pageProxy = page
+
+  const base = page.getViewport({ scale: 1 })
+  baseSize.value = { width: base.width, height: base.height }
+  await nextTick()
+
+  if (requestId !== renderSeq || doc !== pdfDoc.value) return
+
+  const canvas = canvasRef.value
+  const display = scaledPageSize(base.width, base.height, effectiveScale.value)
+  if (!canvas || !display) {
+    rendering.value = false
+    return
+  }
+
+  const context = canvas.getContext('2d')
+  if (!context) {
+    rendering.value = false
+    return
+  }
+
+  const dpr = window.devicePixelRatio || 1
+  canvas.width = Math.max(1, Math.round(display.width * dpr))
+  canvas.height = Math.max(1, Math.round(display.height * dpr))
+  const viewport = page.getViewport({ scale: effectiveScale.value * dpr })
+
+  let task
+  try {
+    task = page.render({ canvasContext: context, viewport })
+  } catch (reason) {
+    rendering.value = false
+    if (!isCancelled(reason)) error.value = 'PDF 渲染失败'
+    return
+  }
+  renderTask = task
+
+  try {
+    await task.promise
+    if (requestId === renderSeq && doc === pdfDoc.value) {
+      renderedPage.value = currentDisplayPage.value
+    }
+  } catch (reason) {
+    if (!isCancelled(reason) && requestId === renderSeq) error.value = 'PDF 渲染失败'
+  } finally {
+    if (renderTask === task) renderTask = null
+    if (requestId === renderSeq) rendering.value = false
+  }
+}
+
+async function loadDocument() {
+  const seq = ++loadSeq
+  destroyLoadingTask()
+  destroyDocument()
+  error.value = ''
+  rendering.value = false
+  loading.value = true
+
+  if (!props.src) {
+    loading.value = false
+    return
+  }
+
+  let task
+  try {
+    task = getDocument({ url: props.src })
+  } catch {
+    loading.value = false
+    error.value = 'PDF 加载失败'
+    return
+  }
+  loadingTask = task
+
+  try {
+    const doc = await task.promise
+    if (seq !== loadSeq) {
+      try { await doc.destroy() } catch { /* 旧任务已丢弃 */ }
+      return
+    }
+    pdfDoc.value = doc
+    numPages.value = doc.numPages || 0
+    pageInput.value = clampPage(props.currentPage)
+    await nextTick()
+    await renderCurrentPage()
+  } catch (reason) {
+    if (seq !== loadSeq) return
+    if (!isCancelled(reason)) error.value = 'PDF 加载失败'
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function reload() {
+  loadDocument()
+}
+
+watch([() => props.src, () => props.taskId], () => {
+  loadDocument()
+})
+
+watch(currentDisplayPage, () => {
+  pageInput.value = clampPage(props.currentPage)
+  if (pdfDoc.value) renderCurrentPage()
+})
+
+watch(effectiveScale, () => {
+  if (pdfDoc.value) renderCurrentPage()
+})
+
+// 适应宽度时把当前实际比例同步回全局偏好
+watch(fitScale, (value) => {
+  if (fitMode.value && value) emit('scale-change', value)
+})
+
+watch(numPages, () => {
+  pageInput.value = clampPage(props.currentPage)
+})
+
+function goPrev() {
+  if (canPrev.value) emit('page-change', currentDisplayPage.value - 1)
+}
+
+function goNext() {
+  if (canNext.value) emit('page-change', currentDisplayPage.value + 1)
+}
+
+function commitPageInput(event) {
+  const next = clampPage(Number.parseInt(event.target.value, 10))
+  pageInput.value = next
+  event.target.value = String(next)
+  if (next !== props.currentPage) emit('page-change', next)
+}
+
+function applyScale(value) {
+  fitMode.value = false
+  emit('scale-change', clampScale(value))
+}
+
+function zoomIn() {
+  applyScale(effectiveScale.value + 0.25)
+}
+
+function zoomOut() {
+  applyScale(effectiveScale.value - 0.25)
+}
+
+function commitZoomInput(event) {
+  const percent = Number.parseInt(event.target.value, 10)
+  const next = Number.isFinite(percent) ? clampScale(percent / 100) : effectiveScale.value
+  event.target.value = String(Math.round(next * 100))
+  applyScale(next)
+}
+
+function toggleFitWidth() {
+  fitMode.value = !fitMode.value
+  if (fitMode.value && fitScale.value) emit('scale-change', fitScale.value)
+}
+
+function selectBlock(key) {
+  emit('block-select', key)
+}
+
+onMounted(() => {
+  const stage = stageRef.value
+  if (stage) {
+    stageSize.value = { width: stage.clientWidth - STAGE_PADDING * 2, height: stage.clientHeight }
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0]
+        if (!entry) return
+        stageSize.value = { width: entry.contentRect.width, height: entry.contentRect.height }
+      })
+      resizeObserver.observe(stage)
+    }
+  }
+  loadDocument()
+})
+
+onBeforeUnmount(() => {
+  loadSeq += 1
+  destroyLoadingTask()
+  destroyDocument()
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+})
+</script>
+
+<style scoped>
+.pdf-viewer {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: #eef2f5;
+}
+
+.pdf-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid #d7dee7;
+  background: #ffffff;
+}
+
+.pdf-nav,
+.pdf-zoom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pdf-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #33475f;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pdf-icon-btn:hover:not(:disabled) {
+  background: #eef4f4;
+  color: #0d7377;
+}
+
+.pdf-icon-btn:disabled {
+  color: #b7c2cd;
+  cursor: not-allowed;
+}
+
+.pdf-page-input,
+.pdf-zoom-input {
+  width: 44px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid #d7dee7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #16283f;
+  font-family: var(--ocr-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  text-align: center;
+}
+
+.pdf-page-input::-webkit-outer-spin-button,
+.pdf-page-input::-webkit-inner-spin-button,
+.pdf-zoom-input::-webkit-outer-spin-button,
+.pdf-zoom-input::-webkit-inner-spin-button {
+  margin: 0;
+  appearance: none;
+}
+
+.pdf-page-total,
+.pdf-zoom-unit {
+  color: #5d6b7e;
+  font-family: var(--ocr-font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.pdf-fit-btn {
+  height: 24px;
+  margin-left: 2px;
+  padding: 0 8px;
+  border: 1px solid #d7dee7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #33475f;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.pdf-fit-btn:hover:not(:disabled) {
+  border-color: #0d7377;
+  color: #0d7377;
+}
+
+.pdf-fit-btn.is-active {
+  border-color: #0d7377;
+  background: #e6f2f1;
+  color: #0d7377;
+}
+
+.pdf-fit-btn:disabled {
+  color: #b7c2cd;
+  cursor: not-allowed;
+}
+
+.pdf-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px;
+  overflow: auto;
+}
+
+.pdf-page {
+  position: relative;
+  margin: 0 auto;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(22, 40, 63, 0.18);
+}
+
+.pdf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.pdf-hotspot {
+  position: absolute;
+  padding: 0;
+  border: 1px solid rgba(13, 115, 119, 0.35);
+  border-radius: 2px;
+  background: rgba(13, 115, 119, 0.05);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.pdf-hotspot:hover {
+  background: rgba(13, 115, 119, 0.14);
+}
+
+.pdf-hotspot.is-active {
+  border-color: #0d7377;
+  background: rgba(13, 115, 119, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.55);
+}
+
+.pdf-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  min-height: 160px;
+  color: #8a97a6;
+  font-size: 13px;
+  text-align: center;
+}
+
+.pdf-placeholder.is-error {
+  color: #b4544f;
+}
+
+.pdf-retry {
+  padding: 4px 12px;
+  border: 1px solid #d7dee7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #33475f;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pdf-retry:hover {
+  border-color: #0d7377;
+  color: #0d7377;
+}
+
+.pdf-rendering {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(22, 40, 63, 0.7);
+  color: #ffffff;
+  font-size: 11px;
+  pointer-events: none;
+}
+</style>

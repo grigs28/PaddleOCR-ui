@@ -68,16 +68,21 @@ export const useTaskStore = defineStore('task', {
       this.selectionLoading = false
       this._resetSelection()
     },
-    async selectTask(taskId) {
-      // 每次选择先递增序号并清空旧状态，避免切换期间继续显示上一个任务的结果
+    async selectTask(taskId, options = {}) {
+      const preserveView = options && options.preserveView === true
+      // 只有“同一任务且已有结果”的刷新才保留阅读视图与旧数据，避免闪烁
+      const sameTask = preserveView && !!taskId && this.selectedTaskId === taskId && this.selectedTask !== null
+      // 每次选择先递增序号；新任务或首次加载立刻清空旧状态
       const requestId = ++this._selectionSeq
-      this._resetSelection()
-      this.selectedTaskId = taskId || null
+      if (!sameTask) {
+        this._resetSelection()
+        this.selectedTaskId = taskId || null
+      }
       if (!taskId) {
         this.selectionLoading = false
         return
       }
-      this.selectionLoading = true
+      if (!sameTask) this.selectionLoading = true
       try {
         const { data } = await axios.get(`/api/v1/tasks/${taskId}`)
         // 只有最新请求且选中任务未变时才允许写入
@@ -99,11 +104,14 @@ export const useTaskStore = defineStore('task', {
       } catch {
         // 陈旧请求的失败不得清空当前最新选中的结果
         if (requestId !== this._selectionSeq || this.selectedTaskId !== taskId) return
-        this.selectedTask = null
-        this.selectedResult = ''
-        this.selectedResultJson = ''
-        this.selectedPpocrData = null
-        this.selectedPreview = null
+        // 同任务后台刷新失败时保留旧数据，不把正在阅读的结果清空
+        if (!sameTask) {
+          this.selectedTask = null
+          this.selectedResult = ''
+          this.selectedResultJson = ''
+          this.selectedPpocrData = null
+          this.selectedPreview = null
+        }
       } finally {
         // 只有最新请求可以结束 loading，避免旧请求提前把新请求标记为完成
         if (requestId === this._selectionSeq) this.selectionLoading = false
@@ -133,11 +141,11 @@ export const useTaskStore = defineStore('task', {
         if (data.progress !== undefined) task.progress = data.progress
         if (data.phase !== undefined) task.phase = data.phase
         if (data.processing_time !== undefined) task.processing_time = data.processing_time
-        // 完成时更新结果，但不清除
+        // 完成时刷新结果，但保留当前阅读视图，避免页码/高亮被重置
         if (data.status === 'completed' || data.status === 'failed') {
           if (data.processing_time) task.processing_time = data.processing_time
           if (this.selectedTaskId === taskId) {
-            this.selectTask(taskId)
+            this.selectTask(taskId, { preserveView: true })
           }
         }
         // 被取消/删除时从队列移除

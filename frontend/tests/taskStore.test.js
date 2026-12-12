@@ -296,3 +296,67 @@ test('新选择会重置页码、活动块与同步来源', async (t) => {
   assert.equal(store.selectedTaskId, 'B')
   assert.equal(store.selectedResult, 'result-B')
 })
+
+test('同任务完成刷新保留阅读视图，且刷新期间不闪空', async (t) => {
+  const store = freshStore()
+  let refreshResolve = null
+  let callCount = 0
+  t.mock.method(axios, 'get', () => {
+    callCount += 1
+    if (callCount === 1) return Promise.resolve(responseFor('A'))
+    return new Promise((resolve) => { refreshResolve = resolve })
+  })
+
+  await store.selectTask('A')
+  store.setCurrentPage(3, 'pdf')
+  store.setActiveBlock('3:1:0', 'text')
+
+  const refresh = store.selectTask('A', { preserveView: true })
+  // 刷新在途时保留旧结果和阅读视图，避免结果区闪烁
+  assert.equal(store.selectedTask.id, 'A')
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.currentPage, 3)
+  assert.equal(store.activeBlockKey, '3:1:0')
+  assert.equal(store.selectionLoading, false)
+
+  refreshResolve(responseFor('A', { result: 'result-A-fresh' }))
+  await refresh
+
+  assert.equal(store.selectedResult, 'result-A-fresh')
+  assert.equal(store.currentPage, 3)
+  assert.equal(store.activeBlockKey, '3:1:0')
+})
+
+test('updateTaskProgress 完成同任务时保留页码与活动块', async (t) => {
+  const store = freshStore()
+  mockGetByUrl(t, async () => responseFor('A', { result: 'result-A-fresh' }))
+
+  await store.selectTask('A')
+  store.addActiveTask({ id: 'A', status: 'processing', created_at: '2026-01-01T00:00:00Z' })
+  store.setCurrentPage(5, 'pdf')
+  store.setActiveBlock('5:2:0', 'text')
+
+  store.updateTaskProgress('A', { status: 'completed', processing_time: 12 })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  assert.equal(store.selectedTask.status, 'completed')
+  assert.equal(store.selectedResult, 'result-A-fresh')
+  assert.equal(store.currentPage, 5)
+  assert.equal(store.activeBlockKey, '5:2:0')
+})
+
+test('preserveView 只对同一任务生效，切换新任务仍重置阅读视图', async (t) => {
+  const store = freshStore()
+  mockGetByUrl(t, async (url) => responseFor(url.split('/').pop()))
+
+  await store.selectTask('A')
+  store.setCurrentPage(4, 'pdf')
+  store.setActiveBlock('4:0:0', 'pdf')
+
+  await store.selectTask('B', { preserveView: true })
+
+  assert.equal(store.selectedTaskId, 'B')
+  assert.equal(store.currentPage, 1)
+  assert.equal(store.activeBlockKey, null)
+  assert.equal(store.syncSource, null)
+})

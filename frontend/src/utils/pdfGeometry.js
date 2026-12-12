@@ -49,3 +49,44 @@ export function quadToBbox(quad) {
   if (xmax <= xmin || ymax <= ymin) return null
   return [xmin, ymin, xmax, ymax]
 }
+
+/**
+ * 页面在给定缩放下的显示尺寸（CSS 像素）。只影响 canvas 尺寸，不影响百分比矩形。
+ */
+export function scaledPageSize(width, height, scale) {
+  if (!isFiniteNumber(width) || !isFiniteNumber(height) || width <= 0 || height <= 0) return null
+  if (!isFiniteNumber(scale) || scale <= 0) return null
+  return { width: width * scale, height: height * scale }
+}
+
+/**
+ * 生成当前页的 overlay 热点。只保留 bbox 能可靠换算的块。
+ * 页宽高缺失时（如 PP-OCRv6）使用 PDF 实际视口尺寸回退；仍无法定位则不创建热点。
+ */
+export function pageOverlayBlocks(page, fallbackWidth = null, fallbackHeight = null) {
+  if (!page || !Array.isArray(page.blocks)) return []
+  const width = isFiniteNumber(page.width) && page.width > 0 ? page.width : fallbackWidth
+  const height = isFiniteNumber(page.height) && page.height > 0 ? page.height : fallbackHeight
+
+  const hotspots = []
+  for (const block of page.blocks) {
+    if (!block || typeof block !== 'object') continue
+    const rect = bboxToPercentRect(block.bbox, width, height)
+    if (!rect) continue
+    hotspots.push({
+      key: block.key,
+      label: block.label,
+      content: block.content,
+      rect,
+    })
+  }
+  return hotspots
+}
+
+/**
+ * 活动块 key 必须存在于当前页热点中；切换任务后残留的旧 key 不会高亮。
+ */
+export function activeOverlayKey(hotspots, activeBlockKey) {
+  if (!activeBlockKey || !Array.isArray(hotspots)) return null
+  return hotspots.some((block) => block && block.key === activeBlockKey) ? activeBlockKey : null
+}
