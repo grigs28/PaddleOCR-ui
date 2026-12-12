@@ -7,10 +7,12 @@
     <img v-else-if="preview.type === 'image'" :src="preview.url" class="file-preview-image" />
     <PdfViewer v-else-if="preview.type === 'pdf' && preview.url" class="file-preview-pdf"
       :src="preview.url" :task-id="taskId" :pages="pages" :current-page="currentPage"
-      :active-block-key="activeBlockKey" :scale="scale"
+      :active-block-key="activeBlockKey" :scale="scale" :overlay-enabled="overlayEnabled"
+      :sync-source="syncSource"
       @page-change="$emit('page-change', $event)"
       @scale-change="$emit('scale-change', $event)"
-      @block-select="$emit('block-select', $event)" />
+      @block-select="$emit('block-select', $event)"
+      @page-size="$emit('page-size', $event)" />
     <div v-else class="file-preview-unsupported">无法预览此文件类型</div>
   </div>
 </template>
@@ -48,9 +50,11 @@ defineProps({
   currentPage: { type: Number, default: 1 },
   activeBlockKey: { type: String, default: null },
   scale: { type: Number, default: 1 },
+  overlayEnabled: { type: Boolean, default: true },
+  syncSource: { type: String, default: null },
 })
 
-defineEmits(['page-change', 'scale-change', 'block-select'])
+defineEmits(['page-change', 'scale-change', 'block-select', 'page-size'])
 </script>
 
 <style scoped>

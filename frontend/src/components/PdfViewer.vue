@@ -77,9 +77,11 @@ const props = defineProps({
   currentPage: { type: Number, default: 1 },
   activeBlockKey: { type: String, default: null },
   scale: { type: Number, default: 1 },
+  overlayEnabled: { type: Boolean, default: true },
+  syncSource: { type: String, default: null },
 })
 
-const emit = defineEmits(['page-change', 'scale-change', 'block-select'])
+const emit = defineEmits(['page-change', 'scale-change', 'block-select', 'page-size'])
 
 const stageRef = ref(null)
 const canvasRef = ref(null)
@@ -145,6 +147,7 @@ const currentPageData = computed(() => {
 // PP-OCRv6 页宽高可能为 null；此时用 PDF 实际页尺寸回退，仍无法定位则不产生热点
 // 新页渲染完成前不展示旧页热点，避免页切换瞬间使用上一页尺寸
 const overlayBlocks = computed(() => {
+  if (!props.overlayEnabled) return []
   if (renderedPage.value !== currentDisplayPage.value) return []
   return pageOverlayBlocks(
     currentPageData.value,
@@ -190,6 +193,7 @@ function destroyDocument() {
   renderedPage.value = 0
   pageError.value = ''
   baseSize.value = { width: 0, height: 0 }
+  emit('page-size', null)
   clearCanvas()
 }
 
@@ -234,6 +238,8 @@ async function renderCurrentPage() {
       return
     }
     baseSize.value = { width: base.width, height: base.height }
+    // 把 PDF 实际视口尺寸交给结果面板，PP-OCRv6 缺页尺寸时用它回退
+    emit('page-size', { width: base.width, height: base.height })
 
     const display = scaledPageSize(base.width, base.height, effectiveScale.value)
     const renderScale = canvasRenderScale(
@@ -437,6 +443,38 @@ function toggleFitWidth() {
 function selectBlock(key) {
   emit('block-select', key)
 }
+
+// 结果面板点击块后，把对应热点滚动到 stage 视口中部。
+// 只有来源为 text 才滚动，PDF 自身点击不会触发，避免联动回环。
+async function scrollActiveBlockToCenter() {
+  if (!props.activeBlockKey || props.syncSource !== 'text') return
+  await nextTick()
+  if (!props.activeBlockKey || props.syncSource !== 'text') return
+  // 等待当前页渲染完成，避免用上一页的热点位置计算
+  if (renderedPage.value !== currentDisplayPage.value) return
+  const stage = stageRef.value
+  if (!stage) return
+  const hotspot = Array.from(stage.querySelectorAll('.pdf-hotspot'))
+    .find((element) => element.dataset.blockKey === props.activeBlockKey)
+  if (!hotspot) return
+  const stageRect = stage.getBoundingClientRect()
+  const hotspotRect = hotspot.getBoundingClientRect()
+  const targetTop = stage.scrollTop
+    + (hotspotRect.top - stageRect.top)
+    + hotspotRect.height / 2
+    - stage.clientHeight / 2
+  const targetLeft = stage.scrollLeft
+    + (hotspotRect.left - stageRect.left)
+    + hotspotRect.width / 2
+    - stage.clientWidth / 2
+  stage.scrollTop = Math.max(0, targetTop)
+  stage.scrollLeft = Math.max(0, targetLeft)
+}
+
+watch(
+  [() => props.activeBlockKey, () => props.syncSource, renderedPage, currentDisplayPage],
+  () => { scrollActiveBlockToCenter() },
+)
 
 onMounted(() => {
   const stage = stageRef.value

@@ -1,94 +1,258 @@
 <template>
-  <div style="height: 100%; display: flex; flex-direction: column;">
-    <!-- 工具栏 -->
-    <div style="display: flex; gap: 8px; margin-bottom: 8px; align-items: center;" v-if="pages.length">
-      <span style="font-size:12px; color:#909399;">{{ currentPage }}/{{ pages.length }} 页</span>
-      <el-slider v-model="zoom" :min="20" :max="200" style="width: 120px;" size="small" />
-      <span style="font-size:12px; color:#909399;">{{ zoom }}%</span>
+  <div class="ppocr-preview">
+    <div v-if="pages.length" class="ppocr-toolbar">
+      <button type="button" class="ppocr-nav" title="上一页" aria-label="上一页"
+        :disabled="displayPage <= 1" @click="goPage(-1)">‹</button>
+      <span class="ppocr-page-count">{{ displayPage }} / {{ pages.length }} 页</span>
+      <button type="button" class="ppocr-nav" title="下一页" aria-label="下一页"
+        :disabled="displayPage >= pages.length" @click="goPage(1)">›</button>
+      <el-slider :model-value="zoom" :min="20" :max="200" style="width: 120px;" size="small"
+        @update:model-value="$emit('zoom-change', $event)" />
+      <span class="ppocr-zoom">{{ zoom }}%</span>
     </div>
 
-    <!-- 纯文字层：白底，按坐标定位，文字始终可见 -->
-    <div style="flex:1; overflow:auto; background:#fafafa; border-radius:4px; display:flex; justify-content:center; padding:16px;">
-      <div v-for="(page, pi) in pages" :key="pi" v-show="pi + 1 === currentPage"
-           style="position:relative; background:#fff; box-shadow: 0 1px 4px rgba(0,0,0,.1);"
-           :style="panelStyle(page)">
-        <span v-for="(item, idx) in page.lines" :key="idx"
-              :style="lineStyle(page, item)"
-              :title="item.text + ' (' + Math.round(item.score * 100) + '%)'">
-          {{ item.text }}
-        </span>
+    <div v-if="!pages.length" class="ppocr-empty">暂无可视化文字层</div>
+    <div v-else ref="stageRef" class="ppocr-stage">
+      <div v-if="!currentPageData" class="ppocr-empty">本页没有数据</div>
+      <div v-else class="ppocr-panel" :data-page="currentPageData.pageNumber"
+        :style="panelStyle">
+        <div v-if="positionedLines.length === 0" class="ppocr-empty-page">
+          {{ currentPageData.blocks?.length ? '本页文字缺少可定位坐标' : '本页无文字' }}
+        </div>
+        <span v-for="line in positionedLines" :key="line.key" :ref="(el) => registerLineRef(line.key, el)"
+          class="ppocr-line" :class="{ 'is-active': line.key === activeBlockKey }"
+          :data-block-key="line.key" :style="lineStyle(line)" :title="line.title"
+          @click="selectLine(line)">{{ line.text }}</span>
       </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { bboxToPercentRect } from '../utils/pdfGeometry.js'
+import { clampPageNumber } from '../utils/resultView.js'
 
 const props = defineProps({
-  ocrData: { type: Array, default: () => [] }
+  pages: { type: Array, default: () => [] },
+  currentPage: { type: Number, default: 1 },
+  zoom: { type: Number, default: 100 },
+  activeBlockKey: { type: String, default: null },
+  syncSource: { type: String, default: null },
+  fallbackWidth: { type: Number, default: null },
+  fallbackHeight: { type: Number, default: null },
 })
 
-const zoom = ref(100)
-const currentPage = ref(1)
+const emit = defineEmits(['page-change', 'zoom-change', 'block-select'])
 
-const pages = computed(() => {
-  return props.ocrData.map(page => {
-    const texts = page.rec_texts || []
-    const polys = page.dt_polys || []
-    const scores = page.rec_scores || []
-    const lines = []
-    for (let i = 0; i < Math.min(texts.length, polys.length); i++) {
-      const p = polys[i]
-      const xs = p.flatMap(([x]) => [x])
-      const ys = p.flatMap(([, y]) => [y])
-      const left = Math.min(...xs)
-      const top = Math.min(...ys)
-      const w = Math.max(...xs) - left
-      const h = Math.max(...ys) - top
-      if (w > 0 && h > 0) {
-        lines.push({ text: texts[i] || '', poly: p, score: scores[i] ?? 1, left, top, w, h })
-      }
-    }
-    return {
-      width: page.width || 800,
-      height: page.height || 600,
-      lines
-    }
-  }).filter(p => p.lines.length)
-})
+const stageRef = ref(null)
+const lineElements = new Map()
 
-function panelStyle(page) {
-  const s = zoom.value / 100
-  return { width: (page.width * s) + 'px', height: (page.height * s) + 'px', flexShrink: 0 }
+const displayPage = computed(() => clampPageNumber(props.currentPage, props.pages.length))
+const currentPageData = computed(() => props.pages[displayPage.value - 1] || null)
+
+function positiveNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
 }
 
-function lineStyle(page, item) {
-  const s = zoom.value / 100
-  const fontSize = Math.max(8, item.h * s * 0.72)
+// 页宽高缺失时与 PDF 实际视口统一；仍缺失才回退默认画布
+const pageWidth = computed(() => (
+  positiveNumber(currentPageData.value?.width)
+  || positiveNumber(props.fallbackWidth)
+  || 800
+))
+const pageHeight = computed(() => (
+  positiveNumber(currentPageData.value?.height)
+  || positiveNumber(props.fallbackHeight)
+  || 600
+))
+
+const scale = computed(() => (Number.isFinite(props.zoom) ? Math.max(0.2, props.zoom / 100) : 1))
+
+const positionedLines = computed(() => {
+  const page = currentPageData.value
+  if (!page || !Array.isArray(page.blocks)) return []
+  const width = pageWidth.value
+  const height = pageHeight.value
+  const lines = []
+  for (const block of page.blocks) {
+    const rect = bboxToPercentRect(block?.bbox, width, height)
+    if (!rect) continue
+    const score = block.raw?.score
+    lines.push({
+      key: block.key,
+      text: block.content || '',
+      rect,
+      title: typeof score === 'number' ? `${block.content || ''} (${Math.round(score * 100)}%)` : (block.content || ''),
+    })
+  }
+  return lines
+})
+
+const panelStyle = computed(() => ({
+  width: `${pageWidth.value * scale.value}px`,
+  height: `${pageHeight.value * scale.value}px`,
+}))
+
+function lineStyle(line) {
+  const heightPx = (line.rect.height / 100) * pageHeight.value * scale.value
   return {
-    position: 'absolute',
-    left: (item.left / page.width * 100) + '%',
-    top: (item.top / page.height * 100) + '%',
-    width: (item.w / page.width * 100) + '%',
-    height: (item.h / page.height * 100) + '%',
-    fontSize: fontSize + 'px',
-    lineHeight: (item.h * s) + 'px',
-    color: '#303133',
-    whiteSpace: 'nowrap',
-    overflow: 'hidden',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    cursor: 'default',
-    transition: 'background .15s',
+    left: `${line.rect.left}%`,
+    top: `${line.rect.top}%`,
+    width: `${line.rect.width}%`,
+    height: `${line.rect.height}%`,
+    fontSize: `${Math.max(8, heightPx * 0.72)}px`,
+    lineHeight: `${heightPx}px`,
   }
 }
+
+function registerLineRef(key, element) {
+  if (element) lineElements.set(key, element)
+  else lineElements.delete(key)
+}
+
+function selectLine(line) {
+  if (!line?.key) return
+  if (line.key === props.activeBlockKey && props.syncSource === 'text') return
+  emit('block-select', line.key)
+}
+
+function goPage(delta) {
+  const next = clampPageNumber(displayPage.value + delta, props.pages.length)
+  if (next !== displayPage.value) emit('page-change', next)
+}
+
+// PDF 点击块后把当前页对应行滚动到视口中部；文本自身点击不触发滚动
+watch(
+  [() => props.activeBlockKey, () => props.currentPage],
+  async () => {
+    if (!props.activeBlockKey || props.syncSource === 'text') return
+    await nextTick()
+    const stage = stageRef.value
+    const element = lineElements.get(props.activeBlockKey)
+    if (!stage || !element) return
+    const stageRect = stage.getBoundingClientRect()
+    const elementRect = element.getBoundingClientRect()
+    const targetTop = stage.scrollTop
+      + (elementRect.top - stageRect.top)
+      + elementRect.height / 2
+      - stage.clientHeight / 2
+    const targetLeft = stage.scrollLeft
+      + (elementRect.left - stageRect.left)
+      + elementRect.width / 2
+      - stage.clientWidth / 2
+    stage.scrollTop = Math.max(0, targetTop)
+    stage.scrollLeft = Math.max(0, targetLeft)
+  },
+)
 </script>
 
 <style scoped>
-span:hover {
-  background: rgba(64, 158, 255, 0.12) !important;
+.ppocr-preview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.ppocr-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #d7dee7;
+  background: #ffffff;
+  color: #5d6b7e;
+  font-size: 12px;
+}
+
+.ppocr-nav {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #d7dee7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #33475f;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ppocr-nav:hover:not(:disabled) {
+  border-color: #0d7377;
+  color: #0d7377;
+}
+
+.ppocr-nav:disabled {
+  color: #b7c2cd;
+  cursor: not-allowed;
+}
+
+.ppocr-page-count,
+.ppocr-zoom {
+  font-family: var(--ocr-font-mono, ui-monospace, monospace);
+  white-space: nowrap;
+}
+
+.ppocr-stage {
+  flex: 1 1 auto;
+  display: flex;
+  justify-content: center;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  background: #fafafa;
+}
+
+.ppocr-panel {
+  position: relative;
+  flex-shrink: 0;
+  align-self: flex-start;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+}
+
+.ppocr-line {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 2px;
+  color: #303133;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ppocr-line:hover {
+  background: rgba(13, 115, 119, 0.12);
   z-index: 1;
+}
+
+.ppocr-line.is-active {
+  background: rgba(13, 115, 119, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.7);
+  z-index: 2;
+}
+
+.ppocr-empty,
+.ppocr-empty-page {
+  padding: 40px 16px;
+  color: #c0c4cc;
+  font-size: 13px;
+  text-align: center;
+}
+
+.ppocr-empty-page {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 </style>

@@ -1,59 +1,268 @@
 <template>
-  <div style="height: 100%; display: flex; flex-direction: column;">
-    <div v-if="taskId" style="display: flex; gap: 8px; margin-bottom: 8px; align-items: center;">
+  <div class="markdown-preview">
+    <div v-if="taskId" class="markdown-toolbar">
       <el-button-group>
-        <el-button :type="viewMode === 'md' ? 'primary' : ''" size="small" @click="viewMode = 'md'">Markdown</el-button>
-        <el-button v-if="ppocrData" :type="viewMode === 'visual' ? 'primary' : ''" size="small" @click="viewMode = 'visual'">可视化</el-button>
-        <el-button :type="viewMode === 'text' ? 'primary' : ''" size="small" @click="viewMode = 'text'">纯文本</el-button>
-        <el-button v-if="resultJson" :type="viewMode === 'json' ? 'primary' : ''" size="small" @click="viewMode = 'json'">JSON</el-button>
+        <el-button v-if="showBlocksTab" :type="viewMode === 'blocks' ? 'primary' : ''"
+          size="small" @click="viewMode = 'blocks'">块视图</el-button>
+        <el-button v-if="showVisualTab" :type="viewMode === 'visual' ? 'primary' : ''"
+          size="small" @click="viewMode = 'visual'">可视化</el-button>
+        <el-button :type="viewMode === 'md' ? 'primary' : ''"
+          size="small" @click="viewMode = 'md'">Markdown</el-button>
+        <el-button :type="viewMode === 'text' ? 'primary' : ''"
+          size="small" @click="viewMode = 'text'">纯文本</el-button>
+        <el-button :type="viewMode === 'json' ? 'primary' : ''"
+          size="small" @click="viewMode = 'json'">JSON</el-button>
       </el-button-group>
       <el-button size="small" @click="copyResult">复制</el-button>
     </div>
-    <!-- PP-OCRv6 可视化文字层（纯文字，无原图） -->
-    <div v-if="viewMode === 'visual' && ppocrData" style="flex: 1; overflow: hidden;">
-      <PPOCRPreview :ocrData="ppocrData" />
+
+    <!-- PP-OCRv6 受控文字层：只渲染当前页 -->
+    <div v-if="viewMode === 'visual'" class="markdown-body-area markdown-visual">
+      <PPOCRPreview v-if="pages.length" :pages="pages" :current-page="currentPage"
+        :zoom="visualZoom" :active-block-key="activeBlockKey" :sync-source="syncSource"
+        :fallback-width="fallbackWidth" :fallback-height="fallbackHeight"
+        @page-change="$emit('page-change', $event)"
+        @zoom-change="visualZoom = $event"
+        @block-select="$emit('block-select', $event, currentSafePage)" />
+      <div v-else class="markdown-empty">暂无可视化文字层</div>
     </div>
-    <!-- Markdown / 纯文本 / JSON 模式 -->
-    <div v-else style="flex: 1; overflow: auto; padding: 16px; background: #fff; border-radius: 4px;">
-      <div v-if="!result" style="color: #c0c4cc; text-align: center; padding: 40px;">选择已完成任务查看结果</div>
-      <div v-else-if="viewMode === 'md'" v-html="renderedHtml" class="markdown-body" style="word-break: break-word; overflow-wrap: break-word;"></div>
-      <pre v-else-if="viewMode === 'json'" style="white-space: pre-wrap; word-break: break-word; font-size: 13px;">{{ formattedJson }}</pre>
-      <pre v-else style="white-space: pre-wrap; word-break: break-word; font-size: 14px;">{{ plainText }}</pre>
+
+    <!-- VL 块视图：只渲染当前页块 -->
+    <div v-else-if="viewMode === 'blocks'" ref="blocksBodyRef" class="markdown-body-area markdown-blocks">
+      <div v-if="!currentPageData" class="markdown-empty">暂无可用的分页结果</div>
+      <div v-else-if="currentPageBlocks.length === 0" class="markdown-empty">本页没有可显示的块</div>
+      <section v-for="block in currentPageBlocks" :key="block.key" :ref="(el) => registerBlockRef(block.key, el)"
+        class="markdown-block" :class="{ 'is-active': block.key === activeBlockKey }"
+        :data-page="currentPageData.pageNumber" :data-block-key="block.key"
+        tabindex="0" @click="selectBlock(block)" @focus="selectBlock(block)">
+        <div v-if="block.label && block.label !== 'text'" class="markdown-block-label">{{ block.label }}</div>
+        <div class="markdown-body" v-html="block.html"></div>
+      </section>
+    </div>
+
+    <!-- Markdown / 纯文本 / JSON -->
+    <div v-else class="markdown-body-area markdown-plain">
+      <div v-if="!result && viewMode !== 'json'" class="markdown-empty">选择已完成任务查看结果</div>
+      <div v-else-if="viewMode === 'md'" v-html="renderedHtml" class="markdown-body"></div>
+      <pre v-else-if="viewMode === 'text'" class="markdown-text">{{ plainText }}</pre>
+      <ResultJsonView v-else-if="viewMode === 'json'" ref="jsonViewRef" :raw="resultJson"
+        :pages="pages" :current-page="currentPage" :task-id="taskId" />
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import MarkdownIt from 'markdown-it'
 import PPOCRPreview from './PPOCRPreview.vue'
+import ResultJsonView from './ResultJsonView.vue'
+import { clampPageNumber } from '../utils/resultView.js'
+import { sanitizeHtml } from '../utils/sanitizeHtml.js'
 
-const props = defineProps({ result: String, resultJson: String, taskId: Number, ppocrData: { type: Array, default: null } })
-const viewMode = ref(props.ppocrData ? 'visual' : 'md')
-const md = new MarkdownIt({ html: true, linkify: true, breaks: true }).enable('table')
-
-const renderedHtml = computed(() => props.result ? md.render(props.result) : '')
-const plainText = computed(() => props.result || '')
-const formattedJson = computed(() => {
-  if (!props.resultJson) return ''
-  try { return JSON.stringify(JSON.parse(props.resultJson), null, 2) }
-  catch { return props.resultJson }
+const props = defineProps({
+  result: { type: String, default: '' },
+  resultJson: { type: [String, Object, Array], default: '' },
+  taskId: { type: Number, default: null },
+  pages: { type: Array, default: () => [] },
+  mode: { type: String, default: 'legacy' },
+  engine: { type: String, default: '' },
+  currentPage: { type: Number, default: 1 },
+  activeBlockKey: { type: String, default: null },
+  syncSource: { type: String, default: null },
+  fallbackWidth: { type: Number, default: null },
+  fallbackHeight: { type: Number, default: null },
 })
 
-const copyResult = async () => {
-  await navigator.clipboard.writeText(props.result || '')
-  ElMessage.success('已复制')
+const emit = defineEmits(['page-change', 'block-select'])
+
+const md = new MarkdownIt({ html: true, linkify: true, breaks: true }).enable('table')
+
+const viewMode = ref('md')
+const visualZoom = ref(100)
+const blocksBodyRef = ref(null)
+const jsonViewRef = ref(null)
+const blockElements = new Map()
+
+const isMineru = computed(() => String(props.engine || '').toLowerCase() === 'mineru')
+const showBlocksTab = computed(() => !isMineru.value && props.mode === 'blocks' && props.pages.length > 0)
+const showVisualTab = computed(() => !isMineru.value && props.mode === 'lines' && props.pages.length > 0)
+const currentSafePage = computed(() => clampPageNumber(props.currentPage, props.pages.length))
+const currentPageData = computed(() => {
+  if (!props.pages.length) return null
+  const pageNumber = currentSafePage.value
+  return props.pages.find((page) => page && page.pageNumber === pageNumber)
+    || props.pages[pageNumber - 1]
+    || null
+})
+
+const renderedHtml = computed(() => (props.result ? sanitizeHtml(md.render(props.result)) : ''))
+const plainText = computed(() => props.result || '')
+
+// 只渲染当前页块；markdown-it 生成后立即消毒
+const currentPageBlocks = computed(() => {
+  const page = currentPageData.value
+  if (!page || !Array.isArray(page.blocks)) return []
+  return page.blocks.map((block) => ({
+    ...block,
+    html: sanitizeHtml(md.render(block.content || '')),
+  }))
+})
+
+function defaultViewMode() {
+  if (showVisualTab.value) return 'visual'
+  if (showBlocksTab.value) return 'blocks'
+  return 'md'
 }
 
-const handleDownload = (format) => {
-  if (props.taskId) {
-    window.open(`/api/v1/files/${props.taskId}/download?format=${format}`, '_blank')
+function registerBlockRef(key, element) {
+  if (element) blockElements.set(key, element)
+  else blockElements.delete(key)
+}
+
+function selectBlock(block) {
+  if (!block || !block.key) return
+  if (block.key === props.activeBlockKey && props.syncSource === 'text') return
+  emit('block-select', block.key, currentPageData.value?.pageNumber ?? currentSafePage.value)
+}
+
+// 来源不是文本自身时（PDF 点击），把活动块滚动到视口中部
+watch(
+  [() => props.activeBlockKey, () => props.currentPage, viewMode],
+  async () => {
+    if (viewMode.value !== 'blocks') return
+    if (!props.activeBlockKey || props.syncSource === 'text') return
+    await nextTick()
+    const body = blocksBodyRef.value
+    const element = blockElements.get(props.activeBlockKey)
+    if (!body || !element) return
+    const bodyRect = body.getBoundingClientRect()
+    const elementRect = element.getBoundingClientRect()
+    const target = body.scrollTop
+      + (elementRect.top - bodyRect.top)
+      + elementRect.height / 2
+      - body.clientHeight / 2
+    body.scrollTop = Math.max(0, target)
+  },
+)
+
+// 切换任务或结果形态变化时重算默认视图；同任务后台刷新不打断当前页签。
+// 只看“是否已有页数据”，避免刷新时页数变化把用户页签重置。
+watch(
+  () => [props.taskId, props.engine, props.mode, props.pages.length > 0],
+  () => {
+    visualZoom.value = 100
+    viewMode.value = defaultViewMode()
+  },
+  { immediate: true },
+)
+
+function getCopyText() {
+  if (viewMode.value === 'blocks') {
+    return currentPageBlocks.value.map((block) => block.content || '').filter(Boolean).join('\n\n')
   }
+  if (viewMode.value === 'visual') {
+    const blocks = currentPageData.value?.blocks || []
+    return blocks.map((block) => block.content || '').filter(Boolean).join('\n')
+  }
+  if (viewMode.value === 'json') {
+    return jsonViewRef.value?.getCopyText?.() || ''
+  }
+  return props.result || ''
+}
+
+async function copyResult() {
+  const text = getCopyText()
+  if (!text) {
+    ElMessage.warning('当前视图没有可复制的内容')
+    return
+  }
+  await navigator.clipboard.writeText(text)
+  ElMessage.success('已复制')
 }
 </script>
 
 <style scoped>
+.markdown-preview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.markdown-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.markdown-body-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.markdown-visual {
+  padding: 0;
+}
+
+.markdown-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+.markdown-empty {
+  padding: 40px 16px;
+  color: #c0c4cc;
+  font-size: 13px;
+  text-align: center;
+}
+
+.markdown-block {
+  position: relative;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  outline: none;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.markdown-block:hover {
+  background: #f5f9f9;
+}
+
+.markdown-block:focus-visible {
+  border-color: rgba(13, 115, 119, 0.55);
+}
+
+.markdown-block.is-active {
+  border-color: rgba(13, 115, 119, 0.65);
+  background: #e6f2f1;
+  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.25);
+}
+
+.markdown-block-label {
+  margin-bottom: 4px;
+  color: #0d7377;
+  font-family: var(--ocr-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
 .markdown-body {
   font-size: 14px;
   line-height: 1.7;
@@ -72,7 +281,7 @@ const handleDownload = (format) => {
 .markdown-body pre code { background: none; padding: 0; color: inherit; }
 .markdown-body img { max-width: 100%; height: auto; margin: 8px 0; }
 .markdown-body hr { border: none; border-top: 1px solid #e4e7ed; margin: 16px 0; }
-/* 表格样式 — 单线 */
+/* 表格样式 — 单线；消毒后仍需保留正常表格 */
 .markdown-body table {
   width: 100%;
   border-collapse: collapse;
@@ -104,7 +313,6 @@ const handleDownload = (format) => {
 .markdown-body table tr:nth-child(even):hover td {
   background: #f5f7fa;
 }
-/* HPS 返回的内联样式表格也做兜底 */
 .markdown-body table td[style*="text-align: center"] {
   text-align: center;
 }

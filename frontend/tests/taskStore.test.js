@@ -255,6 +255,23 @@ test('setPdfScale 只接受正数', () => {
   }
 })
 
+test('setPdfPageSize 只接受有效尺寸，切换任务时清空', async (t) => {
+  const store = freshStore()
+  mockGetByUrl(t, async (url) => responseFor(url.split('/').pop()))
+
+  store.setPdfPageSize({ width: 595.3, height: 841.9 })
+  assert.deepEqual(store.pdfPageSize, { width: 595.3, height: 841.9 })
+
+  for (const invalid of [null, {}, { width: 0, height: 10 }, { width: 10, height: NaN }]) {
+    store.setPdfPageSize(invalid)
+    assert.equal(store.pdfPageSize, null)
+  }
+
+  store.setPdfPageSize({ width: 600, height: 800 })
+  await store.selectTask('B')
+  assert.equal(store.pdfPageSize, null)
+})
+
 test('请求失败时清空旧结果并结束 loading，不残留串数据', async (t) => {
   const store = freshStore()
   mockGetByUrl(t, async (url) => {

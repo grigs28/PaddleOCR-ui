@@ -36,6 +36,7 @@ export const useTaskStore = defineStore('task', {
     activeBlockKey: null,
     syncSource: null,     // 'pdf' | 'text' | null，标记最近一次联动来源
     pdfScale: 1,
+    pdfPageSize: null,    // 当前 PDF 页实际视口尺寸，供 PP-OCR 缺失页宽高时回退
     _selectionSeq: 0,     // 单调递增的选择请求序号，只有最新请求可写状态
   }),
   getters: {
@@ -61,6 +62,7 @@ export const useTaskStore = defineStore('task', {
       this.currentPage = 1
       this.activeBlockKey = null
       this.syncSource = null
+      this.pdfPageSize = null
     },
     // 外部主动清空：同时作废所有在途请求
     clearSelectedTask() {
@@ -133,6 +135,16 @@ export const useTaskStore = defineStore('task', {
     setPdfScale(scale) {
       if (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0) return
       this.pdfScale = scale
+    },
+    setPdfPageSize(size) {
+      const width = size?.width
+      const height = size?.height
+      if (typeof width === 'number' && Number.isFinite(width) && width > 0
+        && typeof height === 'number' && Number.isFinite(height) && height > 0) {
+        this.pdfPageSize = { width, height }
+        return
+      }
+      this.pdfPageSize = null
     },
     updateTaskProgress(taskId, data) {
       const task = this.activeTasks.find(t => t.id === taskId)

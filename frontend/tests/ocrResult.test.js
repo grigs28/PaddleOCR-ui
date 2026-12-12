@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { JSDOM } from 'jsdom'
+
 import { normalizeOcrResult } from '../src/utils/ocrResult.js'
+import {
+  clampPageNumber,
+  formatResultJson,
+  prefixBlockKeys,
+  selectPageRaw,
+} from '../src/utils/resultView.js'
+import { sanitizeHtml } from '../src/utils/sanitizeHtml.js'
 
 const vlSample = {
   result: {
@@ -196,4 +205,149 @@ test('规范化不修改原始对象', () => {
   const snapshot = JSON.stringify(vlSample)
   normalizeOcrResult({ engine: 'vl16', resultJson: vlSample })
   assert.equal(JSON.stringify(vlSample), snapshot)
+})
+
+test('VL/PP/MinerU 当前页 raw 与页码一致，legacy 不伪造页 raw', () => {
+  const vl = normalizeOcrResult({ engine: 'vl16', resultJson: vlSample })
+  const vlPage2 = selectPageRaw(vl.pages, 2)
+  assert.equal(vlPage2.pageNumber, 2)
+  assert.equal(vlPage2.raw, vlSample.result.layoutParsingResults[1].prunedResult)
+  const vlJson = formatResultJson({ raw: vl.raw, pages: vl.pages, currentPage: 2 })
+  assert.equal(vlJson.mode, 'page')
+  assert.equal(vlJson.pageNumber, 2)
+  assert.match(vlJson.text, /"parsing_res_list": \[\]/)
+  assert.doesNotMatch(vlJson.text, /第一段/)
+
+  const pp = normalizeOcrResult({ engine: 'ppocrv6', ppocrData: ppSample })
+  const ppPage1 = selectPageRaw(pp.pages, 1)
+  const ppPage2 = selectPageRaw(pp.pages, 2)
+  assert.equal(ppPage1.raw, ppSample[0])
+  assert.equal(ppPage2.raw, ppSample[1])
+  assert.equal(formatResultJson({ pages: pp.pages, currentPage: 1 }).text.includes('甲方'), true)
+  assert.equal(formatResultJson({ pages: pp.pages, currentPage: 2 }).text.includes('甲方'), false)
+
+  const mineruRaw = [
+    { type: 'text', text: '第一页内容', page_idx: 0, bbox: [10, 20, 110, 40] },
+    { type: 'title', text: '第三页标题', page_idx: 2, bbox: [5, 5, 60, 25] },
+  ]
+  const mineru = normalizeOcrResult({ engine: 'mineru', resultJson: mineruRaw })
+  const mineruPage3 = selectPageRaw(mineru.pages, 3)
+  assert.equal(mineruPage3.raw.page_idx, 2)
+  assert.match(formatResultJson({ pages: mineru.pages, currentPage: 3 }).text, /第三页标题/)
+  assert.doesNotMatch(formatResultJson({ pages: mineru.pages, currentPage: 1 }).text, /第三页标题/)
+
+  const legacy = normalizeOcrResult({
+    engine: 'mineru',
+    resultJson: [{ type: 'text', text: '没有页码' }],
+  })
+  assert.equal(legacy.mode, 'legacy')
+  assert.deepEqual(legacy.pages, [])
+  assert.equal(selectPageRaw(legacy.pages, 1), null)
+  const legacyJson = formatResultJson({
+    raw: [{ type: 'text', text: '没有页码' }],
+    pages: legacy.pages,
+    currentPage: 1,
+  })
+  assert.equal(legacyJson.mode, 'legacy')
+  assert.match(legacyJson.text, /没有页码/)
+})
+
+test('300 页样本只按页下标格式化当前页，不整篇字符串化', () => {
+  const pages = Array.from({ length: 300 }, (_, index) => ({
+    pageNumber: index + 1,
+    width: 100,
+    height: 100,
+    blocks: [],
+    raw: {
+      pageNumber: index + 1,
+      marker: `MARKER_${String(index + 1).padStart(4, '0')}`,
+    },
+  }))
+
+  const current = formatResultJson({ raw: { pages }, pages, currentPage: 150 })
+  assert.equal(current.mode, 'page')
+  assert.equal(current.pageNumber, 150)
+  assert.match(current.text, /MARKER_0150/)
+  assert.doesNotMatch(current.text, /MARKER_0001/)
+  assert.doesNotMatch(current.text, /MARKER_0300/)
+  // 整篇 300 页缩进字符串化会远大于单页输出
+  assert.ok(current.text.length < 1000, `输出应只包含当前页，实际 ${current.text.length} 字符`)
+
+  const clampedLow = formatResultJson({ pages, currentPage: 0 })
+  const clampedHigh = formatResultJson({ pages, currentPage: 999 })
+  assert.equal(clampedLow.pageNumber, 1)
+  assert.equal(clampedHigh.pageNumber, 300)
+
+  const legacy = formatResultJson({
+    raw: 'x'.repeat(200_050),
+    pages: [],
+    currentPage: 1,
+  })
+  assert.equal(legacy.mode, 'legacy')
+  assert.equal(legacy.truncated, true)
+  assert.equal(legacy.text.length, 200_000)
+})
+
+test('clampPageNumber 安全钳制非法和越界页码', () => {
+  assert.equal(clampPageNumber(0, 5), 1)
+  assert.equal(clampPageNumber(3, 5), 3)
+  assert.equal(clampPageNumber(9, 5), 5)
+  assert.equal(clampPageNumber(2.9, 5), 2)
+  assert.equal(clampPageNumber('3', 5), 1)
+  assert.equal(clampPageNumber(NaN, 5), 1)
+  assert.equal(clampPageNumber(4, 0), 4)
+  assert.equal(clampPageNumber(4, null), 4)
+})
+
+test('prefixBlockKeys 让不同任务的同名块 key 唯一且不修改入参', () => {
+  const pages = [
+    {
+      pageNumber: 1,
+      width: 100,
+      height: 100,
+      raw: {},
+      blocks: [{ key: '1:0:0', content: '块' }],
+    },
+  ]
+  const snapshot = JSON.stringify(pages)
+  const first = prefixBlockKeys(pages, 11)
+  const second = prefixBlockKeys(pages, 22)
+
+  assert.equal(first[0].blocks[0].key, '11:1:0:0')
+  assert.equal(second[0].blocks[0].key, '22:1:0:0')
+  assert.notEqual(first[0].blocks[0].key, second[0].blocks[0].key)
+  assert.equal(JSON.stringify(pages), snapshot)
+})
+
+test('sanitizeHtml 移除脚本/事件/javascript URI，保留表格与 data 属性', () => {
+  const { window } = new JSDOM('<!doctype html><html><body></body></html>')
+  const dirty = [
+    '<script>alert(1)</script>',
+    '<img src="x" onerror="alert(2)">',
+    '<a id="js" href="javascript:alert(3)" onclick="alert(4)">js</a>',
+    '<a id="proto" href="//evil.example/x">proto</a>',
+    '<img id="data" src="data:image/png;base64,AAAA">',
+    '<a id="relative" href="/api/v1/files/1/download">相对</a>',
+    '<a id="external" href="https://example.com/doc">外链</a>',
+    '<a id="mail" href="mailto:a@example.com">邮件</a>',
+    '<table data-page="2" data-block-key="2:7:0"><tbody><tr><td>单元格</td></tr></tbody></table>',
+  ].join('')
+
+  const clean = sanitizeHtml(dirty, window)
+
+  assert.doesNotMatch(clean, /<script/i)
+  assert.doesNotMatch(clean, /onerror|onclick/i)
+  assert.doesNotMatch(clean, /javascript:/i)
+  assert.doesNotMatch(clean, /data:image/i)
+  assert.doesNotMatch(clean, /href="\/\/evil\.example/i)
+  assert.match(clean, /<table[^>]*data-page="2"[^>]*data-block-key="2:7:0"/)
+  assert.match(clean, /<td>单元格<\/td>/)
+  assert.match(clean, /href="\/api\/v1\/files\/1\/download"/)
+  assert.match(clean, /href="https:\/\/example\.com\/doc"/)
+  assert.match(clean, /href="mailto:a@example\.com"/)
+  window.close()
+})
+
+test('sanitizeHtml 在无 DOM 时返回空串而不是未消毒内容', () => {
+  assert.equal(sanitizeHtml('<script>alert(1)</script>', null), '')
 })
