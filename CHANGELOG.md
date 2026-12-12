@@ -12,12 +12,15 @@
 - 新增公共 `validate_engine()`：`POST /api/v1/tasks` 与 `POST /api/v1/convert/markdown` 的 PDF 分支在写上传文件之前校验，禁用 v6 返回稳定 409、未知引擎返回 400，不再静默降级 MinerU；`convert/markdown` 的 DOCX/DOC 直转忽略 `engine`，禁用 v6 不会误伤 Office 转换。
 - PP-OCRv6 客户端复用 VL 的 503/504 指数退避重试与 `OCR_RETRY_*` 总预算，覆盖 5562 冷启动（ensure `wait_s=180`；3 次尝试与 5/10 秒退避约 555 秒，且受总预算与单次超时约束），绝不无限重试。
 - 同步更新 `docs/API.md`、`docs/PaddleOCR API说明文档.md`：全局开关默认 false 仅影响新任务、禁用 v6 409、未知引擎 400 不降级、capabilities 脱敏、`convert/markdown` 的 `engine` 仅 PDF、v6 单次 900s/额外 600s 预算与最坏总时长。
+- 打包修复：`docker/Dockerfile` 新增 `COPY .env.example .env.example`（真实 `.env` 仍由运行时挂载，绝不进镜像），修复容器内 `test_env_example_defaults_to_false` 读取 `/app/.env.example` 失败；新增 Dockerfile 静态检查与容器 `/app/.env.example` 运行时检查。
 
 ### 部署
 - 08 已在用 v6：发布 1.5.10 前先在 08 `.env` 写入 `PPOCRV6_ENABLED=true` 并验证 capabilities，再部署，避免默认关闭阻断新的 v6 任务；部署后由管理员通过勾选决定是否停用。
+- 已验证：提前把 `PPOCRV6_ENABLED=true` 写入旧 1.5.9 的 `.env` 会因 pydantic 不认识该设置而无法重启；已恢复备份，改为在新镜像切换时写入。
+- 已验证：旧镜像缺少 `/app/.env.example` 会使容器测试 `test_env_example_defaults_to_false` 报 1 个错误（其余 67 项通过、capabilities=true）；本版本补齐后需复验容器测试。
 
 ### 测试
-- 控制器 345 项、后端 68 项（46 subtests）、前端 113 项全部通过，前端生产构建成功；新增覆盖默认 false、管理员 bool 写入/字符串解析/非法值、普通用户只读、两个提交路由上传前拒绝、非法不降级、DOCX/DOC 在 v6 禁用时仍直转、历史/在途不受影响、capabilities 脱敏、v6 503/504 重试与总预算、前端勾选/复位/管理后台布尔开关。协调者真实 Chrome 回归 14 断言通过（管理员启用/禁用、v6 选项禁用与复位、普通用户只读）。
+- 控制器 345 项、后端 72 项通过（1 skip 为容器内运行时检查，46 subtests）、前端 113 项全部通过，前端生产构建成功；新增覆盖默认 false、管理员 bool 写入/字符串解析/非法值、普通用户只读、两个提交路由上传前拒绝、非法不降级、DOCX/DOC 在 v6 禁用时仍直转、历史/在途不受影响、capabilities 脱敏、v6 503/504 重试与总预算、前端勾选/复位/管理后台布尔开关、Dockerfile 与容器 `.env.example` 检查。协调者真实 Chrome 回归 14 断言通过（管理员启用/禁用、v6 选项禁用与复位、普通用户只读）。
 
 ## [1.5.9] - 2026-12-12
 

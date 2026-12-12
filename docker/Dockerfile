@@ -28,6 +28,10 @@ COPY backend/ backend/
 # 更新日志（版本号来源）
 COPY CHANGELOG.md .
 
+# 配置模板：容器内测试与首次启动需要 .env.example；
+# 真实 .env 含密码，由运行时挂载，绝不 COPY 进镜像。
+COPY .env.example .env.example
+
 # 复制前端构建产物
 COPY frontend/dist/ static/
 

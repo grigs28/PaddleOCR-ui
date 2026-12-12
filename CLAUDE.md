@@ -17,6 +17,7 @@ npm run dev                                                # 开发服务器 :30
 npm run build                                              # 产物输出到 frontend/dist/
 
 # Docker（构建镜像前必须先生成 frontend/dist/，Dockerfile 会 COPY 到 /app/static）
+# 镜像同时 COPY .env.example 供容器内测试/首次启动使用；真实 .env 由运行时挂载，绝不进镜像。
 # 本机网络经过 TLS 代理，构建时需注入代理根 CA（BuildKit secret）：
 cd frontend && npm run build
 docker build --secret id=tproxy_ca,src=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
@@ -210,6 +211,8 @@ bash start.sh
 
 - 配置文件从 `.env.example` 复制；`.env` 含密码，不要提交。
 - `PPOCRV6_ENABLED` 新安装默认 `false`。08 已在用 v6：发布 1.5.10 前必须先在 08 `.env` 写入 `PPOCRV6_ENABLED=true` 并验证 `/api/v1/engines/capabilities`，否则升级后默认关闭会阻止新的 v6 任务；部署后由管理员通过勾选决定是否停用。
+- 旧 1.5.9 不认识 `PPOCRV6_ENABLED`，提前写入会导致旧进程无法重启；必须在切换到 1.5.10 镜像时再写入（或在旧版本恢复备份）。
+- Docker 镜像必须包含 `/app/.env.example`（`COPY .env.example .env.example`），否则容器内 `test_env_example_defaults_to_false` 失败；不得 COPY 真实 `.env`。
 - `SECRET_KEY` 用于 session token 加密，生产环境务必更换。
 - LibreOffice 并发转换使用独立 `UserInstallation` profile 避免锁冲突；超时由 `libreoffice_timeout` 控制。
 - Docker 镜像已内置 `fonts-wqy-microhei`，并 COPY `.fonts/` 下的工程字体；`.fonts/` 不入 git。**构建镜像时 `.fonts/` 目录必须存在**，否则 `COPY .fonts/` 会直接失败。
