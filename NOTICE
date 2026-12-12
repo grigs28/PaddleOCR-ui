@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.6
+PaddleOCR Web UI v1.5.7
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,9 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-12  v1.5.7 legacy 长 Markdown 按顶层块原始行区间分块，首帧只渲染第一段、
+           后续逐帧追加并复用整篇 references；复制/下载、VL/PP 联动和外部
+           OCR 契约不变，未新增依赖。
 2026-12-12  v1.5.6 DOC/DOCX 新增异步原文件预览缓存与状态 UI；独立预览超时、
            原子发布、ZIP 排除缓存；外部 OCR API、权限与结果下载契约不变。
 2026-12-12  v1.5.5 任务详情支持轻量元数据响应与独立结果端点；工作台优先显示

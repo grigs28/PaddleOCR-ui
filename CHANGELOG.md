@@ -4,6 +4,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.7] - 2026-12-12
+
+### 优化
+- legacy 长 Markdown（严格超过 200,000 字符）改为按顶层块原始行区间分块：首帧只渲染/消毒第一段，后续段通过 `requestAnimationFrame`（无 rAF 时回退 timeout）逐段追加；目标分段约 50,000 字符，单个超大块保持完整
+- 整篇只解析一次并复用 `env.references`，跨分段的 `[text][id]` 引用链接仍可解析；同一结果缓存分段，切换页签不重复整篇解析
+- 首屏外分段使用 `content-visibility: auto` 与 `contain-intrinsic-size: auto`，首段不应用，避免屏幕外段阻塞首屏布局与绘制
+- 分块仅对 Markdown 页签 + legacy + 大结果启用；VL 块视图、PP-OCRv6 文字层和 MinerU 现有结果路径不产生分块 DOM
+
+### 不变
+- 复制仍使用原始完整 Markdown，结果下载、外部 OCR API 和权限契约不变；VL/PP 双向联动、Office 预览和 Task 2 恢复守卫未改
+
+### 测试
+- 前端 95 项、后端 44 项全部通过，生产构建成功；覆盖阈值、表格/围栏/HTML 块边界、单个超大块、无丢失无重复、跨段引用、`data:image`/XSS、调度取消和 VL/PP 不分块
+- 真实 Chrome 使用 683KB / 473,983 字符样本：首帧仅 1 段，逐帧追加至最终 11 段（含 XSS 探针；原样本 10 段）；最终文本哈希、53 个表格、8 张 data 图片与原始渲染一致，复制内容仍为完整 Markdown，无脚本/事件属性执行，VL 大结果 Markdown 页签不产生分块 DOM
+
 ## [1.5.6] - 2026-12-12
 
 ### 新增

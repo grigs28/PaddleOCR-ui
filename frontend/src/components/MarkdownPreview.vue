@@ -52,7 +52,15 @@
     <!-- Markdown / 纯文本 / JSON -->
     <div v-else class="markdown-body-area markdown-plain">
       <div v-if="!result && viewMode !== 'json'" class="markdown-empty">选择已完成任务查看结果</div>
-      <div v-else-if="viewMode === 'md'" v-html="renderedHtml" class="markdown-body"></div>
+      <div v-else-if="viewMode === 'md'" class="markdown-body">
+        <!-- 长 legacy Markdown：首屏只挂第一段，后续段逐帧追加 -->
+        <template v-if="isChunkedMarkdown">
+          <div v-for="(chunkHtml, chunkIndex) in chunkedHtml" :key="chunkIndex"
+            class="markdown-chunk" :class="{ 'markdown-chunk--deferred': chunkIndex > 0 }"
+            :data-markdown-chunk="chunkIndex" v-html="chunkHtml"></div>
+        </template>
+        <div v-else v-html="renderedHtml"></div>
+      </div>
       <pre v-else-if="viewMode === 'text'" class="markdown-text">{{ plainText }}</pre>
       <ResultJsonView v-else-if="viewMode === 'json'" ref="jsonViewRef" :raw="resultJson"
         :pages="pages" :current-page="currentPage" :task-id="taskId" />
@@ -61,7 +69,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import MarkdownIt from 'markdown-it'
 import PPOCRPreview from './PPOCRPreview.vue'
@@ -72,6 +80,13 @@ import {
   reducePreviewViewState,
 } from '../utils/previewTabs.js'
 import { sanitizeHtml } from '../utils/sanitizeHtml.js'
+import {
+  MARKDOWN_CHUNK_SIZE,
+  buildMarkdownChunkPlan,
+  createChunkRenderScheduler,
+  isChunkedMarkdownResult,
+  renderMarkdownChunk,
+} from '../utils/markdownChunks.js'
 
 const props = defineProps({
   result: { type: String, default: '' },
@@ -111,6 +126,68 @@ const showPagePager = computed(() => (
 
 const renderedHtml = computed(() => (props.result ? sanitizeHtml(md.render(props.result)) : ''))
 const plainText = computed(() => props.result || '')
+
+// Task 3：只有 legacy 大结果进入分块路径；VL/PP 的块/文字层不产生分块 DOM。
+const isChunkedMarkdown = computed(() => isChunkedMarkdownResult(props.result, {
+  viewMode: viewMode.value,
+  mode: props.mode,
+}))
+const chunkedHtml = ref([])
+const resultVersion = ref(0)
+let chunkPlanCache = { source: null, plan: null }
+
+const chunkScheduler = createChunkRenderScheduler()
+
+// 整篇 parse 只做一次；来回切换页签时复用同一 result 的分段与 references。
+function getChunkPlan(source) {
+  if (chunkPlanCache.source === source && chunkPlanCache.plan) return chunkPlanCache.plan
+  const plan = buildMarkdownChunkPlan(md, source, { chunkSize: MARKDOWN_CHUNK_SIZE })
+  chunkPlanCache = { source, plan }
+  return plan
+}
+
+// 同一任务的新结果也必须有新版本号，使旧的逐帧调度立即失效。
+watch(
+  () => props.result,
+  () => { resultVersion.value += 1 },
+)
+
+function startChunkedRender() {
+  chunkScheduler.cancel()
+  chunkedHtml.value = []
+  if (!isChunkedMarkdown.value) return
+
+  const source = props.result || ''
+  const plan = getChunkPlan(source)
+  const taskId = props.taskId
+  const mode = viewMode.value
+  const version = resultVersion.value
+
+  chunkScheduler.start({
+    chunks: plan.chunks,
+    render: (index) => renderMarkdownChunk(md, plan.chunks[index], {
+      references: plan.references,
+    }),
+    onUpdate: (mounted) => { chunkedHtml.value = mounted },
+    shouldContinue: () => (
+      props.taskId === taskId
+      && viewMode.value === mode
+      && resultVersion.value === version
+    ),
+  })
+}
+
+// 切任务、切页签、同任务新结果都取消旧调度并重新挂载。
+watch(
+  [() => props.taskId, viewMode, resultVersion, isChunkedMarkdown],
+  startChunkedRender,
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  chunkScheduler.cancel()
+  chunkPlanCache = { source: null, plan: null }
+})
 
 // 只渲染当前页块；markdown-it 生成后立即消毒
 const currentPageBlocks = computed(() => {
@@ -325,6 +402,12 @@ async function copyResult() {
   color: #c0c4cc;
   font-size: 13px;
   text-align: center;
+}
+
+/* 首屏外分段跳过屏幕外布局/绘制；首段不加，保证首屏内容立即可见。 */
+.markdown-chunk--deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 1200px;
 }
 
 .markdown-block {
