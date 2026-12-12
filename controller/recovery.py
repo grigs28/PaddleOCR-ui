@@ -18,10 +18,9 @@ import fcntl
 import os
 from pathlib import Path
 
-# flock 被占用时的 errno；其它错误视为路径不可用。
+# 只有 EAGAIN/EWOULDBLOCK 表示锁被占用；EACCES 等属于路径不可用。
 _BUSY_ERRNOS = frozenset(
     {
-        errno.EACCES,
         errno.EAGAIN,
         getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
     }

@@ -1,7 +1,7 @@
 """Agent 客户端契约测试（Task 2）。
 
 固定要求：
-- ``docker.start/stop`` body 使用容器名，``svc.status`` 使用 manifest 服务键。
+- ``docker.start/stop`` body 字段 ``name``，``svc.status`` 也使用 ``name``。
 - Agent 错误读取 ``ok/error``，HTTP 错误与非 JSON 响应不得伪装成功。
 - ``gpu.list`` 非空 ``used_mb`` 可解析；空数组/无效诊断抛
   ``GpuStatusUnavailable``，绝不能返回 0。
@@ -47,9 +47,9 @@ def recording_handler(response_factory):
 
 
 class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
-    async def test_docker_start_and_stop_use_container_names(self):
+    async def test_docker_start_and_stop_use_name_parameter(self):
         calls, handler = recording_handler(
-            lambda op, body: httpx.Response(200, json={"ok": True, "data": {}})
+            lambda op, body: httpx.Response(200, json={"ok": True})
         )
 
         async with httpx.AsyncClient(
@@ -64,15 +64,15 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             calls,
             [
-                ("docker.start", {"container": "paddle-vl18"}),
-                ("docker.stop", {"container": "paddle-vlm-server"}),
+                ("docker.start", {"name": "paddle-vl18"}),
+                ("docker.stop", {"name": "paddle-vlm-server"}),
             ],
         )
 
-    async def test_svc_status_uses_manifest_service_key(self):
+    async def test_svc_status_uses_name_parameter(self):
         calls, handler = recording_handler(
             lambda op, body: httpx.Response(
-                200, json={"ok": True, "data": {"vl18": "running"}}
+                200, json={"ok": True, "vl18": "running"}
             )
         )
 
@@ -82,10 +82,64 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
             client = AgentClient(
                 make_settings(), "http://71:5578", client=http
             )
-            data = await client.exec("svc.status", service="vl18")
+            data = await client.exec("svc.status", name="vl18")
 
-        self.assertEqual(calls, [("svc.status", {"service": "vl18"})])
+        self.assertEqual(calls, [("svc.status", {"name": "vl18"})])
         self.assertEqual(data, {"vl18": "running"})
+
+    async def test_top_level_success_fields_are_parsed_without_data(self):
+        calls, handler = recording_handler(
+            lambda op, body: httpx.Response(
+                200, json={"ok": True, "accepted": True, "name": body.get("name")}
+            )
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = AgentClient(
+                make_settings(), "http://71:5578", client=http
+            )
+            data = await client.docker_action("start", "paddle-vl18")
+
+        self.assertEqual(calls, [("docker.start", {"name": "paddle-vl18"})])
+        self.assertEqual(
+            data, {"accepted": True, "name": "paddle-vl18"}
+        )
+
+    async def test_top_level_gpu_and_docker_ps_fields_are_parsed(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            op = json.loads(request.content)["op"]
+            if op == "gpu.list":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "gpus": [{"index": 0, "used_mb": 321}],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "containers": {
+                        "paddle-vl18": "running",
+                        "paddleocr-gpu": "exited",
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = AgentClient(
+                make_settings(), "http://71:5578", client=http
+            )
+            self.assertEqual(await client.gpu_used_mb(), 321)
+            self.assertEqual(
+                await client.container_states(),
+                {"paddle-vl18": "running", "paddleocr-gpu": "exited"},
+            )
 
     async def test_agent_ok_false_reads_error(self):
         calls, handler = recording_handler(
@@ -101,7 +155,7 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
                 make_settings(), "http://71:5578", client=http
             )
             with self.assertRaises(AgentError) as raised:
-                await client.exec("svc.status", service="vl18")
+                await client.exec("svc.status", name="vl18")
 
         self.assertIn("service not in manifest", str(raised.exception))
         self.assertEqual(raised.exception.error, "service not in manifest")
@@ -148,7 +202,7 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
                         make_settings(), "http://71:5578", client=http
                     )
                     with self.assertRaises(AgentProtocolError):
-                        await client.exec("svc.status", service="vl18")
+                        await client.exec("svc.status", name="vl18")
 
     async def test_body_larger_than_64_kib_is_rejected_before_http(self):
         calls, handler = recording_handler(
@@ -162,7 +216,7 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
                 make_settings(), "http://71:5578", client=http
             )
             with self.assertRaises(AgentPayloadTooLarge):
-                await client.exec("svc.status", service="x" * (70 * 1024))
+                await client.exec("svc.status", name="x" * (70 * 1024))
 
         self.assertEqual(calls, [])
 
@@ -343,11 +397,11 @@ class AgentActionGateTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await client.gpu_used_mb(), 5)
             self.assertEqual(
-                await client.exec("svc.status", service="vl18"),
+                await client.exec("svc.status", name="vl18"),
                 {"gpus": [{"index": 0, "used_mb": 5}]},
             )
             self.assertEqual(
-                await client.exec("svc.health", service="vl18"),
+                await client.exec("svc.health", name="vl18"),
                 {"gpus": [{"index": 0, "used_mb": 5}]},
             )
             self.assertEqual(
@@ -359,7 +413,7 @@ class AgentActionGateTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ActionDenied):
                 await client.docker_action("stop", "paddle-vl18")
             with self.assertRaises(ActionDenied):
-                await client.exec("docker.rm", container="paddle-vl18")
+                await client.exec("docker.rm", name="paddle-vl18")
             for op in ("health", "status", "container.list"):
                 with self.subTest(op=op):
                     with self.assertRaises(ActionDenied):

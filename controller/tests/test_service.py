@@ -339,6 +339,40 @@ class ServiceTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class EnsureTest(ServiceTestBase):
+    async def test_shared_acquire_recovers_after_two_transport_errors(self):
+        service = self.make_service()
+        self.lease.acquire_queue = [
+            LeaseError("temporary transport 1"),
+            RuntimeError("temporary transport 2"),
+        ]
+
+        result = await service.ensure("vl", "r1", 30)
+
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(len(self.lease.acquire_calls), 3)
+        self.assertEqual(self.engines.start_calls, ["vl"])
+        self.assertIsNone(service.snapshot()["last_error"])
+
+        await service.ensure("v6", "r2", 30)
+        self.assertIn("v6", self.engines.start_calls)
+
+    async def test_stale_acquire_error_does_not_poison_next_ensure(self):
+        service = self.make_service()
+        await service.startup_reconcile()
+
+        async def already_failed():
+            return None
+
+        service._acquire_error = RuntimeError("previous budget exhausted")
+        service._acquire_task = asyncio.create_task(already_failed())
+        await service._acquire_task
+
+        result = await service.ensure("vl", "r1", 30)
+
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(self.engines.start_calls, ["vl"])
+        self.assertEqual(len(self.lease.acquire_calls), 1)
+
     async def test_disabled_service_rejects_ensure_without_actions(self):
         service = self.make_service(settings=make_settings(enabled=False))
         self.assertEqual(service.snapshot()["state"], "disabled")
@@ -971,6 +1005,32 @@ class ReleaseTest(ServiceTestBase):
 
 
 class RenewAndLossTest(ServiceTestBase):
+    async def test_transient_renew_failure_recovers_and_allows_loading(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "hold", "start")
+        extended = self.lease.extension(7200)
+        self.lease.renew_queue = [
+            LeaseError("temporary", status=500),
+            extended,
+        ]
+
+        await self.tick_at(self.clock.now + timedelta(seconds=2000))
+        self.assertEqual(service.snapshot()["state"], "serving")
+        self.assertEqual(service.snapshot()["last_error"], "renew_failed")
+        self.assertEqual(self.engines.stop_calls, [])
+
+        # 续租退避后成功：last_error 清除，新引擎可以加载，健康引擎不受影响。
+        await self.tick_at(self.clock.now + timedelta(seconds=2))
+        snapshot = service.snapshot()
+        self.assertIsNone(snapshot["last_error"])
+        self.assertEqual(snapshot["state"], "serving")
+        self.assertEqual(snapshot["lease"]["expires_at"], extended.expires_at)
+        self.assertEqual(self.engines.stop_calls, [])
+
+        await service.ensure("v6", "r2", 30)
+        self.assertIn("v6", self.engines.start_calls)
+
     async def test_renew_success_extends_expires_at(self):
         service = self.make_service()
         await service.ensure("vl", "r1", 30)
@@ -1185,6 +1245,69 @@ class StartupReconcileTest(ServiceTestBase):
         self.assertEqual(self.lease.acquire_calls, [600])
         self.assertEqual(self.engines.start_calls, ["vl"])
 
+    async def test_cancelling_ensure_waiter_does_not_cancel_shared_startup(
+        self,
+    ):
+        probe_calls = 0
+        gate = asyncio.Event()
+        health = {
+            "lifecycle_owner": "paddleocr-controller",
+            "lease_management": False,
+            "container_management": False,
+        }
+
+        async def slow_probe():
+            nonlocal probe_calls
+            probe_calls += 1
+            await gate.wait()
+            return health
+
+        service = self.make_service(probe=slow_probe)
+        startup = service.start_startup()
+        await self.yield_loop()
+        waiter = asyncio.create_task(service.ensure("vl", "r1", 30))
+        await self.yield_loop()
+
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertFalse(startup.cancelled())
+        self.assertFalse(startup.done())
+
+        gate.set()
+        await startup
+        self.assertEqual(probe_calls, 1)
+        self.assertNotEqual(service.snapshot()["state"], "error")
+
+    async def test_cancelled_startup_does_not_set_done_and_can_retry(self):
+        probe_calls = 0
+        gate = asyncio.Event()
+        health = {
+            "lifecycle_owner": "paddleocr-controller",
+            "lease_management": False,
+            "container_management": False,
+        }
+
+        async def slow_probe():
+            nonlocal probe_calls
+            probe_calls += 1
+            await gate.wait()
+            return health
+
+        service = self.make_service(probe=slow_probe)
+        startup = service.start_startup()
+        await self.yield_loop()
+        startup.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await startup
+        self.assertFalse(service._startup_done)
+
+        gate.set()
+        second = service.start_startup()
+        await second
+        self.assertEqual(probe_calls, 2)
+        self.assertNotEqual(service.snapshot()["state"], "error")
+
     async def test_startup_refused_when_recovery_guard_busy_then_retries(self):
         guard = FakeRecoveryGuard()
         guard.busy = True
@@ -1329,6 +1452,45 @@ class StartupReconcileTest(ServiceTestBase):
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
         self.assertEqual(self.engines.start_calls, [])
         self.assertIsNotNone(snapshot["recovery_until"])
+
+    async def test_startup_reconcile_accepts_float_stored_and_renewed_expiry(
+        self,
+    ):
+        store = StateStore(self.tmp_path / "state.json")
+        store.save(
+            {
+                "lease_id": "lease-stored-float",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800.75,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseInfo(
+                lease_id="lease-stored-float",
+                epoch=7,
+                server_id="srv-71",
+                gpus=[0],
+                workers=1,
+                expires_at=self.clock.timestamp() + 3600.5,
+            )
+        ]
+
+        service = self.make_service(state_store=store)
+        snapshot = await service.startup_reconcile()
+
+        self.assertEqual(len(self.lease.renew_calls), 1)
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertEqual(
+            snapshot["lease"]["expires_at"],
+            self.clock.timestamp() + 3600.5,
+        )
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
 
     async def test_startup_adopted_lease_requires_health_for_loaded(self):
         store = StateStore(self.tmp_path / "state.json")

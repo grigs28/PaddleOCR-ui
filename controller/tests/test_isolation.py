@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import importlib.util
 import json
 import logging
@@ -626,6 +627,44 @@ class WatchdogSecurityTest(unittest.TestCase):
             )
         )
 
+    def test_connection_verification_never_falls_back_to_legacy_signature(
+        self,
+    ) -> None:
+        events: list = []
+        factory = _factory(events, _ok_responder)
+
+        def legacy_check(host, port):
+            return {"uid": 0, "pid": 1}
+
+        self.assertFalse(
+            self.wd.control_plane_ok(
+                "http://127.0.0.1:7870/status",
+                "SECRET-TOKEN",
+                listener_check=legacy_check,
+                connection_factory=factory,
+            )
+        )
+        self.assertNotIn("request", [event[0] for event in events])
+
+    def test_recovery_lock_eagain_is_busy_eacces_is_unavailable(self) -> None:
+        from controller.recovery import RecoveryLock
+
+        lock = RecoveryLock(self.tmp / "recovery.lock")
+        with mock.patch(
+            "controller.recovery.fcntl.flock",
+            side_effect=OSError(errno.EAGAIN, "would block"),
+        ):
+            self.assertIsNone(lock.try_hold())
+        self.assertEqual(lock.last_error, "busy")
+
+        lock2 = RecoveryLock(self.tmp / "recovery-2.lock")
+        with mock.patch(
+            "controller.recovery.fcntl.flock",
+            side_effect=OSError(errno.EACCES, "permission denied"),
+        ):
+            self.assertIsNone(lock2.try_hold())
+        self.assertEqual(lock2.last_error, "unavailable")
+
     def test_proc_address_key_handles_ipv4_and_ipv6(self) -> None:
         self.assertEqual(
             self.wd._proc_address_key("127.0.0.1"),
@@ -846,7 +885,7 @@ class WatchdogSecurityTest(unittest.TestCase):
             "AGENT-TOKEN",
         )
         self.assertEqual(
-            json.loads(connection.last_request[3].decode())["container"],
+            json.loads(connection.last_request[3].decode())["name"],
             "vl-a",
         )
 
@@ -1098,6 +1137,7 @@ class EntryPointTest(unittest.TestCase):
         self.assertIn("SIGINT", source)
         self.assertIn("startup_reconcile", source)
         self.assertIn("start_startup", source)
+        self.assertIn("asyncio.shield", source)
         self.assertIn("tick", source)
         self.assertIn("shutdown", source)
         self.assertIn("aclose", source)

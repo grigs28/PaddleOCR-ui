@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import uuid
 import weakref
@@ -325,10 +326,8 @@ class ControllerService:
                     self._raise_if_blocked()
                 if self._lease is None:
                     if self._acquire_task is None or self._acquire_task.done():
-                        if self._acquire_error is not None:
-                            raise ServiceError(
-                                "租约不可用", code="lease_unavailable"
-                            )
+                        # 上一次共享 acquire 的失败不得永久毒化；下一次 ensure
+                        # 重新启动一轮带预算的 acquire。
                         self._start_acquire()
                     if now >= deadline:
                         raise LeaseWaitTimeoutError("等待租约超时")
@@ -374,7 +373,8 @@ class ControllerService:
     async def _ensure_startup(self) -> None:
         if self._startup_done:
             return
-        await self.start_startup()
+        # shield：单个 ensure 等待者被取消不得取消共享 startup 任务。
+        await asyncio.shield(self.start_startup())
 
     def _start_acquire(self) -> None:
         if self._acquire_task is not None and not self._acquire_task.done():
@@ -420,9 +420,13 @@ class ControllerService:
                     self._acquire_backoff_s * 2, self._renew_backoff_max_s
                 )
                 continue
-            except Exception as exc:  # noqa: BLE001 - 明确记录后退出
+            except Exception as exc:  # noqa: BLE001 - 可重试异常，退避后继续
                 self._acquire_error = exc
-                return
+                await self._sleep(self._acquire_backoff_s)
+                self._acquire_backoff_s = min(
+                    self._acquire_backoff_s * 2, self._renew_backoff_max_s
+                )
+                continue
 
             if lease is None:
                 self._acquire_error = ServiceError(
@@ -1114,6 +1118,7 @@ class ControllerService:
             return self.snapshot()
         # 启动对账阶段持恢复锁；watchdog 只在控制器未处于该阶段时才可处置。
         self._acquire_recovery_guard()
+        cancelled = False
         try:
             if self.settings.takeover:
                 await self._check_takeover()
@@ -1166,8 +1171,13 @@ class ControllerService:
 
             self._persist_state()
             return self.snapshot()
+        except asyncio.CancelledError:
+            # 取消不是一次完成的对账；不得置 startup_done，后续 ensure 可重试。
+            cancelled = True
+            raise
         finally:
-            self._startup_done = True
+            if not cancelled:
+                self._startup_done = True
             self._recovery_guard.release()
 
     async def _startup_stop_unleased(self) -> None:
@@ -1259,11 +1269,15 @@ class ControllerService:
             return None
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             return None
-        if (
-            isinstance(expires_at, bool)
-            or not isinstance(expires_at, int)
-            or expires_at <= int(now.timestamp())
+        if isinstance(expires_at, bool) or not isinstance(
+            expires_at, (int, float)
         ):
+            return None
+        try:
+            expiry_is_finite = math.isfinite(float(expires_at))
+        except (OverflowError, ValueError):
+            expiry_is_finite = False
+        if not expiry_is_finite or expires_at <= now.timestamp():
             return None
         if domain != self.settings.domain:
             return None

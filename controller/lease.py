@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 
 import httpx
@@ -65,11 +66,20 @@ class LeaseInfo:
     server_id: str
     gpus: list[int]
     workers: int
-    expires_at: int
+    expires_at: int | float
 
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
 
 
 def _extract_detail(response: httpx.Response) -> str:
@@ -170,9 +180,19 @@ class LeaseClient:
             headers=self._headers(),
             timeout=self._timeout if timeout is None else timeout,
         )
-        response = await self._http.send(
-            request, stream=True, follow_redirects=False
-        )
+        try:
+            response = await self._http.send(
+                request, stream=True, follow_redirects=False
+            )
+        except httpx.TimeoutException as exc:
+            # 连接/读超时可重试；由 service 的共享 acquire 退避重试。
+            raise LeaseError(
+                "中心请求超时", detail="timeout"
+            ) from exc
+        except httpx.TransportError as exc:
+            raise LeaseError(
+                "中心连接失败", detail="transport"
+            ) from exc
         content = bytearray()
         try:
             encoding = response.headers.get("content-encoding")
@@ -219,8 +239,21 @@ class LeaseClient:
                         )
                     content.extend(chunk)
                     remaining -= len(chunk)
+        except LeaseError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise LeaseError(
+                "中心响应读取超时", detail="timeout"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LeaseError(
+                "中心响应读取失败", detail="transport"
+            ) from exc
         finally:
-            await response.aclose()
+            try:
+                await response.aclose()
+            except httpx.HTTPError:
+                pass
 
         response = httpx.Response(
             response.status_code,
@@ -366,8 +399,9 @@ class LeaseClient:
             )
 
         # expires_at 必须由中心本次响应明确给出；renew 缺字段不能沿用旧值。
+        # 上游真实返回浮点 Unix 秒，接受有限 int/float，拒绝 bool/非有限值。
         expires_at = payload.get("expires_at")
-        if not _is_int(expires_at) or expires_at <= 0:
+        if not _is_finite_number(expires_at) or expires_at <= 0:
             raise LeaseProtocolError(
                 "中心响应缺少有效 expires_at（Unix 秒）",
                 status=response.status_code,

@@ -2,7 +2,7 @@
 
 固定要求：
 - acquire body 精确为 ``{domain,gpus,workers,ttl_s,wait_s}``，``gpus=[settings.gpu]``。
-- 200 解析 ``lease_id/epoch/server_id/gpus/workers/expires_at``；``expires_at`` 为 Unix 秒。
+- 200 解析 ``lease_id/epoch/server_id/gpus/workers/expires_at``；``expires_at`` 为 Unix 秒（int/float）。
 - renew/release 回传同一 ``lease_id/epoch/domain``。
 - 中心错误读取 ``detail``，401/403/404/409/504 绝不伪装成功。
 - 复用同一 lease 只返回信息，不设置“独占”标志。
@@ -135,6 +135,29 @@ class AcquireContractTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsInstance(lease.expires_at, int)
         self.assertFalse(hasattr(lease, "exclusive"))
+
+    async def test_acquire_wraps_httpx_timeouts_as_retryable_lease_error(self):
+        for error in (
+            httpx.ConnectTimeout("connect timed out"),
+            httpx.ReadTimeout("read timed out"),
+            httpx.ConnectError("connection refused"),
+        ):
+            with self.subTest(error=type(error).__name__):
+
+                def handler(request: httpx.Request, exc=error) -> httpx.Response:
+                    raise exc
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                ) as http:
+                    client = LeaseClient(
+                        make_settings(),
+                        "https://center.example",
+                        client=http,
+                    )
+                    with self.assertRaises(LeaseError) as raised:
+                        await client.acquire(600)
+                    self.assertNotIsInstance(raised.exception, LeaseProtocolError)
 
     async def test_acquire_clamps_wait_to_configured_chunk(self):
         bodies = []
@@ -299,6 +322,25 @@ class RenewReleaseContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(renewed.workers, 1)
         self.assertEqual(renewed.expires_at, 1765503600)
 
+    async def test_renew_accepts_float_expires_at(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/renew"):
+                return httpx.Response(
+                    200, json={"ok": True, "expires_at": 1765503600.25}
+                )
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            renewed = await client.renew(lease)
+
+        self.assertEqual(renewed.expires_at, 1765503600.25)
+
     async def test_renew_missing_expires_at_is_protocol_error(self):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/renew"):
@@ -391,7 +433,12 @@ class CenterErrorTest(unittest.IsolatedAsyncioTestCase):
 class ResponseValidationTest(unittest.IsolatedAsyncioTestCase):
     async def _acquire_with(self, payload):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json=payload)
+            # 允许 NaN/Infinity 字面量，验证非有限值被拒绝。
+            return httpx.Response(
+                200,
+                content=json.dumps(payload).encode("utf-8"),
+                headers={"content-type": "application/json"},
+            )
 
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
@@ -409,11 +456,27 @@ class ResponseValidationTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(LeaseProtocolError):
                     await self._acquire_with(payload)
 
-    async def test_expires_at_must_be_unix_seconds_integer(self):
-        for value in ("1765500000", 1765500000.5, True, -1):
+    async def test_expires_at_accepts_finite_float_and_rejects_invalid(self):
+        lease = await self._acquire_with(
+            dict(LEASE_PAYLOAD, expires_at=1765500000.75)
+        )
+        self.assertEqual(lease.expires_at, 1765500000.75)
+        self.assertIsInstance(lease.expires_at, float)
+
+        for value in (
+            "1765500000",
+            True,
+            -1,
+            0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
             with self.subTest(value=repr(value)):
                 with self.assertRaises(LeaseProtocolError):
-                    await self._acquire_with(dict(LEASE_PAYLOAD, expires_at=value))
+                    await self._acquire_with(
+                        dict(LEASE_PAYLOAD, expires_at=value)
+                    )
 
     async def test_gpus_must_be_integer_list(self):
         for value in ("0", [0, "1"], None):

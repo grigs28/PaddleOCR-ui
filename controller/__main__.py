@@ -383,7 +383,7 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
         # 并发 ensure 各自启动一次对账。
         startup_task = runtime.service.start_startup()
         try:
-            await startup_task
+            await asyncio.shield(startup_task)
         except ServiceError as exc:
             # 状态机已进入 fail-closed 状态；继续提供 health 供运维观测。
             LOGGER.error("startup reconcile failed: %s", exc.code)

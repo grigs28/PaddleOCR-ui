@@ -319,17 +319,14 @@ def inspect_peer_connection(host, port, *, local_address, peer_address):
 def _check_peer(
     listener_check, host, port, local_address, peer_address
 ):
-    """调用可注入检查器；兼容只接收 host/port 的旧检查器。"""
+    """调用连接级检查器；签名不兼容由调用方 fail-closed。"""
 
-    try:
-        return listener_check(
-            host,
-            port,
-            local_address=local_address,
-            peer_address=peer_address,
-        )
-    except TypeError:
-        return listener_check(host, port)
+    return listener_check(
+        host,
+        port,
+        local_address=local_address,
+        peer_address=peer_address,
+    )
 
 
 def secure_http_request(
@@ -374,9 +371,15 @@ def secure_http_request(
         except (OSError, ValueError):
             LOGGER.error("peer verification failed: no address")
             return None
-        identity = _check_peer(
-            listener_check, host, port, local_address, peer_address
-        )
+        try:
+            identity = _check_peer(
+                listener_check, host, port, local_address, peer_address
+            )
+        except Exception as exc:  # noqa: BLE001 - 校验不可用则不发 token
+            LOGGER.error(
+                "peer verification failed: %s", type(exc).__name__
+            )
+            return None
         if not trusted_identity(identity, expected_uid):
             LOGGER.error(
                 "refusing token: connected peer is not expected root process"
@@ -493,7 +496,7 @@ def stop_managed_container(
     host, port, _base = target
 
     body = json.dumps(
-        {"op": "docker.stop", "container": container}
+        {"op": "docker.stop", "name": container}
     ).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if agent_token:

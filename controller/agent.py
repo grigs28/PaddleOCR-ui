@@ -1,7 +1,7 @@
 """71 Agent ``/agent/exec`` 白名单客户端。
 
-Agent 通过容器名执行 ``docker.start`` / ``docker.stop``；``svc.status`` 使用
-manifest 服务键，绝不混用容器名。Agent 业务错误读取 ``ok/error``。
+Agent 通过 ``name`` 执行 ``docker.start`` / ``docker.stop``；``svc.status`` 同样
+使用 ``name``。Agent 业务成功响应是顶层 ``{"ok": true, ...}``，不包 ``data``。
 
 ``gpu.list`` 返回空数组、缺字段或 Agent 报错时抛 :class:`GpuStatusUnavailable`，
 绝不把“查不到 GPU”当成 ``used_mb=0``。请求体上限 64 KiB。
@@ -176,30 +176,31 @@ class AgentClient:
             detail = error_text or "Agent 返回 ok=false"
             raise AgentError(detail, error=detail)
 
-        data = payload.get("data", {})
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            raise AgentProtocolError(
-                "Agent 响应 data 必须是 JSON 对象", status=response.status_code
-            )
-        return data
+        data = payload.get("data")
+        if isinstance(data, dict):
+            # 兼容早期 data 包装；真实 Agent 直接返回顶层字段。
+            return data
+        return {
+            key: value
+            for key, value in payload.items()
+            if key not in ("ok", "error")
+        }
 
     async def docker_action(self, action: str, container: str) -> dict:
-        """``docker.start`` / ``docker.stop``，body 使用容器名。"""
+        """``docker.start`` / ``docker.stop``，body 使用真实契约 ``name``。"""
 
         if action not in ("start", "stop"):
             raise AgentProtocolError(f"不支持的 docker 动作: {action!r}")
         if not isinstance(container, str) or not container:
             raise AgentProtocolError("docker 动作必须提供容器名")
-        return await self.exec(f"docker.{action}", container=container)
+        return await self.exec(f"docker.{action}", name=container)
 
     async def svc_status(self, service_key: str) -> dict:
-        """``svc.status`` 使用 manifest 服务键（不是容器名）。"""
+        """``svc.status`` 使用 manifest 服务键，body 字段为 ``name``。"""
 
         if not isinstance(service_key, str) or not service_key:
             raise AgentProtocolError("svc.status 必须提供 manifest 服务键")
-        return await self.exec("svc.status", service=service_key)
+        return await self.exec("svc.status", name=service_key)
 
     async def gpu_used_mb(self) -> int:
         """整卡已用显存（MiB）；任何不确定都抛 :class:`GpuStatusUnavailable`。"""
