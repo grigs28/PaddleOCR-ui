@@ -50,6 +50,7 @@ Content-Type: multipart/form-data
 | `engine` | string | 否 | `mineru`（默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6` |
 | `high_precision` | string | 否 | `"true"` / `"false"`，仅 `vl16`/`vl18` 生效 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
+| `force_ocr` | string | 否 | `"true"` / `"false"`，默认 `"false"`。开启后跳过本项目前置及后置 exactdoc，DOCX 改由引擎结果生成；外部 OCR 请求不变 |
 
 支持的输出格式：`markdown`、`json`、`txt`、`docx`、`dwg`。
 
@@ -132,7 +133,7 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
 
 ## 3. PDF → DOCX 分流规则
 
-提交 PDF 且 `output_formats` 包含 `docx` 时，服务端先检测 PDF 是否含有可提取的文本层：
+提交 PDF 且 `output_formats` 包含 `docx` 时，服务端先检测 PDF 是否含有可提取的文本层。下表为默认 `force_ocr=false` 的行为；`force_ocr=true` 时前置与后置 exactdoc 均被禁用，详见「强制 OCR」小节：
 
 | PDF 类型 | 判定 | DOCX 生成方式 |
 |---|---|---|
@@ -149,7 +150,7 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
 - `result.md` 由 DOCX 提取纯文本生成，**仅用于页面预览**，不是 OCR 结果
 - 任务耗时主要是 exactdoc 转换时间
 
-如果同时请求了 `markdown` / `json` / `txt`，服务端仍会运行所选引擎生成这些格式，DOCX 再使用 exactdoc 直转。
+如果同时请求了 `markdown` / `json` / `txt`，服务端仍会运行所选引擎生成这些格式；默认 `force_ocr=false` 时 DOCX 再使用 exactdoc 直转，`force_ocr=true` 时 DOCX 改由本次引擎 Markdown 生成。
 
 - 使用 **exactdoc 0.3.0b3**（Apache-2.0）直接解析 PDF 并重建 DOCX
 - 默认 `--refine 3`：用 LibreOffice 渲染 DOCX，逐页修正溢出和偏移
@@ -159,6 +160,15 @@ curl -X POST http://192.168.0.8:5553/api/v1/tasks \
   - 页眉、页脚（写入 Word 原生 header/footer）
   - 活动页码（`PAGE` / `NUMPAGES` 域）
 - 中文基本保持可编辑；在测试的 195 页招标文件上，中文字符覆盖率约 99%
+
+### 强制 OCR（`force_ocr`）
+
+- 表单字段 `force_ocr`，默认 `"false"`；仅 `"true"`（大小写不敏感）生效，旧调用不传时行为不变。
+- 开启后，前置 docx-only exactdoc 直转与后置 DOCX 的 exactdoc 均被禁用；`result.docx` 由本次所选引擎的 Markdown 经 `ExportService.md_to_docx` 生成。
+- 只影响本项目的 exactdoc 分流，发给外部 OCR 服务的请求协议与请求体不变。
+- DOCX/DOC 输入的 Office 直转本来就不使用 exactdoc，因此不受影响；图片型 PDF 本来就不走 exactdoc，仍按引擎 OCR 处理。
+- MinerU 服务端是否忽略 PDF 自带文本层不在本接口承诺内；该开关只保证本项目不调用 exactdoc。
+- exactdoc 不可用/失败/超时/超页时的默认回退逻辑见本文「回退机制」小节。
 
 ### 图片型 PDF（现有 OCR 链路）
 

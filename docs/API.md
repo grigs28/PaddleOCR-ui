@@ -86,7 +86,7 @@ X-API-Key: ak_xxxxx
 | `markdown` | **所有引擎都支持**，默认值。vl16 返回结构化 MD（含表格/标题）；ppocrv6 返回纯文字行；mineru 返回 ZIP 内提取的 MD |
 | `json` | JSON 输出（各引擎结构不同：vl16 含 `structured_pages` 坐标；ppocrv6 含 `rec_texts`/`rec_scores`；mineru 含 `pages`/`markdown`） |
 | `txt` | 纯文本（`ExportService.md_to_txt` 去除 Markdown 标记后输出） |
-| `docx` | DOCX 格式（`ExportService.md_to_docx` 基于 Markdown 转换） |
+| `docx` | DOCX 格式。非图片型 PDF 且默认设置下可走 exactdoc 直转以保留原版式；强制 OCR、图片型 PDF 或 exactdoc 不可用/失败时，由 `ExportService.md_to_docx` 基于本次 Markdown 生成 |
 | `dwg` | 仅对 **PDF 源文件** 生效，走 CAD 转换（`convert_pdf_to_dwg`），与文字格式互斥。**仅 vl16/vl18 引擎支持** |
 
 **文件大小限制：** 1GB
@@ -195,7 +195,7 @@ with open("report.pdf", "rb") as f:
 
 | 场景 | `force_ocr=false`（默认） | `force_ocr=true` |
 |------|---------------------------|------------------|
-| PDF、`output_formats` 集合恰为 `{"docx"}`（重复的 `docx` 视为同一格式） | 前置 `_process_pdf_docx` 用 exactdoc 直转，不调用 OCR | 跳过前置直转，调用所选引擎，再由本次引擎 Markdown 生成 DOCX |
+| 有文本层 PDF、`output_formats` 集合恰为 `{"docx"}`（重复的 `docx` 视为同一格式） | 前置 `_process_pdf_docx` 用 exactdoc 直转，不调用 OCR。exactdoc 不可用/失败/超时/超过 `PDF_DOCX_MAX_PAGES` 时返回 False，任务继续走所选引擎 OCR，并再次尝试后置 DOCX 生成；若 exactdoc 仍不可用则回退 Markdown→DOCX，任务不失败 | 跳过前置直转，调用所选引擎，再由本次引擎 Markdown 生成 DOCX |
 | VL 流程后置生成 `result.docx`（源文件为 PDF 且直转已开启） | 优先 exactdoc，失败/超限/图片型 PDF 回退 Markdown→DOCX | 固定 `ExportService.md_to_docx`，由本次引擎结果生成 |
 | MinerU / PP-OCRv6 流程后置生成 `result.docx`（源文件为 PDF 且直转已开启） | 同上，优先 exactdoc | 固定由本次引擎 Markdown 生成 |
 
@@ -204,7 +204,7 @@ with open("report.pdf", "rb") as f:
 不受影响的路径：
 
 - **DOCX/DOC 输入且 `output_formats` 仅为 `docx`/`markdown`**：仍走 Office 直转（LibreOffice/Pandoc），该路径本来就不使用 exactdoc，因此 `force_ocr` 不会把它改为 OCR。
-- 混合输出格式请求（如 `["markdown","docx"]`）：本来就走引擎，`force_ocr` 只额外禁用后置 exactdoc。
+- 混合输出格式请求（如 `["markdown","docx"]`）：Markdown/JSON/TXT 由所选引擎生成；`force_ocr=false` 时 DOCX 仍可能由后置 exactdoc 生成（源文件为 PDF 且 exactdoc 可用），`force_ocr=true` 时 DOCX 改由本次引擎 Markdown 生成。
 - 图片型 PDF（无文本层）：exactdoc 本来就不可用，仍按引擎 OCR 处理。
 
 **MinerU 限制：** `force_ocr` 只保证跳过本项目的 exactdoc 直转，无法强制 MinerU 服务端忽略 PDF 自带文本层；MinerU 是否光栅化或优先抽取原生文本由服务端决定，不在本接口的保证范围内。VL 与 PP-OCRv6 同样只是「由本次引擎结果生成文档」，不承诺引擎内部行为。
