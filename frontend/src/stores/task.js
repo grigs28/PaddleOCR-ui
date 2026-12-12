@@ -29,6 +29,7 @@ export const useTaskStore = defineStore('task', {
     selectedResultJson: '',
     selectedPpocrData: null,  // PP-OCRv6 可视化坐标数据
     selectedPreview: null,  // { url, type: 'pdf'|'image' }
+    selectedTask: null,     // 任务详情（含 engine/input_filename）
   }),
   getters: {
     sortedTasks: (state) => sortTasks(state.activeTasks),
@@ -46,8 +47,10 @@ export const useTaskStore = defineStore('task', {
       this.selectedTaskId = taskId
       if (!taskId) {
         this.selectedResult = ''
+        this.selectedResultJson = ''
         this.selectedPreview = null
         this.selectedPpocrData = null
+        this.selectedTask = null
         return
       }
       try {
@@ -57,6 +60,7 @@ export const useTaskStore = defineStore('task', {
         this.selectedResultJson = data.result_json || ''
         // 构建原文件预览 URL
         const task = data.task || data
+        this.selectedTask = task
         if (task.input_filename) {
           const ext = task.input_filename.split('.').pop().toLowerCase()
           if (['pdf'].includes(ext)) {
@@ -90,6 +94,7 @@ export const useTaskStore = defineStore('task', {
           if (this.selectedTaskId === taskId) {
             this.selectedTaskId = null
             this.selectedResult = ''
+            this.selectedResultJson = ''
             this.selectedPreview = null
           }
           return
@@ -110,6 +115,7 @@ export const useTaskStore = defineStore('task', {
       this.activeTasks = []
       this.selectedTaskId = null
       this.selectedResult = ''
+      this.selectedResultJson = ''
       this.selectedPreview = null
     },
     async restoreFromApi() {
