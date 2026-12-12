@@ -1,0 +1,425 @@
+"""中心租约客户端契约测试（Task 2）。
+
+固定要求：
+- acquire body 精确为 ``{domain,gpus,workers,ttl_s,wait_s}``，``gpus=[settings.gpu]``。
+- 200 解析 ``lease_id/epoch/server_id/gpus/workers/expires_at``；``expires_at`` 为 Unix 秒。
+- renew/release 回传同一 ``lease_id/epoch/domain``。
+- 中心错误读取 ``detail``，401/403/404/409/504 绝不伪装成功。
+- 复用同一 lease 只返回信息，不设置“独占”标志。
+- 真实写动作必须经过统一动作闸门。
+"""
+
+import json
+import os
+import unittest
+from unittest import mock
+
+import httpx
+
+from controller.actions import ActionDenied, ActionGate
+from controller.config import ControllerSettings
+from controller.lease import (
+    LeaseClient,
+    LeaseConflict,
+    LeaseError,
+    LeaseInfo,
+    LeaseProtocolError,
+    LeaseWaitTimeout,
+)
+
+LEASE_PAYLOAD = {
+    "lease_id": "lease-abc",
+    "epoch": 7,
+    "server_id": "server-71",
+    "gpus": [0],
+    "workers": 1,
+    "expires_at": 1765500000,
+}
+
+
+def make_settings(**overrides) -> ControllerSettings:
+    values = {"enabled": True, "dry_run": False, "takeover": True}
+    values.update(overrides)
+    with mock.patch.dict(os.environ, {}, clear=True):
+        return ControllerSettings(**values)
+
+
+def make_lease(**overrides) -> LeaseInfo:
+    values = {
+        "lease_id": "lease-abc",
+        "epoch": 7,
+        "server_id": "server-71",
+        "gpus": [0],
+        "workers": 1,
+        "expires_at": 1765500000,
+    }
+    values.update(overrides)
+    return LeaseInfo(**values)
+
+
+class AcquireContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_acquire_posts_exact_body_and_parses_lease(self):
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+
+        self.assertEqual(len(seen), 1)
+        request = seen[0]
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.url.path, "/api/cluster/lease/acquire")
+        self.assertEqual(
+            json.loads(request.content),
+            {
+                "domain": "PADDLEOCR",
+                "gpus": [0],
+                "workers": 1,
+                "ttl_s": 3600,
+                "wait_s": 600,
+            },
+        )
+        self.assertEqual(
+            lease,
+            LeaseInfo(
+                lease_id="lease-abc",
+                epoch=7,
+                server_id="server-71",
+                gpus=[0],
+                workers=1,
+                expires_at=1765500000,
+            ),
+        )
+        self.assertIsInstance(lease.expires_at, int)
+        self.assertFalse(hasattr(lease, "exclusive"))
+
+    async def test_acquire_clamps_wait_to_configured_chunk(self):
+        bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            await client.acquire(99999)
+
+        self.assertEqual(bodies[0]["wait_s"], 600)
+
+    async def test_acquire_wait_never_exceeds_600_even_if_chunk_larger(self):
+        bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(lease_wait_chunk_s=700),
+                "https://center.example",
+                client=http,
+            )
+            await client.acquire(99999)
+
+        self.assertEqual(bodies[0]["wait_s"], 600)
+
+    async def test_acquire_uses_configured_gpu_as_single_element(self):
+        bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json=dict(LEASE_PAYLOAD, gpus=[2]))
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(gpu=2), "https://center.example", client=http
+            )
+            await client.acquire(600)
+
+        self.assertEqual(bodies[0]["gpus"], [2])
+        self.assertEqual(bodies[0]["workers"], 1)
+
+    async def test_shared_lease_response_is_not_an_exclusivity_marker(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(10)
+
+        self.assertIsInstance(lease, LeaseInfo)
+        self.assertNotIn("exclusive", lease.__dataclass_fields__)
+        self.assertNotIn("owner", lease.__dataclass_fields__)
+
+
+class RenewReleaseContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_renew_and_release_echo_same_identity(self):
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            requests.append((request.url.path, body))
+            if request.url.path.endswith("/acquire"):
+                return httpx.Response(200, json=LEASE_PAYLOAD)
+            if request.url.path.endswith("/renew"):
+                payload = dict(LEASE_PAYLOAD, expires_at=1765503600)
+                return httpx.Response(200, json=payload)
+            return httpx.Response(204)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            renewed = await client.renew(lease)
+            released = await client.release(renewed)
+
+        self.assertIsNone(released)
+        paths = [path for path, _body in requests]
+        self.assertEqual(
+            paths,
+            [
+                "/api/cluster/lease/acquire",
+                "/api/cluster/lease/renew",
+                "/api/cluster/lease/release",
+            ],
+        )
+        for path, body in requests[1:]:
+            with self.subTest(path=path):
+                self.assertEqual(body["domain"], "PADDLEOCR")
+                self.assertEqual(body["lease_id"], "lease-abc")
+                self.assertEqual(body["epoch"], 7)
+        self.assertEqual(requests[1][1]["ttl_s"], 3600)
+        self.assertEqual(renewed.expires_at, 1765503600)
+        self.assertEqual(renewed.lease_id, lease.lease_id)
+        self.assertEqual(renewed.epoch, lease.epoch)
+
+    async def test_renew_identity_mismatch_is_protocol_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/renew"):
+                return httpx.Response(
+                    200, json=dict(LEASE_PAYLOAD, lease_id="other-lease")
+                )
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            with self.assertRaises(LeaseProtocolError):
+                await client.renew(lease)
+
+        # 失败不改变调用方持有的租约信息。
+        self.assertEqual(lease.lease_id, "lease-abc")
+        self.assertEqual(lease.expires_at, 1765500000)
+
+    async def test_release_accepts_202_and_204(self):
+        for status in (202, 204):
+            with self.subTest(status=status):
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    return httpx.Response(status)
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                ) as http:
+                    client = LeaseClient(
+                        make_settings(), "https://center.example", client=http
+                    )
+                    self.assertIsNone(await client.release(make_lease()))
+
+
+class CenterErrorTest(unittest.IsolatedAsyncioTestCase):
+    async def _client_for(self, status: int, detail: str = "center detail"):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"detail": detail})
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(http.aclose)
+        return LeaseClient(
+            make_settings(), "https://center.example", client=http
+        )
+
+    async def test_error_statuses_raise_with_detail(self):
+        for status in (401, 403, 404, 409, 504):
+            with self.subTest(status=status):
+                client = await self._client_for(status, f"detail-{status}")
+                with self.assertRaises(LeaseError) as raised:
+                    await client.acquire(600)
+
+                self.assertEqual(raised.exception.status, status)
+                self.assertEqual(raised.exception.detail, f"detail-{status}")
+                if status == 504:
+                    self.assertIsInstance(raised.exception, LeaseWaitTimeout)
+                if status == 409:
+                    self.assertIsInstance(raised.exception, LeaseConflict)
+
+    async def test_non_json_error_body_still_raises(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(502, text="bad gateway")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            with self.assertRaises(LeaseError) as raised:
+                await client.acquire(600)
+
+        self.assertEqual(raised.exception.status, 502)
+        self.assertIn("502", raised.exception.detail)
+
+    async def test_redirect_is_not_treated_as_success(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"location": "/elsewhere"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            with self.assertRaises(LeaseError) as raised:
+                await client.acquire(600)
+
+        self.assertEqual(raised.exception.status, 302)
+
+
+class ResponseValidationTest(unittest.IsolatedAsyncioTestCase):
+    async def _acquire_with(self, payload):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            return await client.acquire(600)
+
+    async def test_missing_required_fields_are_rejected(self):
+        for field in ("lease_id", "epoch", "server_id", "expires_at"):
+            with self.subTest(field=field):
+                payload = dict(LEASE_PAYLOAD)
+                payload.pop(field)
+                with self.assertRaises(LeaseProtocolError):
+                    await self._acquire_with(payload)
+
+    async def test_expires_at_must_be_unix_seconds_integer(self):
+        for value in ("1765500000", 1765500000.5, True, -1):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(LeaseProtocolError):
+                    await self._acquire_with(dict(LEASE_PAYLOAD, expires_at=value))
+
+    async def test_gpus_must_be_integer_list(self):
+        for value in ("0", [0, "1"], None):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(LeaseProtocolError):
+                    await self._acquire_with(dict(LEASE_PAYLOAD, gpus=value))
+
+    async def test_response_larger_than_one_mib_is_rejected(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * (1024 * 1024 + 1))
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            with self.assertRaises(LeaseProtocolError):
+                await client.acquire(600)
+
+
+class ActionGateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_dry_run_denies_all_lease_writes_before_http(self):
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        settings = make_settings(enabled=True, dry_run=True, takeover=True)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                settings, "https://center.example", client=http
+            )
+            with self.assertRaises(ActionDenied):
+                await client.acquire(600)
+            with self.assertRaises(ActionDenied):
+                await client.renew(make_lease())
+            with self.assertRaises(ActionDenied):
+                await client.release(make_lease())
+
+        self.assertEqual(calls, [])
+        self.assertFalse(settings.real_actions_allowed)
+
+    async def test_explicit_gate_must_allow_real_actions(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            denied = LeaseClient(
+                make_settings(),
+                "https://center.example",
+                client=http,
+                gate=ActionGate(False),
+            )
+            with self.assertRaises(ActionDenied):
+                await denied.acquire(600)
+
+            allowed = LeaseClient(
+                make_settings(),
+                "https://center.example",
+                client=http,
+                gate=ActionGate(True),
+            )
+            self.assertEqual((await allowed.acquire(600)).lease_id, "lease-abc")
+
+
+class ClientConfigTest(unittest.IsolatedAsyncioTestCase):
+    async def test_center_requires_https(self):
+        with self.assertRaises(ValueError):
+            LeaseClient(make_settings(), "http://center.example")
+
+    async def test_owned_client_does_not_follow_redirects(self):
+        client = LeaseClient(make_settings(), "https://center.example")
+        try:
+            self.assertFalse(client.http.follow_redirects)
+        finally:
+            await client.aclose()
+
+
+if __name__ == "__main__":
+    unittest.main()
