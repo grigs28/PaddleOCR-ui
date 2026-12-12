@@ -47,12 +47,31 @@ Content-Type: multipart/form-data
 | `file` | file | 是 | 待识别文件，最大 1GB |
 | `task_type` | string | 否 | 固定 `ocr` |
 | `output_formats` | string(JSON) | 否 | 输出格式数组，默认 `["markdown"]` |
-| `engine` | string | 否 | `mineru`（默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6` |
+| `engine` | string | 否 | `mineru`（默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6`。未知值返回 400，不静默降级；`ppocrv6` 受全局开关控制，禁用时返回 409 |
 | `high_precision` | string | 否 | `"true"` / `"false"`，仅 `vl16`/`vl18` 生效 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
 | `force_ocr` | string | 否 | `"true"` / `"false"`，默认 `"false"`。开启后跳过本项目前置及后置 exactdoc，DOCX 改由引擎结果生成；外部 OCR 请求不变 |
 
 支持的输出格式：`markdown`、`json`、`txt`、`docx`、`dwg`。
+
+### 引擎启用与错误
+
+`ppocrv6` 由服务端全局开关 `PPOCRV6_ENABLED` 控制，新安装默认 `false`：
+
+- 开启只开放新任务的 v6 选项，不触发引擎加载；关闭只禁止新任务，不中断在途任务，历史结果不受影响。
+- 提交 `engine=ppocrv6` 时若开关关闭，服务端在写上传文件之前返回 **409**；未知引擎返回 **400**。请求不会落盘，也不会回退 MinerU。
+- 调用方可先查询能力，响应仅含一个布尔字段，不含地址/token：
+
+```http
+GET /api/v1/engines/capabilities
+X-API-Key: ak_xxx
+```
+
+```json
+{ "ppocrv6_enabled": true }
+```
+
+- v6 与 VL 共用 503/504 退避重试：`OCR_RETRY_ATTEMPTS`（默认 3）、`OCR_RETRY_BACKOFF`（默认 5 秒，指数退避）、`OCR_RETRY_MAX_TOTAL`（默认 600 秒额外预算）。5562 `/ensure` 单次 `wait_s=180`，最坏冷启动约 555 秒；v6 单次超时 900 秒，单次超时不重试，重试次数与总时长均有上限。
 
 - DWG/DXF 输入：`dwg` 表示“仅转换 PDF（保留 DXF）”，不做 OCR
 - PDF 输入：`dwg` 表示 PDF→DWG 转换
@@ -276,7 +295,7 @@ DELETE /api/v1/tasks/{task_id}
 | 表单字段 | 必填 | 说明 |
 |---|---|---|
 | `file` | 是 | `.docx` / `.doc` / `.pdf` |
-| `engine` | 否 | 仅 PDF 生效：`mineru`（默认）/ `vl16` / `vl18` / `ppocrv6` |
+| `engine` | 否 | **仅 PDF 生效**：`mineru`（默认）/ `vl16` / `vl18` / `ppocrv6` |
 
 **DOCX / DOC：同步返回 Markdown**
 
@@ -291,6 +310,8 @@ DELETE /api/v1/tasks/{task_id}
 ```
 
 - DOCX 用 Pandoc 转 GFM，保留标题、列表、表格
+- DOCX/DOC 的 `engine` 参数被忽略：即使 v6 全局禁用，仍走 Office 直转，不受 409 影响
+- PDF 的 `engine=ppocrv6` 在写上传文件前校验：全局禁用返回 409、未知引擎返回 400，均不落盘、不降级 MinerU
 - 图片会内联为 `data:image/...;base64,...`，Markdown 自包含
 - DOC 先用 LibreOffice 转 DOCX，再走 Pandoc
 - 不走 OCR，不创建任务记录
@@ -367,13 +388,17 @@ curl -X POST http://192.168.0.8:5553/api/v1/convert/docx \
 
 | 配置 | 默认值 | 说明 |
 |---|---|---|
+| `PPOCRV6_ENABLED` | `false` | PP-OCRv6 全局启用；只影响新任务，开启不加载引擎，关闭不中断在途 |
+| `OCR_RETRY_ATTEMPTS` | `3` | OCR 总尝试次数（含首次）；v6 与 VL 共用 |
+| `OCR_RETRY_BACKOFF` | `5` | 503/504 指数退避基数（秒） |
+| `OCR_RETRY_MAX_TOTAL` | `600` | 重试额外总预算（秒），限制冷启动最坏总时长 |
 | `PDF_DOCX_DIRECT_ENABLED` | `true` | 是否启用非图片型 PDF 直转 DOCX |
 | `PDF_DOCX_REFINE_ROUNDS` | `3` | exactdoc 精修轮数；`0` 最快，但页数偏差较大 |
 | `PDF_DOCX_MAX_PAGES` | `500` | 超过页数回退 OCR→MD→DOCX；`0` 表示不限制 |
 | `PDF_DOCX_TIMEOUT` | `1800` | 单次 exactdoc 转换超时（秒） |
 | `OFFICE_MARKDOWN_TIMEOUT` | `300` | DOCX→Markdown 的 Pandoc 超时（秒） |
 
-`PDF_DOCX_DIRECT_ENABLED` 为布尔开关，需写入 `.env`；其余三项可在管理面板在线修改。
+`PDF_DOCX_DIRECT_ENABLED` 为布尔开关，需写入 `.env`；其余三项可在管理面板在线修改。`PPOCRV6_ENABLED` 可在管理后台或上传区由管理员在线修改，普通用户只读。
 
 ---
 

@@ -190,6 +190,10 @@ class ValidateEngineTest(unittest.TestCase):
 
 
 class RouterRejectsBeforeUploadTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _upload(filename):
+        return types.SimpleNamespace(filename=filename)
+
     async def test_task_router_rejects_disabled_v6_before_writing(self):
         with mock.patch.object(ocr_router, "_get_user_id_and_priority",
                                mock.AsyncMock(return_value=(1, 0))), \
@@ -218,7 +222,7 @@ class RouterRejectsBeforeUploadTest(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(ctx.exception.status_code, 400)
 
-    async def test_convert_router_rejects_disabled_v6_before_saving(self):
+    async def test_convert_pdf_rejects_disabled_v6_before_saving(self):
         with mock.patch.object(convert_router, "_get_user_id_and_priority",
                                mock.AsyncMock(return_value=(1, 0))), \
                 mock.patch.object(convert_router, "_save_upload",
@@ -227,11 +231,11 @@ class RouterRejectsBeforeUploadTest(unittest.IsolatedAsyncioTestCase):
                                   return_value=types.SimpleNamespace(ppocrv6_enabled=False)):
             with self.assertRaises(HTTPException) as ctx:
                 await convert_router.convert_to_markdown(
-                    request=object(), file=object(), engine="ppocrv6"
+                    request=object(), file=self._upload("a.pdf"), engine="ppocrv6"
                 )
         self.assertEqual(ctx.exception.status_code, 409)
 
-    async def test_convert_router_rejects_unknown_engine_before_saving(self):
+    async def test_convert_pdf_rejects_unknown_engine_before_saving(self):
         with mock.patch.object(convert_router, "_get_user_id_and_priority",
                                mock.AsyncMock(return_value=(1, 0))), \
                 mock.patch.object(convert_router, "_save_upload",
@@ -240,9 +244,42 @@ class RouterRejectsBeforeUploadTest(unittest.IsolatedAsyncioTestCase):
                                   return_value=types.SimpleNamespace(ppocrv6_enabled=False)):
             with self.assertRaises(HTTPException) as ctx:
                 await convert_router.convert_to_markdown(
-                    request=object(), file=object(), engine="unknown-engine"
+                    request=object(), file=self._upload("a.pdf"),
+                    engine="unknown-engine",
                 )
         self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_convert_docx_ignores_engine_when_v6_disabled(self):
+        """DOCX/DOC 走 Pandoc 直转，禁用 v6 不得误伤。"""
+        for filename in ("报告.docx", "旧文档.doc"):
+            with self.subTest(filename=filename), \
+                    tempfile.TemporaryDirectory() as tmp:
+                file_path = os.path.join(tmp, filename)
+                with mock.patch.object(convert_router, "_get_user_id_and_priority",
+                                       mock.AsyncMock(return_value=(1, 0))), \
+                        mock.patch.object(
+                            convert_router, "_save_upload",
+                            mock.AsyncMock(return_value=(file_path, tmp, 10)),
+                        ), \
+                        mock.patch.object(
+                            convert_router, "office_to_markdown",
+                            mock.AsyncMock(return_value="# 标题\n\n正文"),
+                        ) as office, \
+                        mock.patch.object(
+                            convert_router, "validate_engine",
+                            side_effect=AssertionError("DOCX/DOC 不应校验引擎"),
+                        ), \
+                        mock.patch.object(
+                            engine_utils, "get_settings",
+                            return_value=types.SimpleNamespace(ppocrv6_enabled=False),
+                        ):
+                    data = await convert_router.convert_to_markdown(
+                        request=object(), file=self._upload(filename),
+                        engine="ppocrv6",
+                    )
+                self.assertEqual(data["engine"], "pandoc")
+                self.assertEqual(data["markdown"], "# 标题\n\n正文")
+                office.assert_awaited_once_with(file_path)
 
 
 class ExistingTasksUnaffectedTest(unittest.TestCase):

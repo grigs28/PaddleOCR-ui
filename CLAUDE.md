@@ -179,7 +179,7 @@ bash start.sh
 | `DELETE /api/v1/files/{id}` | 管理员硬删（删文件 + `deleted=2`）/ 用户软删 |
 | `/auth/*` | SSO 登录、回调、登出、`/auth/me`、API Key CRUD |
 | `/api/v1/admin/*` | 用户管理、在线设置、`test-connection`、`clear-tasks`、`logs` |
-| `POST /api/v1/convert/markdown` | DOCX/DOC 同步转 Markdown；PDF 创建异步任务 |
+| `POST /api/v1/convert/markdown` | DOCX/DOC 同步转 Markdown（忽略 `engine`，Office 直转）；PDF 创建异步任务，`engine` 仅对 PDF 校验/生效 |
 | `POST /api/v1/convert/docx` | DOC/DOCX/ODT/RTF 转 DOCX，直接返回文件 |
 | `/ws/progress` | WebSocket 进度推送 |
 | `GET /health`、`/api/version`、`/api/changelog` | 健康检查与版本信息 |

@@ -76,8 +76,6 @@ async def convert_to_markdown(
 ):
     """DOCX/DOC 同步返回 Markdown；PDF 转为异步任务。"""
     user_id, priority = await _get_user_id_and_priority(request)
-    # 与任务提交一致：在写上传文件之前拒绝禁用/非法引擎
-    engine = validate_engine(engine)
 
     filename = sanitize_filename(file.filename or "unnamed")
     ext = get_file_extension(filename)
@@ -86,6 +84,11 @@ async def convert_to_markdown(
             status_code=400,
             detail=f"不支持的文件类型: .{ext}（支持 docx / doc / pdf）",
         )
+
+    # engine 仅对 PDF 生效；DOCX/DOC 走 Pandoc 直转，禁用 v6 不得误伤。
+    # PDF 仍在写上传文件之前校验：禁用 v6=409，非法引擎=400。
+    if ext == "pdf":
+        engine = validate_engine(engine)
 
     file_path, upload_dir, size = await _save_upload(file)
 

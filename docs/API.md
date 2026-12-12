@@ -72,7 +72,7 @@ X-API-Key: ak_xxxxx
 | `file` | File | 是 | 待识别文件 |
 | `task_type` | string | 否 | 任务类型，固定 `ocr` |
 | `output_formats` | string | 否 | JSON 数组，输出格式。默认 `["markdown"]` |
-| `engine` | string | 否 | OCR 引擎。`mineru`（MinerU，默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6`（PP-OCRv6）。不传或为空时默认 `mineru`，**向下兼容**——前版本调用的任务将继续正常处理
+| `engine` | string | 否 | OCR 引擎。`mineru`（MinerU，默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6`（PP-OCRv6）。不传或为空时默认 `mineru`，**向下兼容**——前版本调用的任务将继续正常处理。未知引擎返回 400，**不会静默降级**；`ppocrv6` 还需管理员在全局启用（禁用时返回 409） |
 | `high_precision` | string | 否 | 高精度模式，默认 `"true"`（10MP VLM 分辨率）。仅 `vl16`/`vl18` 引擎生效，`ppocrv6`/`mineru` 忽略此参数 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
 | `force_ocr` | string | 否 | 强制 OCR，默认 `"false"`。仅 `"true"`（大小写不敏感）生效；跳过本项目 exactdoc 原生文本直转，详见 2.1.2 |
@@ -298,6 +298,26 @@ X-API-Key: ak_xxxxx
 ```
 >`engine` 取值：`vl16`/`vl18`（PaddleOCR-VL-1.8）、`ppocrv6`（PP-OCRv6）、`mineru`（MinerU）
 
+### 2.1.3 PP-OCRv6 全局启用开关
+
+`ppocrv6` 受服务端全局开关 `PPOCRV6_ENABLED` 控制（新安装默认 `false`）：
+
+- 开启只开放**新任务**的 v6 选项，不会立即加载引擎；关闭只禁止新任务，不中断在途任务，历史/已完成结果不受影响。
+- 开关关闭时，提交 `engine=ppocrv6` 在写上传文件之前返回 **409**；未知引擎返回 **400**。两者都不会落盘，也不会回退到 MinerU。
+- 前端/调用方可先查询能力接口，再决定是否展示 v6：
+
+```
+GET /api/v1/engines/capabilities
+X-API-Key: ak_xxxxx
+```
+
+**响应（仅一个布尔字段，不含服务地址/token）：**
+```json
+{ "ppocrv6_enabled": true }
+```
+
+**冷启动重试：** v6 与 VL 共用 `OCR_RETRY_ATTEMPTS`（默认 3）、`OCR_RETRY_BACKOFF`（默认 5 秒，指数退避）、`OCR_RETRY_MAX_TOTAL`（默认 600 秒额外预算）。5562 `/ensure` 单次 `wait_s=180`；最坏冷启动约 `180 + 5 + 180 + 10 + 180 = 555s`，低于额外预算。v6 单次请求超时 900 秒，单次超时不重试；重试次数与总时长均有上限。
+
 ### 2.4 取消任务
 
 ```
@@ -311,6 +331,21 @@ X-API-Key: ak_xxxxx
 ```json
 { "message": "任务已取消" }
 ```
+
+### 2.5 文档转换专用接口
+
+#### POST /api/v1/convert/markdown
+
+认证：`X-API-Key` 或浏览器 Cookie。
+
+| 表单字段 | 必填 | 说明 |
+|---|---|---|
+| `file` | 是 | `.docx` / `.doc` / `.pdf` |
+| `engine` | 否 | **仅 PDF 生效**：`mineru`（默认）/ `vl16` / `vl18` / `ppocrv6` |
+
+- DOCX/DOC 走 Pandoc/LibreOffice 同步直转，`engine` 被忽略；即使 v6 全局禁用，DOCX/DOC 仍正常转换。
+- PDF 创建异步任务；`engine=ppocrv6` 在写上传文件前校验，全局禁用时返回 **409**，未知引擎返回 **400**，不会落盘或降级到 MinerU。
+- 响应：DOCX/DOC 返回 `{"markdown": "...", "engine": "pandoc", ...}`；PDF 返回 `{"task_id": 9001, "status": "queued", ...}`。
 
 ---
 
@@ -547,6 +582,7 @@ curl -O -H "$KEY" "$API/api/v1/files/27/download?format=docx"
 | 401 | 未登录或 API Key 无效 |
 | 403 | 权限不足（如非管理员访问管理接口） |
 | 404 | 资源不存在 |
+| 409 | 引擎当前不可用（如 `ppocrv6` 全局未启用）；请求未写盘、未创建任务 |
 | 422 | 请求格式错误 |
 
 **错误响应格式：**
