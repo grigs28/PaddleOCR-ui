@@ -70,15 +70,15 @@
 
 ### 独立审查结论
 
-- 初次审查发现 4 Critical/3 Important；Fix Round 1 后仅剩 adopted startup 分支问题，Fix Round 2 scoped 复审为 **SPEC ✅ / QUALITY Approved**，无未决 Critical/Important。
-- 实现提交：`e4d2de1`；审查修正：`f836ecf`、`0c8123a`、`0438a98`、`d27b7d0`。发布控制器复验：控制器 345/345、前端 106/106、后端 44/44、构建成功；Fix Round 5 后的提交只需在本地复验，未 push/未部署。
+- 初次审查发现 4 Critical/3 Important；随后经过 5 轮修复与 scoped 复审，owner/release/drain/load/startup、stored lease 持久化与 unreadable state 问题全部关闭，最终 **SPEC ✅ / QUALITY Approved**，无未决 Critical/Important。
+- 实现提交：`e4d2de1`；审查修正：`f836ecf`、`0c8123a`、`0438a98`、`d27b7d0`、`dfe607a`。发布控制器复验：控制器 345/345、前端 106/106、后端 44/44、构建成功。
 - 既有 Minor（tick/timer 重建、stop retry 清理、配置初始值、dead code、warmup 清理、health 刷新/文档等）记录给最终全分支审查，不作为本任务隐藏项。
 
 ### 部署（71 DRY_RUN）
 
-- 目标：`/opt/paddleocr-controller` 升级 0.2.0，先备份 0.1.0；保持 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`，不创建 takeover.ok，不执行 acquire/start/stop/release。
-- 部署前记录 GPU、VL/v6/MinerU 容器和 5562 状态，部署后逐项比对；root 运行控制器完整测试，验证 health 脱敏、status 详情和 watchdog。
-- 部署结果待完成后填写。
+- 目标：`/opt/paddleocr-controller` 升级 0.2.0，已备份 0.1.0 至 `/opt/paddleocr-controller-backup-0.1.0-20261213`；保持 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`，未创建 takeover.ok，未执行 acquire/start/stop/release。
+- 首轮部署已验证：版本 0.2.0、health 脱敏、status 详情、watchdog active、真实 Agent `docker.ps/gpu.list` 只读、GPU/容器前后一致、root 控制器测试通过；5562 仍为 0.3.2。
+- Round 3-5 安全修正后将再次覆盖部署并复验；生产 env 的 watchdog failure threshold 同步为 13（65 秒），真实接管仍不开启。
 
 ## Task 2：PP-OCRv6 全局启用勾选（1.5.10）
 
