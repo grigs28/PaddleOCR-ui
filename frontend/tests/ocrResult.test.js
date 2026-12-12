@@ -182,6 +182,16 @@ test('非法 JSON、null 和其他非法输入不抛异常', () => {
   assert.doesNotThrow(() => normalizeOcrResult())
 })
 
+test('顶层参数为 null 时不抛异常并返回空结果', () => {
+  let result
+  assert.doesNotThrow(() => {
+    result = normalizeOcrResult(null)
+  })
+  assert.deepEqual(result.pages, [])
+  assert.ok(result.error)
+  assert.equal(typeof result.mode, 'string')
+})
+
 test('规范化不修改原始对象', () => {
   const snapshot = JSON.stringify(vlSample)
   normalizeOcrResult({ engine: 'vl16', resultJson: vlSample })

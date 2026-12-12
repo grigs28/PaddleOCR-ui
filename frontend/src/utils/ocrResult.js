@@ -225,7 +225,8 @@ function normalizeMineru(input) {
  * 把三引擎结果统一成 { pages, mode, raw, error }。
  * pages 使用 1 基 pageNumber；任何异常输入都返回 pages=[] 与 error，不抛异常。
  */
-export function normalizeOcrResult({ engine, resultJson, ppocrData } = {}) {
+export function normalizeOcrResult(options = {}) {
+  const { engine, resultJson, ppocrData } = options || {}
   const engineKey = typeof engine === 'string' ? engine.trim().toLowerCase() : ''
 
   if (engineKey === 'ppocrv6') return normalizeLines(ppocrData)
