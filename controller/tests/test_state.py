@@ -150,6 +150,25 @@ class StateStoreCorruptionTest(unittest.TestCase):
         self.assertNotIn("nested-secret", json.dumps(loaded))
 
 
+    def test_read_failed_flag_distinguishes_errors_from_dropped_fields(self):
+        self.assertEqual(self.store.load(), {})
+        self.assertFalse(self.store.read_failed)
+        self.assertIsNone(self.store.last_error)
+
+        self.path.write_bytes(b'{"lease_id": "abc", ')
+        self.assertEqual(self.store.load(), {})
+        self.assertTrue(self.store.read_failed)
+        self.assertIn("JSON", self.store.last_error)
+
+        self.path.write_text(
+            json.dumps({"evil_field": "nope"}), encoding="utf-8"
+        )
+        self.assertEqual(self.store.load(), {})
+        # 仅丢弃不允许字段：读取成功，不得让控制器误判为状态文件不可读。
+        self.assertFalse(self.store.read_failed)
+        self.assertIsNotNone(self.store.last_error)
+
+
 class StateStoreValidationTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

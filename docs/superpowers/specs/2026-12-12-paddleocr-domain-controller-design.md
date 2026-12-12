@@ -204,14 +204,19 @@ IDLE → ACQUIRING → LOADING → READY ⇄ SERVING
 
 启动：
 
-1. 读取不含 token 的状态文件；有未过期租约时先 renew 验证，成功才允许接管。
-2. 无有效租约时，在 TAKEOVER 模式下仅对受管 VL/v6 清单执行 stop/GPU 对账；DRY_RUN 只记录。
-3. 检测 Aster 仍持租约或管理 containers 时拒绝接管，防止双大脑。
+1. 必须在任何 takeover 探针与状态持久化之前读取状态文件并缓存其中的 stored lease；startup 未完成（`not startup_done`）且未显式 lost 期间，每次整文件原子写都要继续写入该 pending lease 的 `lease_id/epoch/expires_at/domain/server_id`。否则一次临时探针失败或迟到的 `touch(end)` 就会把磁盘租约抹掉，下一轮误判为 unleased 并停掉运行中的引擎。
+2. 有未过期租约时先 renew 验证，成功才允许接管；暂时失败（5xx/超时）保持 stored lease 与 `startup_incomplete`，按 backoff 重试，不 stop 引擎；仅显式丢失/协议错误才清租约并走受控清理。
+3. 无有效租约时，在 TAKEOVER 模式下仅对受管 VL/v6 清单执行 stop/GPU 对账；DRY_RUN 只记录。
+4. 检测 Aster 仍持租约或管理 containers 时拒绝接管，防止双大脑。启动失败区分为：`takeover_pending`（探针失败/`takeover.ok` 缺失/owner 尚未验证；阻断 ensure/touch/release，watchdog 不得停容器）与 `startup_incomplete`（owner 已验证，但对账/GPU/续租暂时失败，可按 startup backoff 重试）。
+5. `/status` 返回脱敏布尔 `owner_verified`：只有完整 takeover 校验（探针 + owner 三字段 + `takeover.ok`）真实成功才为 true；控制器重启或 owner 失配必须为 false。该标志不落盘、不能由环境变量推导。
 
 运行：
 
 - systemd `Restart=always` 负责进程拉起，但进程重启本身不负责 GPU 清理。
 - 独立 systemd timer/watchdog 定期检查控制面；连续失败达到阈值后，只通过 Agent 停止受管 VL/v6，中心 TTL 负责租约最终过期。
+- 失败阈值必须大于控制器 `startup_retry_max_s`（默认 60 秒）：默认 13 次 × 5 秒 = 65 秒，避免正常 startup backoff 被误判为挂死；仍支持显式环境变量覆盖。
+- 执行任何容器 stop 前，watchdog 必须重新读取一次 `/status` 并要求 `owner_verified is true`；否则只记录、不动作。`takeover_pending`、DRY_RUN、状态不可读或 owner 未验证都不得触发破坏性动作，不能仅依赖 `TAKEOVER=1` 环境变量。
+- `BAD_STATES` 仍覆盖 `error/lease_lost/startup_incomplete/takeover_pending`；只有 `owner_verified=true` 的 `startup_incomplete/error/lease_lost` 才允许进入既有 fail-safe。
 - watchdog 与控制器重启需互斥，避免控制器恢复后双方同时启停。
 - 不碰 MinerU 或其他容器。
 

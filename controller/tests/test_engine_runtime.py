@@ -24,6 +24,7 @@ from controller.service import (
     OwnerMismatchError,
     ReleaseInProgressError,
     ServiceError,
+    TakeoverPendingError,
 )
 from controller.tests.test_service import (
     ServiceTestBase,
@@ -438,14 +439,19 @@ class StartupRecoveryTest(EngineRuntimeTestBase):
         service = self.make_service(probe=probe)
         with self.assertRaises(ServiceError) as ctx:
             await service.startup_reconcile()
-        self.assertEqual(ctx.exception.code, "startup_incomplete")
+        self.assertEqual(ctx.exception.code, "takeover_pending")
         self.assertFalse(service._startup_done)
-        self.assertNotEqual(service.snapshot()["state"], "error")
-        self.assertIsNotNone(service.snapshot()["startup_retry_at"])
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "takeover_pending")
+        self.assertTrue(snapshot["startup_pending"])
+        self.assertFalse(snapshot["owner_verified"])
+        self.assertIsNotNone(snapshot["startup_retry_at"])
+        self.assertEqual(self.engines.stop_calls, [])
 
         self.clock.advance(2.0)
         await service.tick(self.clock.now)
         self.assertTrue(service._startup_done)
+        self.assertTrue(service.snapshot()["owner_verified"])
         self.assertEqual(probe_calls, 2)
 
     async def test_lease_lost_recovery_reacquires_only_after_cleanup_and_gpu(self):
@@ -544,6 +550,7 @@ class OwnerRecheckTest(EngineRuntimeTestBase):
 
         service = self.make_service(probe=probe)
         await service.startup_reconcile()
+        self.assertTrue(service.snapshot()["owner_verified"])
         await service.ensure("vl", "r1", 30)
         service.touch("vl", "hold", "start")
         stop_calls = list(self.engines.stop_calls)
@@ -554,6 +561,7 @@ class OwnerRecheckTest(EngineRuntimeTestBase):
         await service.tick(self.clock.now)
         snapshot = service.snapshot()
         self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertFalse(snapshot["owner_verified"])
         self.assertEqual(self.engines.stop_calls, stop_calls)
         self.assertEqual(self.lease.release_calls, release_calls)
         self.assertIsNone(snapshot["release_retry_at"])
@@ -564,6 +572,7 @@ class OwnerRecheckTest(EngineRuntimeTestBase):
         await service.tick(self.clock.now)
         snapshot = service.snapshot()
         self.assertNotEqual(snapshot["state"], "owner_mismatch")
+        self.assertTrue(snapshot["owner_verified"])
         self.assertIsNone(snapshot["last_error"])
         self.assertEqual(snapshot["engines"]["vl"]["state"], "ready")
 
@@ -804,6 +813,8 @@ class StartupTransientTest(EngineRuntimeTestBase):
         self.assertNotEqual(snapshot["state"], "error")
         self.assertEqual(snapshot["state"], "startup_incomplete")
         self.assertTrue(snapshot["startup_pending"])
+        # owner 在失败前已验证：startup_incomplete 允许 watchdog fail-safe。
+        self.assertTrue(snapshot["owner_verified"])
         self.assertEqual(snapshot["last_error"], "reconcile_failed")
         self.assertIsNotNone(snapshot["startup_retry_at"])
 
@@ -901,6 +912,189 @@ class StoredLeaseRenewFailureTest(EngineRuntimeTestBase):
         self.assertEqual(snapshot["state"], "idle")
 
 
+    async def test_takeover_probe_failure_persist_keeps_stored_lease_and_retries_renew(
+        self,
+    ):
+        store = self._save_stored_lease()
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseInfo(
+                lease_id="lease-stored",
+                epoch=7,
+                server_id="srv-71",
+                gpus=[0],
+                workers=1,
+                expires_at=self.clock.timestamp() + 3600,
+            )
+        ]
+        probe_calls = {"count": 0}
+
+        async def probe():
+            probe_calls["count"] += 1
+            if probe_calls["count"] == 1:
+                raise RuntimeError("5562 probe down")
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(state_store=store, probe=probe)
+
+        # 探针在 state_store.load 之前失败：persist 不得抹掉 stored lease。
+        with self.assertRaises(TakeoverPendingError):
+            await service.startup_reconcile()
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "takeover_pending")
+        self.assertFalse(snapshot["owner_verified"])
+        self.assertEqual(self.engines.stop_calls, [])
+        persisted = store.load()
+        self.assertEqual(persisted.get("lease_id"), "lease-stored")
+        self.assertEqual(persisted.get("epoch"), 7)
+
+        # 下一轮续租 stored lease 并恢复 ready；绝不按 unleased stop 引擎。
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertTrue(snapshot["owner_verified"])
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertEqual(snapshot["lease"]["lease_id"], "lease-stored")
+        self.assertEqual(self.lease.renew_calls[0].lease_id, "lease-stored")
+        self.assertEqual(self.engines.stop_calls, [])
+
+    async def test_touch_end_while_startup_pending_keeps_stored_lease(self):
+        store = self._save_stored_lease()
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [LeaseError("temporary transport", status=500)]
+        service = self.make_service(state_store=store)
+
+        snapshot = await service.startup_reconcile()
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["owner_verified"])
+        self.assertEqual(store.load().get("lease_id"), "lease-stored")
+
+        # 重启前请求的迟到 end 在 pending 期间不得抹掉 stored lease。
+        result = service.touch("vl", "late-request", "end")
+        self.assertEqual(result["state"], "startup_incomplete")
+        persisted = store.load()
+        self.assertEqual(persisted.get("lease_id"), "lease-stored")
+        self.assertEqual(persisted.get("epoch"), 7)
+
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["lease"]["lease_id"], "lease-stored")
+        self.assertEqual(self.lease.renew_calls[-1].lease_id, "lease-stored")
+        self.assertEqual(self.engines.stop_calls, [])
+
+    async def test_owner_fields_mismatch_keeps_stored_lease_on_disk(self):
+        store = self._save_stored_lease()
+
+        async def probe():
+            return {
+                "lifecycle_owner": "aster",
+                "lease_management": True,
+                "container_management": True,
+            }
+
+        service = self.make_service(state_store=store, probe=probe)
+        with self.assertRaises(OwnerMismatchError):
+            await service.startup_reconcile()
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertFalse(snapshot["owner_verified"])
+        self.assertEqual(self.engines.stop_calls, [])
+        self.assertEqual(store.load().get("lease_id"), "lease-stored")
+
+    async def test_explicit_lost_clears_stored_lease_from_state_file(self):
+        store = self._save_stored_lease()
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [LeaseError("lease lost", status=404)]
+        service = self.make_service(state_store=store)
+
+        snapshot = await service.startup_reconcile()
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertIsNone(snapshot["lease"])
+        # owner 已验证，显式 lost 走受控清理。
+        self.assertTrue(snapshot["owner_verified"])
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+        persisted = store.load()
+        self.assertNotIn("lease_id", persisted)
+        self.assertNotIn("epoch", persisted)
+
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+        self.assertEqual(len(self.lease.renew_calls), 1)
+
+    async def test_unreadable_state_store_is_pending_without_stop_then_recovers(
+        self,
+    ):
+        store = StateStore(self.tmp_path / "state.json")
+        broken = b'{"lease_id": "lease-stored", '
+        store.path.write_bytes(broken)
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        service = self.make_service(state_store=store)
+
+        with self.assertRaises(TakeoverPendingError):
+            await service.startup_reconcile()
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "takeover_pending")
+        self.assertFalse(snapshot["owner_verified"])
+        self.assertEqual(self.engines.stop_calls, [])
+        # 读取失败不得被当作“无租约”，也不得覆盖原始状态文件。
+        self.assertEqual(store.path.read_bytes(), broken)
+
+        store.save(
+            {
+                "lease_id": "lease-stored",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertTrue(snapshot["owner_verified"])
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertEqual(snapshot["lease"]["lease_id"], "lease-stored")
+        self.assertEqual(self.engines.stop_calls, [])
+
+    async def test_takeover_pending_blocks_ensure_touch_and_release(self):
+        async def probe():
+            raise RuntimeError("5562 probe down")
+
+        service = self.make_service(probe=probe)
+        with self.assertRaises(TakeoverPendingError):
+            await service.startup_reconcile()
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "takeover_pending")
+        self.assertTrue(snapshot["startup_pending"])
+        self.assertFalse(snapshot["owner_verified"])
+
+        with self.assertRaises(TakeoverPendingError):
+            await service.ensure("vl", "r1", 30)
+        with self.assertRaises(TakeoverPendingError):
+            service.touch("vl", "r1", "start")
+        with self.assertRaises(TakeoverPendingError):
+            service.request_release()
+
+        self.assertEqual(self.engines.stop_calls, [])
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertEqual(self.lease.acquire_calls, [])
+
+
 class AdoptedLeaseRecoveryTest(EngineRuntimeTestBase):
     async def test_adopted_lease_docker_ps_failure_backs_off_then_recovers(self):
         store = StateStore(self.tmp_path / "state.json")
@@ -935,6 +1129,8 @@ class AdoptedLeaseRecoveryTest(EngineRuntimeTestBase):
         self.assertNotEqual(snapshot["state"], "error")
         self.assertEqual(snapshot["state"], "startup_incomplete")
         self.assertTrue(snapshot["startup_pending"])
+        # owner 在失败前已验证：startup_incomplete 允许 watchdog fail-safe。
+        self.assertTrue(snapshot["owner_verified"])
         self.assertEqual(snapshot["last_error"], "reconcile_failed")
         self.assertIsNotNone(snapshot["startup_retry_at"])
         self.assertIsNotNone(snapshot["lease"])

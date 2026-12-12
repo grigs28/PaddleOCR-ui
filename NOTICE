@@ -84,3 +84,6 @@ Copyright (c) 2026 grigs28
 2026-12-12  v1.5.3 补齐非 PDF 多页翻页、长文档与权限回归，完善 API
            指南和预览组件文档；外部 API 不变。
 2026-12-12  v1.5.4 三栏 OCR 工作台实施计划全部完成，最终文档发布。
+2026-12-13  控制器 startup pending 期间持久化 stored lease，新增 takeover_pending
+           与 owner_verified 信号；watchdog stop 前强制复核 owner，默认失败
+           阈值改为 65 秒；不改 Aster/MinerU/08 地址，真实接管未开启。

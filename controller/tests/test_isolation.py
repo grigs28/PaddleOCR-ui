@@ -572,6 +572,23 @@ def _startup_incomplete_responder(method, path, headers, body):
     return 200, b'{"ok": true}'
 
 
+def _status_responder(state, owner_verified):
+    """返回指定 state/owner_verified 的 /status；其它路径视为 Agent stop 成功。"""
+
+    def responder(method, path, headers, body):
+        if path == "/status":
+            return 200, json.dumps(
+                {
+                    "controller": "paddleocr-controller",
+                    "state": state,
+                    "owner_verified": owner_verified,
+                }
+            ).encode()
+        return 200, b'{"ok": true}'
+
+    return responder
+
+
 class WatchdogSecurityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -590,6 +607,33 @@ class WatchdogSecurityTest(unittest.TestCase):
         logging.disable(logging.NOTSET)
         self._root.handlers[:] = self._root_handlers
         self._root.setLevel(self._root_level)
+
+    def _watchdog_env(self, control: Path, **overrides) -> dict:
+        env = {
+            "PADDLEOCR_CTRL_ENABLED": "1",
+            "PADDLEOCR_CTRL_DRY_RUN": "0",
+            "PADDLEOCR_CTRL_TAKEOVER": "1",
+            "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+            "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+            "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(control),
+            "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                self.tmp / "recovery.lock"
+            ),
+            "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            "PADDLEOCR_CTRL_VL_CONTAINERS": "vl-a",
+            "PADDLEOCR_CTRL_V6_CONTAINERS": "v6-a",
+        }
+        env.update(overrides)
+        return env
+
+    @staticmethod
+    def _agent_requests(factory) -> list:
+        return [
+            connection.last_request
+            for connection in factory.connections
+            if connection.last_request
+            and connection.last_request[1] == "/agent/exec"
+        ]
 
     def test_loopback_url_is_exact(self) -> None:
         self.assertEqual(
@@ -975,7 +1019,12 @@ class WatchdogSecurityTest(unittest.TestCase):
             "SECRET-TOKEN",
         )
 
-        for state in ("error", "lease_lost", "startup_incomplete"):
+        for state in (
+            "error",
+            "lease_lost",
+            "startup_incomplete",
+            "takeover_pending",
+        ):
             with self.subTest(state=state):
                 bad_events: list = []
 
@@ -1110,7 +1159,13 @@ class WatchdogSecurityTest(unittest.TestCase):
 
         def responder(method, path, headers, body):
             if path == "/status":
-                return 503, b"{}"
+                return 200, json.dumps(
+                    {
+                        "controller": "paddleocr-controller",
+                        "state": "error",
+                        "owner_verified": True,
+                    }
+                ).encode()
             return 200, b'{"ok": true}'
 
         factory = _factory(events, responder)
@@ -1250,6 +1305,141 @@ class WatchdogSecurityTest(unittest.TestCase):
                 for connection in factory.connections
             )
         )
+
+    def test_default_failure_threshold_exceeds_startup_retry_window(self) -> None:
+        window = self.wd.DEFAULT_FAILURE_THRESHOLD * self.wd.DEFAULT_INTERVAL_S
+        self.assertGreater(window, 60)
+        self.assertEqual(window, 65)
+
+    def _run_real_watchdog(self, token: Path, responder, *, env=None):
+        events: list = []
+        factory = _factory(events, responder)
+        rc = self.wd.main(
+            self._watchdog_env(token, **(env or {})),
+            listener_check=_identity_check({"uid": 0, "pid": 1}, events),
+            connection_factory=factory,
+        )
+        return rc, factory, events
+
+    def test_takeover_pending_never_stops_containers(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+
+        rc, factory, events = self._run_real_watchdog(
+            token, _status_responder("takeover_pending", False)
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._agent_requests(factory), [])
+        # 连续失败检查 + 拿锁后复查，均为 /status。
+        self.assertEqual([event[0] for event in events].count("request"), 2)
+
+    def test_owner_verified_false_never_stops_containers(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+
+        rc, factory, _events = self._run_real_watchdog(
+            token, _status_responder("error", False)
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._agent_requests(factory), [])
+
+    def test_unreadable_status_never_stops_containers(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+
+        def responder(method, path, headers, body):
+            if path == "/status":
+                return 503, b"{}"
+            return 200, b'{"ok": true}'
+
+        rc, factory, _events = self._run_real_watchdog(token, responder)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._agent_requests(factory), [])
+
+    def test_owner_verified_startup_incomplete_stops_after_threshold(
+        self,
+    ) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+
+        rc, factory, _events = self._run_real_watchdog(
+            token, _status_responder("startup_incomplete", True)
+        )
+
+        self.assertEqual(rc, 0)
+        requests = self._agent_requests(factory)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(
+            [json.loads(request[3].decode())["name"] for request in requests],
+            ["v6-a", "vl-a"],
+        )
+
+    def test_owner_verified_recovery_after_lock_skips_stop(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+        calls = {"count": 0}
+
+        def responder(method, path, headers, body):
+            if path == "/status":
+                calls["count"] += 1
+                state = "error" if calls["count"] == 1 else "ready"
+                return 200, json.dumps(
+                    {
+                        "controller": "paddleocr-controller",
+                        "state": state,
+                        "owner_verified": True,
+                    }
+                ).encode()
+            return 200, b'{"ok": true}'
+
+        rc, factory, _events = self._run_real_watchdog(token, responder)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._agent_requests(factory), [])
+        self.assertEqual(calls["count"], 2)
+
+    def test_consecutive_check_recovers_on_later_success(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+        calls = {"count": 0}
+
+        def responder(method, path, headers, body):
+            calls["count"] += 1
+            state = "error" if calls["count"] == 1 else "ready"
+            return 200, json.dumps(
+                {
+                    "controller": "paddleocr-controller",
+                    "state": state,
+                    "owner_verified": True,
+                }
+            ).encode()
+
+        events: list = []
+        factory = _factory(events, responder)
+        with mock.patch.object(self.wd.time, "sleep"):
+            rc = self.wd.main(
+                self._watchdog_env(
+                    token,
+                    PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD="2",
+                ),
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(self._agent_requests(factory), [])
 
     def test_insecure_control_token_aborts_without_requests(self) -> None:
         token = self.tmp / "controller.token"

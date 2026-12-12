@@ -4,14 +4,23 @@
 systemd timer 周期调用本脚本。脚本只信任**带控制 token 的 ``/status``**：
 先校验目标 URL 是精确回环地址，再用可注入的监听进程检查确认目标进程为预期
 root 进程；只有确认后才发送 token 并解析状态。``error``/``lease_lost``/
-``startup_incomplete`` 视为不健康（startup 未完成时真实接管下 fail-safe）。连续失败达到阈值后，才进入恢复动作。
+``startup_incomplete``/``takeover_pending`` 视为不健康（startup 未完成或
+owner 尚未验证）。连续失败达到阈值后，才进入恢复动作。
 
 恢复动作只做一件事：通过 71 Agent 的 ``/agent/exec`` 白名单 ``docker.stop``
 **受管 VL/v6 容器**，绝不操作其它容器，也绝不发中心租约请求。Agent 目标同样
 必须先通过回环 URL 与 root 进程检查，未确认前不发送 Agent token。
 
+**破坏性动作额外门禁**：执行任何容器 stop 前，必须重新读取一次 ``/status``
+并确认 ``owner_verified is true``。该标志由控制器在真实完成 takeover 探针、
+owner 三字段与 ``takeover.ok`` 校验后设置；控制器重启/owner 失配时为 false。
+因此 ``takeover_pending``、DRY_RUN 与 owner 未验证场景只记录、不动作，不能
+仅依赖环境变量 ``TAKEOVER=1``。
+
 - ``ENABLED=1, DRY_RUN=0, TAKEOVER=1`` 时才可能真正执行容器 stop；
   P1/DRY_RUN 下只记录“将停止”，不连接 Agent、不执行任何变更。
+- 默认连续失败阈值为 13 次 × 5 秒 = 65 秒，必须大于控制器 startup 退避
+  上限（默认 60 秒），避免 startup pending 的正常退避被误判为挂死。
 - 恢复与控制器启动对账/释放阶段使用同一个 recovery flock 互斥；控制器正常
   持锁时 watchdog 直接放弃，控制器挂死（未持恢复锁）时 watchdog 才可处置。
 """
@@ -37,15 +46,18 @@ LOGGER = logging.getLogger("paddleocr.controller.watchdog")
 
 DEFAULT_STATUS_URL = "http://127.0.0.1:7870/status"
 DEFAULT_RECOVERY_LOCK_FILE = "/run/paddleocr-controller/recovery.lock"
-DEFAULT_FAILURE_THRESHOLD = 3
+DEFAULT_FAILURE_THRESHOLD = 13
 DEFAULT_INTERVAL_S = 5
 DEFAULT_EXPECTED_UID = 0
 DEFAULT_VL_CONTAINERS = ("paddle-vlm-server", "paddle-vl18")
 DEFAULT_V6_CONTAINERS = ("paddleocr-gpu",)
-# startup_incomplete 是显式 pending 状态：控制器会按 startup backoff 重试，
-# 但健康语义上尚未完成接管。真实接管下 watchdog 视其不健康并执行 fail-safe
-# 受管容器 stop；DRY_RUN/P1 仍只记录、不连接 Agent。
-BAD_STATES = frozenset({"error", "lease_lost", "startup_incomplete"})
+# takeover_pending：owner 尚未验证，不作为健康状态；但真正 stop 前还有
+# owner_verified 门禁，所以不会被误停。
+# startup_incomplete：owner 已验证，但对账/GPU/续租暂时失败；超过失败阈值
+# （默认 65 秒 > startup_retry_max_s=60）才进入 fail-safe。
+BAD_STATES = frozenset(
+    {"error", "lease_lost", "startup_incomplete", "takeover_pending"}
+)
 CONTROLLER_NAME = "paddleocr-controller"
 CONTROL_TIMEOUT_S = 3.0
 AGENT_TIMEOUT_S = 10.0
@@ -492,21 +504,24 @@ def secure_http_request(
 
 
 
-def control_plane_ok(
+def read_status_payload(
     status_url: str,
     token: str | None,
     *,
     listener_check,
     connection_factory=None,
     expected_uid: int = DEFAULT_EXPECTED_UID,
-) -> bool:
-    """带 token 的 ``/status``；只在已连接的 socket 验证通过后写 token。"""
+) -> dict | None:
+    """带 token 的 ``/status``；只在已连接的 socket 验证通过后写 token。
+
+    返回已通过传输/身份/controller 名校验的 JSON 对象；任何失败返回 None。
+    """
 
     target = parse_loopback_url(status_url, expected_path="/status")
     if target is None:
-        return False
+        return None
     if not isinstance(token, str) or not token:
-        return False
+        return None
     host, port = target
 
     result = secure_http_request(
@@ -522,17 +537,39 @@ def control_plane_ok(
         connection_factory=connection_factory,
     )
     if result is None:
-        return False
+        return None
     status, raw = result
     if status != 200 or len(raw) > MAX_BODY_BYTES:
-        return False
+        return None
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return False
+        return None
     if not isinstance(payload, dict):
-        return False
+        return None
     if payload.get("controller") != CONTROLLER_NAME:
+        return None
+    return payload
+
+
+def control_plane_ok(
+    status_url: str,
+    token: str | None,
+    *,
+    listener_check,
+    connection_factory=None,
+    expected_uid: int = DEFAULT_EXPECTED_UID,
+) -> bool:
+    """控制面存活检查；坏状态或不可读状态返回 False。"""
+
+    payload = read_status_payload(
+        status_url,
+        token,
+        listener_check=listener_check,
+        connection_factory=connection_factory,
+        expected_uid=expected_uid,
+    )
+    if payload is None:
         return False
     state = payload.get("state")
     if not isinstance(state, str) or state in BAD_STATES:
@@ -700,15 +737,30 @@ def main(
         )
         return 1
     try:
-        # 拿锁后再确认一次，避免控制器刚恢复时误停。
-        if control_plane_ok(
+        # 拿锁后再确认一次，避免控制器刚恢复时误停；同时必须重新确认
+        # owner_verified=true——这是控制器真实完成 takeover 校验的结果，
+        # 不能仅凭环境变量 TAKEOVER=1 推断，也不是依据状态字符串。
+        status_payload = read_status_payload(
             status_url,
             token,
             listener_check=listener_check,
             connection_factory=connection_factory,
             expected_uid=expected_uid,
+        )
+        if status_payload is not None:
+            state = status_payload.get("state")
+            if isinstance(state, str) and state not in BAD_STATES:
+                LOGGER.info(
+                    "controller recovered while waiting for recovery lock"
+                )
+                return 0
+        if (
+            status_payload is None
+            or status_payload.get("owner_verified") is not True
         ):
-            LOGGER.info("controller recovered while waiting for recovery lock")
+            LOGGER.warning(
+                "controller owner not verified; refuse destructive container stop"
+            )
             return 0
         agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
         if parse_loopback_base_url(agent_url) is None:

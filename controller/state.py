@@ -92,6 +92,9 @@ class StateStore:
             ALLOWED_STATE_FIELDS if allowed_fields is None else frozenset(allowed_fields)
         )
         self.last_error: str | None = None
+        # 区分“文件不存在/内容含被丢弃字段”与“真实读取失败”。读取失败时
+        # 返回的空 dict 不能当作“没有 stored lease”，否则可能误停引擎。
+        self.read_failed = False
 
     @property
     def path(self) -> Path:
@@ -105,20 +108,24 @@ class StateStore:
         """读取状态；任何异常都返回空 dict 并记录 ``last_error``。"""
 
         self.last_error = None
+        self.read_failed = False
         try:
             raw = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
         except OSError as exc:
+            self.read_failed = True
             self.last_error = f"无法读取状态文件: {exc.__class__.__name__}"
             return {}
         except UnicodeDecodeError:
+            self.read_failed = True
             self.last_error = "状态文件不是有效 UTF-8 文本"
             return {}
 
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
+            self.read_failed = True
             self.last_error = (
                 f"状态文件 JSON 损坏: {exc.msg} "
                 f"(line {exc.lineno} column {exc.colno})"
@@ -126,6 +133,7 @@ class StateStore:
             return {}
 
         if not isinstance(data, dict):
+            self.read_failed = True
             self.last_error = "状态文件顶层必须是 JSON 对象"
             return {}
 

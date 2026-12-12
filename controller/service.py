@@ -53,6 +53,10 @@ RUNNING_STATES = frozenset({"running", "restarting"})
 LOST_HTTP_STATUSES = frozenset({401, 403, 404, 409, 410})
 BLOCKED_RELEASE_STATES = frozenset({"draining", "stopping", "releasing"})
 IDLE_RELEASABLE_STATES = frozenset({"idle", "ready", "acquiring"})
+# startup 未完成的两种语义：
+# - takeover_pending：探针失败/takeover.ok 缺失/owner 尚未验证，watchdog 不得停容器；
+# - startup_incomplete：owner 已验证，但对账/GPU/续租暂时失败，可退避重试。
+STARTUP_PENDING_STATES = frozenset({"startup_incomplete", "takeover_pending"})
 ENGINE_LOADING_STATES = frozenset({"waiting_lease", "loading"})
 FATAL_ENGINE_STOP_ERRORS = frozenset({"stop_failed", "reconcile_failed"})
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -107,6 +111,12 @@ class TakeoverRefusedError(ServiceError):
 
 class StartupIncompleteError(ServiceError):
     code = "startup_incomplete"
+
+
+class TakeoverPendingError(StartupIncompleteError):
+    """owner 尚未验证（探针失败/takeover.ok 缺失）；阻断动作但不触发 watchdog 停容器。"""
+
+    code = "takeover_pending"
 
 
 class EngineNotLoadedError(ServiceError):
@@ -332,6 +342,14 @@ class ControllerService:
         self._startup_task: asyncio.Task | None = None
         self._startup_retry_at: datetime | None = None
         self._startup_backoff_s = startup_retry_base_s
+        # 在 startup 任何探针/persist 之前缓存 state file 中的 stored lease；
+        # startup pending 期间 _persist_state() 必须继续写这份 lease，否则原子
+        # 覆盖会把它抹掉，下一轮误判为 unleased 并停掉运行中的引擎。
+        self._startup_stored: dict | None = None
+        self._startup_pending_lease: LeaseInfo | None = None
+        # 只有 _check_takeover() 真实成功（探针 + owner 三字段 + takeover.ok）
+        # 才可为 True；重启/owner 失配必须为 False，watchdog 只信此标志。
+        self._owner_verified = False
         self._owner_recheck_at: datetime | None = None
         self._acquire_task: asyncio.Task | None = None
         self._acquire_backoff_s = renew_backoff_base_s
@@ -397,6 +415,8 @@ class ControllerService:
             raise ServiceError("控制器处于 error 状态", code="controller_error")
         if self._state == "startup_incomplete":
             raise StartupIncompleteError("启动对账尚未完成")
+        if self._state == "takeover_pending":
+            raise TakeoverPendingError("owner 尚未验证，启动对账未完成")
         if self._state in BLOCKED_RELEASE_STATES:
             raise ReleaseInProgressError("正在释放，拒绝新请求")
 
@@ -411,6 +431,8 @@ class ControllerService:
             raise ServiceError("控制器处于 error 状态", code="controller_error")
         if self._state == "startup_incomplete" and not allow_startup:
             raise StartupIncompleteError("启动对账尚未完成")
+        if self._state == "takeover_pending" and not allow_startup:
+            raise TakeoverPendingError("owner 尚未验证，启动对账未完成")
 
     def _require_write(self) -> None:
         if not self.settings.enabled:
@@ -550,6 +572,8 @@ class ControllerService:
             return
         if self._state == "owner_mismatch":
             raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
+        if self._state == "takeover_pending":
+            raise TakeoverPendingError("owner 尚未验证，启动对账未完成")
         raise StartupIncompleteError("启动对账尚未完成")
 
     async def _await_active_release(self) -> None:
@@ -577,6 +601,8 @@ class ControllerService:
                 "owner_mismatch",
                 "lease_lost",
                 "error",
+                "startup_incomplete",
+                "takeover_pending",
                 *BLOCKED_RELEASE_STATES,
             ):
                 return
@@ -614,6 +640,9 @@ class ControllerService:
 
     def _adopt_lease(self, lease: LeaseInfo) -> None:
         self._lease = lease
+        # adopted 成功后 stored/pending 缓存由内存 lease 取代。
+        self._startup_stored = None
+        self._startup_pending_lease = None
         self._renew_failed = False
         self._renew_attempt = 0
         self._renew_not_before = self._now()
@@ -683,6 +712,8 @@ class ControllerService:
             raise ServiceError("控制器处于 error 状态", code="controller_error")
         if self._state == "startup_incomplete":
             raise StartupIncompleteError("启动对账尚未完成")
+        if self._state == "takeover_pending":
+            raise TakeoverPendingError("owner 尚未验证，启动对账未完成")
         if check_renew and self._renew_failed:
             raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
         if self._lease is None or self._now() >= self._lease_expiry():
@@ -847,6 +878,7 @@ class ControllerService:
             "lease_lost",
             "error",
             "startup_incomplete",
+            "takeover_pending",
             *BLOCKED_RELEASE_STATES,
         ):
             return False
@@ -1047,6 +1079,7 @@ class ControllerService:
                 "error",
                 "disabled",
                 "startup_incomplete",
+                "takeover_pending",
             ):
                 self._raise_if_blocked()
             if not runtime.loaded or runtime.stop_pending:
@@ -1104,6 +1137,7 @@ class ControllerService:
             "lease_lost",
             "error",
             "startup_incomplete",
+            "takeover_pending",
             *BLOCKED_RELEASE_STATES,
         ):
             return
@@ -1150,6 +1184,8 @@ class ControllerService:
             raise OwnerMismatchError("5562 owner 不匹配，拒绝 release")
         if self._state == "startup_incomplete":
             raise StartupIncompleteError("启动对账尚未完成，拒绝 release")
+        if self._state == "takeover_pending":
+            raise TakeoverPendingError("owner 尚未验证，拒绝 release")
         if self.settings.takeover and not self._startup_done:
             raise ServiceError(
                 "启动对账尚未完成", code="startup_required"
@@ -1581,7 +1617,8 @@ class ControllerService:
             "gpu_free": self._last_gpu_free,
             "release_retry_at": _iso(self._release_retry_at),
             "startup_retry_at": _iso(self._startup_retry_at),
-            "startup_pending": self._state == "startup_incomplete",
+            "startup_pending": self._state in STARTUP_PENDING_STATES,
+            "owner_verified": bool(self._owner_verified),
         }
 
     def health_snapshot(self) -> dict:
@@ -1605,7 +1642,8 @@ class ControllerService:
                 "v6": self.activity.active_count("v6"),
             },
             "gpu_free": self._last_gpu_free,
-            "startup_pending": self._state == "startup_incomplete",
+            "startup_pending": self._state in STARTUP_PENDING_STATES,
+            "owner_verified": bool(self._owner_verified),
         }
 
     def operation_status(self, operation_id: str) -> dict | None:
@@ -1692,6 +1730,7 @@ class ControllerService:
             "owner_mismatch",
             "lease_lost",
             "startup_incomplete",
+            "takeover_pending",
             *BLOCKED_RELEASE_STATES,
         ):
             await self._sweep_engine_deadlines(now)
@@ -1769,6 +1808,7 @@ class ControllerService:
 
         self._state = "owner_mismatch"
         self._last_error = detail
+        self._owner_verified = False
         self._cancel_release_retry()
         for engine in self._engine_runtimes:
             self._cancel_idle_timer(engine)
@@ -1824,6 +1864,13 @@ class ControllerService:
         except OwnerMismatchError:
             return
         if was_mismatch or self._state == "owner_mismatch":
+            # 恢复前重新执行完整 takeover 校验（探针 + 三字段 + takeover.ok），
+            # 只有真实成功才允许 owner_verified=True；否则保持 fail-closed。
+            try:
+                await self._check_takeover()
+            except (_OwnerFieldsMismatch, _TakeoverRetry):
+                self._enter_owner_mismatch("owner_mismatch")
+                return
             # 恢复：按 lease/loaded 清理 state，重建每引擎 idle timer 并持久化。
             self._last_error = None
             if self._lease is None:
@@ -1997,6 +2044,10 @@ class ControllerService:
             "lease_expired" if reason == "lease_expired" else "lease_lost"
         )
         self._lease = None
+        # 显式丢失/过期：清除 startup stored lease 缓存，后续 persist 不再写
+        # pending lease（state file 中的 lease 也随之清空）。
+        self._startup_stored = None
+        self._startup_pending_lease = None
         self._renew_at = None
         self._renew_failed = False
         self._lease_lost_retry_at = None
@@ -2071,10 +2122,32 @@ class ControllerService:
         cancelled = False
         completed = False
         try:
+            now = self._now()
+            # 必须在任何 takeover 探针/persist 之前读取并缓存 stored lease：
+            # startup pending 期间的原子覆盖写依赖该缓存继续写 lease，否则下一
+            # 轮会把“暂时无法确认”误判为 unleased 并停掉运行中的引擎。
+            if self._startup_stored is None and self._state_store is not None:
+                loaded = self._state_store.load()
+                if getattr(self._state_store, "read_failed", False):
+                    # 读取失败不等于“没有 stored lease”：不得继续 unleased
+                    # 清理，也不得用空内存状态原子覆盖原文件。owner 未验证，
+                    # 保持 takeover_pending 并退避重试，watchdog 不动作。
+                    self._owner_verified = False
+                    self._state = "takeover_pending"
+                    self._last_error = "state_store_error"
+                    self._schedule_startup_retry()
+                    raise TakeoverPendingError("状态文件不可读，启动对账重试")
+                self._startup_stored = loaded
+                if self._state_store.last_error:
+                    self._last_error = self._state_store.last_error
+            stored = self._startup_stored or {}
+            self._startup_pending_lease = self._stored_lease(stored, now)
+
             if self.settings.takeover:
                 try:
                     await self._check_takeover()
                 except _OwnerFieldsMismatch as exc:
+                    self._owner_verified = False
                     self._state = "owner_mismatch"
                     self._last_error = f"takeover_refused: {exc.reason}"
                     self._schedule_startup_retry()
@@ -2083,11 +2156,14 @@ class ControllerService:
                         f"拒绝 TAKEOVER: {exc.reason}"
                     ) from exc
                 except _TakeoverRetry as exc:
-                    self._state = "startup_incomplete"
+                    # owner 尚未验证：阻断 ensure/touch/release，但 watchdog
+                    # 必须因为 owner_verified=False 而不执行任何破坏性动作。
+                    self._owner_verified = False
+                    self._state = "takeover_pending"
                     self._last_error = f"takeover_refused: {exc.reason}"
                     self._schedule_startup_retry()
                     self._persist_state()
-                    raise StartupIncompleteError(
+                    raise TakeoverPendingError(
                         f"启动对账重试: {exc.reason}"
                     ) from exc
 
@@ -2095,14 +2171,8 @@ class ControllerService:
             self._recovery_until = now + timedelta(
                 seconds=self.settings.recovery_grace_s
             )
-            stored = {}
-            if self._state_store is not None:
-                stored = self._state_store.load()
-                if self._state_store.last_error:
-                    self._last_error = self._state_store.last_error
-
             adopted = False
-            stored_lease = self._stored_lease(stored, now)
+            stored_lease = self._startup_pending_lease
             if stored_lease is not None and self.settings.write_operations_available:
                 try:
                     renewed = await self._lease_client.renew(stored_lease)
@@ -2118,10 +2188,12 @@ class ControllerService:
                         self._persist_state()
                         return self.snapshot()
                     # 网络/暂时失败：保留存储租约，不 stop 未持租约引擎，
-                    # startup 保持未完成并按 backoff 重试。
+                    # startup 保持未完成并按 backoff 重试。persist 会继续写
+                    # _startup_pending_lease，磁盘 lease 不得被抹掉。
                     self._state = "startup_incomplete"
                     self._last_error = "stored_lease_renew_failed"
                     self._schedule_startup_retry()
+                    self._persist_state()
                     return self.snapshot()
                 else:
                     self._adopt_lease(renewed)
@@ -2175,6 +2247,10 @@ class ControllerService:
                 seconds=self._owner_recheck_s
             )
             completed = True
+            # startup 完成后不再保留 pending stored lease：adopted 由内存
+            # lease 接管，unleased 则明确不写 lease。
+            self._startup_stored = None
+            self._startup_pending_lease = None
             for engine in self._engine_runtimes:
                 self._schedule_idle_timer_if_idle(engine, self._now())
             self._persist_state()
@@ -2186,6 +2262,8 @@ class ControllerService:
         finally:
             if not cancelled and completed:
                 self._startup_done = True
+                self._startup_stored = None
+                self._startup_pending_lease = None
             self._recovery_guard.release()
 
     def _schedule_startup_retry(self) -> None:
@@ -2257,6 +2335,8 @@ class ControllerService:
         return True
 
     async def _check_takeover(self) -> None:
+        # 只有本函数真实成功才允许 owner_verified=True；任何失败/异常先置 False。
+        self._owner_verified = False
         if self._takeover_probe is None:
             raise _TakeoverRetry("probe_not_configured")
         try:
@@ -2274,6 +2354,7 @@ class ControllerService:
             ok_file = False
         if not ok_file:
             raise _TakeoverRetry("takeover_ok_missing")
+        self._owner_verified = True
 
     @staticmethod
     def _validate_owner_fields(health: dict) -> None:
@@ -2339,13 +2420,21 @@ class ControllerService:
             ),
         }
         if self._lease is not None:
+            lease = self._lease
+        elif not self._startup_done:
+            # startup pending 且未 explicit lost：继续持久化读取到的 stored
+            # lease，避免原子覆盖写把磁盘 lease 抹掉后误判 unleased。
+            lease = self._startup_pending_lease
+        else:
+            lease = None
+        if lease is not None:
             payload.update(
                 {
-                    "lease_id": self._lease.lease_id,
-                    "epoch": self._lease.epoch,
-                    "expires_at": self._lease.expires_at,
+                    "lease_id": lease.lease_id,
+                    "epoch": lease.epoch,
+                    "expires_at": lease.expires_at,
                     "domain": self.settings.domain,
-                    "server_id": self._lease.server_id,
+                    "server_id": lease.server_id,
                 }
             )
         if self._recovery_until is not None:

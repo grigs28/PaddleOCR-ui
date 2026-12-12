@@ -10,6 +10,10 @@
     文件、权限精确 0600 且路径不含 ``/``、``/.``、``//``、``..`` 等可疑成分。
     未配置或文件不合规时一律 401（fail-closed）。
 
+``/status`` 额外返回脱敏 ``owner_verified`` 布尔：仅当控制器真实完成
+takeover 探针 + owner 三字段 + takeover.ok 校验时为 true；watchdog 只在
+该标志为 true 时才允许执行受管容器 stop。
+
 错误响应只返回稳定错误码，绝不回显上游异常正文、堆栈或 token。
 """
 
@@ -67,6 +71,7 @@ _SNAPSHOT_FIELDS = (
     "release_retry_at",
     "startup_retry_at",
     "startup_pending",
+    "owner_verified",
 )
 
 # 免鉴权 /health 只暴露 owner/controller/engines 级摘要：不含 lease 身份、

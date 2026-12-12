@@ -39,7 +39,7 @@
 - 引擎级启动/停止失败只写该引擎 `error/degraded` 与 `last_error`，不写域 `error`、不阻断另一引擎；stop 失败保持 `loaded=false`、保留租约并按指数退避重试。
 - 域租约释放分层：所有引擎 `loaded=false`、waiters/inflight 为 0、无派生任务且 GPU `free` 才 release；GPU busy 写 `release_retry_at` 持续重查，不强制 release；新 ensure/touch 在未 stopping 前取消重试并复用租约，stopping 后 ensure 等待并重新 acquire、touch 返回 409/503。
 - `lease_lost` 清理与 GPU 校验完成才回 idle 重新 acquire，否则 fail-closed；startup GPU busy、takeover 探针/`takeover.ok` 缺失改为退避重试；接管期间周期复核 5562 owner 三字段，失配进入 `owner_mismatch`，拒绝新动作但不 release、不自动 stop。
-- `/health` 使用 `health_snapshot()`：只返回 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。watchdog 的 `BAD_STATES` 覆盖 `error/lease_lost/startup_incomplete`；引擎级 degraded 与 owner_mismatch 不会触发全域停容器。
+- `/health` 使用 `health_snapshot()`：只返回 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。鉴权 `/status` 额外返回脱敏 `owner_verified`（仅完整 takeover 校验成功为 true）。watchdog 的 `BAD_STATES` 覆盖 `error/lease_lost/startup_incomplete/takeover_pending`；真实接管下 stop 前还必须要求 `owner_verified=true`，`takeover_pending`、DRY_RUN、状态不可读或 owner 未验证都只记录、不动作；引擎级 degraded 与 owner_mismatch 不会触发全域停容器。默认失败阈值 13 × 5 秒 = 65 秒，大于 startup `startup_retry_max_s=60`。
 - 配置新增 `OWNER_RECHECK_S`、`STOP_RETRY_BASE_S`、`RELEASE_RETRY_BASE_S`（env example 已同步），控制器 `__version__=0.2.0`。
 
 ### 审查 Fix Round 1（2026-12-13）
@@ -52,10 +52,15 @@
 - startup `docker.ps`/stop 瞬时失败改走 startup backoff 重试，不进入永久 error；域状态显式为 `startup_incomplete`，health/status 标记 `startup_pending=true`，真实接管下 watchdog fail-safe 停受管容器，DRY_RUN 只记录。
 - Fix Round 2：adopted stored-lease 分支 `docker.ps` 失败也回 pending + `_schedule_startup_retry()`，不置 startup_done；新增退避恢复测试。
 - Fix Round 3：stored lease 续租失败区分暂时失败（保留存储租约、pending、backoff、不 stop）与 explicit lost（清内存租约并走受控 lose/cleanup，不直接完成 unleased）；引入 `startup_incomplete` 状态贯穿 ensure/release/health/status/watchdog；补两类续租失败与 startup_pending/watchdog/DRY_RUN 测试。
+- Fix Round 4（startup ownership/pending 持久化与 watchdog 门禁）：
+  - startup 在任何探针/persist 之前缓存 state file 中的 stored lease；pending 且非 explicit lost 期间 `_persist_state()` 继续写入 pending lease，`touch(end)`、`_TakeoverRetry`、`_OwnerFieldsMismatch` 不再抹掉磁盘租约；adopt 成功/explicit lost/startup 完成时清理缓存。
+  - 新增 `takeover_pending`（探针失败/`takeover.ok` 缺失/owner 未验证）：阻断 ensure/touch/release，watchdog 不得执行破坏性动作；owner 验证后的对账失败仍为 `startup_incomplete`，可按 backoff 重试。
+  - `/status` 增加脱敏 `owner_verified` 布尔，仅 `_check_takeover()` 真实成功才为 true，重启/失配为 false；watchdog stop 前重新读取 `/status` 并要求 `owner_verified=true`，不能只靠环境变量。
+  - watchdog 默认失败阈值改为 13 × 5 秒 = 65 秒（> startup 退避上限 60 秒），保留连续恢复、recovery lock 与 DRY_RUN 只记录；补 takeover_pending/owner_verified=false/owner_verified=true startup_incomplete/连续恢复测试。
 
 ### 测试（本地绿）
 
-- `python -m unittest discover -s controller/tests -t .`：**328/328**（基线 280 + 新增 48），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、stored lease 暂时续租失败 pending（不 stop）与 explicit lost 受控清理、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、startup_pending health/status 与 watchdog/DRY_RUN fail-safe、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段。
+- `python -m unittest discover -s controller/tests -t .`：**342/342**（基线 280 + 新增 62），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、stored lease 暂时续租失败 pending（不 stop）与 explicit lost 受控清理、startup pending 期间探针失败/`touch(end)`/owner 字段失配均保留磁盘租约、next retry 续租恢复、takeover_pending 阻断 ensure/touch/release 且不 stop、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与 owner_verified 复位/恢复、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、startup_pending/owner_verified health/status、watchdog takeover_pending/owner_verified=false 不停容器、owner_verified=true startup_incomplete 超阈值停容器、连续恢复与 recovery lock、DRY_RUN fail-safe、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段。
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 

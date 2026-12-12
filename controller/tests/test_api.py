@@ -88,6 +88,7 @@ def _snapshot(**overrides) -> dict:
         "last_error": None,
         "gpu_free": True,
         "startup_pending": False,
+        "owner_verified": True,
     }
     snapshot.update(overrides)
     return snapshot
@@ -274,19 +275,48 @@ class HealthTest(ApiTestBase):
         self.assertTrue(payload["engines"]["v6"]["stop_pending"] is False)
 
     async def test_health_and_status_expose_startup_pending(self) -> None:
-        self.service.snapshot_data = _snapshot(
-            state="startup_incomplete", startup_pending=True
-        )
+        for state in ("startup_incomplete", "takeover_pending"):
+            with self.subTest(state=state):
+                self.service.snapshot_data = _snapshot(
+                    state=state, startup_pending=True
+                )
 
-        response, payload = await self.get_json("/health", token=None)
-        self.assertEqual(response.status, 200)
-        self.assertEqual(payload["state"], "startup_incomplete")
-        self.assertTrue(payload["startup_pending"])
+                response, payload = await self.get_json("/health", token=None)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(payload["state"], state)
+                self.assertTrue(payload["startup_pending"])
 
+                response, payload = await self.get_json(
+                    "/status", token=TOKEN
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(payload["state"], state)
+                self.assertTrue(payload["startup_pending"])
+
+    async def test_status_exposes_owner_verified_boolean(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.service.snapshot_data = _snapshot(
+                    owner_verified=value
+                )
+                response, payload = await self.get_json(
+                    "/status", token=TOKEN
+                )
+                self.assertEqual(response.status, 200)
+                self.assertIs(payload["owner_verified"], value)
+
+    async def test_status_does_not_expose_owner_details(self) -> None:
         response, payload = await self.get_json("/status", token=TOKEN)
         self.assertEqual(response.status, 200)
-        self.assertEqual(payload["state"], "startup_incomplete")
-        self.assertTrue(payload["startup_pending"])
+        serialized = json.dumps(payload)
+        for forbidden in (
+            "takeover.ok",
+            "lifecycle_owner",
+            "lease_management",
+            "container_management",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, serialized)
 
     async def test_status_exposes_authenticated_detail(self) -> None:
         response, payload = await self.get_json("/status", token=TOKEN)
