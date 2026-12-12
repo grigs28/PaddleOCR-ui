@@ -4,6 +4,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.10] - 2026-12-12
+
+### 新增
+- 转换队列每行显示引擎徽章：`MinerU` / `Paddle` / `PP-OCRv6`（`vl16`/`vl18` 显示为 `Paddle`，tooltip `PaddleOCR-VL 1.8`）
+- 任务列表 API 返回 `engine` 字段；新上传任务立即带引擎标识
+
 ## [1.3.9] - 2026-12-12
 
 ### 修复

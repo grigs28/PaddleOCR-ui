@@ -117,7 +117,7 @@ export const useUploadStore = defineStore('upload', {
 
       // 阶段2: 全部上传完成后，统一加入任务列表（触发并发处理）
       for (const file of pending.filter(f => f.status === 'done')) {
-        taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0 })
+        taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0, engine: this.engine })
       }
 
       this.uploading = false

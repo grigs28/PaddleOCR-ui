@@ -37,6 +37,11 @@
             </span>
           </div>
           <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+            <el-tooltip v-if="engineText(task.engine)" :content="engineTooltip(task.engine)" placement="top">
+              <el-tag :type="engineType(task.engine)" size="small" effect="plain">
+                {{ engineText(task.engine) }}
+              </el-tag>
+            </el-tooltip>
             <span v-if="task.processing_time" style="font-size: 11px; color: #909399;">
               {{ formatDuration(task.processing_time) }}
             </span>
@@ -76,6 +81,12 @@ const allSelected = computed(() =>
 )
 const completedCount = computed(() => allTasks.value.filter(t => t.status === 'completed').length)
 const failedCount = computed(() => allTasks.value.filter(t => t.status === 'failed').length)
+
+const ENGINE_LABELS = { mineru: 'MinerU', vl16: 'Paddle', vl18: 'Paddle', ppocrv6: 'PP-OCRv6' }
+const ENGINE_TYPES = { mineru: 'info', vl16: 'success', vl18: 'success', ppocrv6: 'warning' }
+const engineText = (engine) => ENGINE_LABELS[engine] || ''
+const engineType = (engine) => ENGINE_TYPES[engine] || 'info'
+const engineTooltip = (engine) => (engine === 'vl16' || engine === 'vl18') ? 'PaddleOCR-VL 1.8' : engineText(engine)
 
 const toggleSelect = (id, checked) => {
   if (checked) {

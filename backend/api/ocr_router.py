@@ -197,6 +197,7 @@ async def list_tasks(request: Request, page: int = 1, size: int = 20):
                     "completed_at": t.completed_at.isoformat() if t.completed_at else None,
                     "output_formats": t.output_formats,
                     "processing_time": t.processing_time,
+                    "engine": t.engine,
                 }
                 for t in tasks
             ]
