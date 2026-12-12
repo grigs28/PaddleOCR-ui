@@ -223,6 +223,54 @@ class GpuListTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await http.aclose()
 
+    async def test_configured_gpu_index_must_match_exactly(self):
+        """配置 index 未精确命中时禁止用单条/其他卡兜底。"""
+
+        payloads = [
+            # 只有其他卡，即便只有一条也不能当作配置 GPU。
+            {"ok": True, "data": {"gpus": [{"index": 1, "used_mb": 4096}]}},
+            # index 缺失。
+            {"ok": True, "data": {"gpus": [{"used_mb": 1234}]}},
+            # index=None。
+            {"ok": True, "data": {"gpus": [{"index": None, "used_mb": 1234}]}},
+            # 配置 index 的记录 used_mb 非法，其他卡有效也不能兜底。
+            {
+                "ok": True,
+                "data": {
+                    "gpus": [
+                        {"index": 0, "used_mb": "bad"},
+                        {"index": 1, "used_mb": 4096},
+                    ]
+                },
+            },
+            # bool 不是有效 index。
+            {"ok": True, "data": {"gpus": [{"index": True, "used_mb": 1234}]}},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                client, http, _calls = await self._client(payload, gpu=0)
+                try:
+                    with self.assertRaises(GpuStatusUnavailable):
+                        await client.gpu_used_mb()
+                finally:
+                    await http.aclose()
+
+    async def test_exact_index_match_wins_over_other_cards(self):
+        payload = {
+            "ok": True,
+            "data": {
+                "gpus": [
+                    {"index": 0, "used_mb": 1234},
+                    {"index": 1, "used_mb": 4096},
+                ]
+            },
+        }
+        client, http, _calls = await self._client(payload, gpu=1)
+        try:
+            self.assertEqual(await client.gpu_used_mb(), 4096)
+        finally:
+            await http.aclose()
+
     async def test_agent_error_for_gpu_list_is_unavailable(self):
         payload = {"ok": False, "error": "nvidia-smi failed"}
         client, http, _calls = await self._client(payload)

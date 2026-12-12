@@ -162,18 +162,34 @@ class LeaseClient:
         timeout: float | None = None,
     ) -> httpx.Response:
         self._gate.require(action)
-        response = await self._http.post(
+        request = self._http.build_request(
+            "POST",
             f"{self._base_url}{LEASE_PATH_PREFIX}{path}",
             json=body,
             headers=self._headers(),
-            follow_redirects=False,
             timeout=self._timeout if timeout is None else timeout,
         )
-        if len(response.content) > MAX_RESPONSE_BYTES:
-            raise LeaseProtocolError(
-                "中心响应超过 1 MiB 上限",
-                status=response.status_code,
-            )
+        response = await self._http.send(
+            request, stream=True, follow_redirects=False
+        )
+        content = bytearray()
+        try:
+            # 流式累计 decoded bytes，超过 1 MiB 立即中止，避免完整物化响应。
+            async for chunk in response.aiter_bytes():
+                content.extend(chunk)
+                if len(content) > MAX_RESPONSE_BYTES:
+                    raise LeaseProtocolError(
+                        "中心响应超过 1 MiB 上限",
+                        status=response.status_code,
+                    )
+        finally:
+            await response.aclose()
+
+        response = httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            content=bytes(content),
+        )
         if response.status_code not in ok_statuses:
             detail = _extract_detail(response)
             raise _error_for(response.status_code, detail)

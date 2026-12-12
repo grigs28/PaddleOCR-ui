@@ -232,13 +232,13 @@ class AgentClient:
         if not parsed:
             raise GpuStatusUnavailable("gpu.list 没有可解析的 used_mb")
 
+        # 必须精确命中配置的 GPU index；其他卡、单条记录或 index 缺失都不得兜底。
         for index, used in parsed:
-            if index == self._gpu_index:
+            if index is not None and index == self._gpu_index:
                 return used
-        if len(parsed) == 1:
-            return parsed[0][1]
-        # 无法精确定位配置 GPU 时取最大值，避免把仍被占用的卡误判为空闲。
-        return max(used for _index, used in parsed)
+        raise GpuStatusUnavailable(
+            f"gpu.list 缺少配置 GPU {self._gpu_index} 的有效 used_mb"
+        )
 
     async def container_states(self) -> dict[str, str]:
         """返回 ``{容器名: state}``；形状不符合契约时抛协议错误。"""

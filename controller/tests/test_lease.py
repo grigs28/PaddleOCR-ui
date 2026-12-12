@@ -57,17 +57,38 @@ def make_lease(**overrides) -> LeaseInfo:
     return LeaseInfo(**values)
 
 
+class ChunkedStream(httpx.AsyncByteStream):
+    """可观测的分块响应流：统计已消费块数并记录 close。"""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+        self.yielded = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            self.yielded += 1
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
 class RecordingHttp:
-    """记录每次 post 的 kwargs（含逐请求 timeout），不经过真实网络。"""
+    """记录 build_request 参数（含逐请求 timeout），不经过真实网络。"""
 
     def __init__(self, responses):
-        self.calls: list[tuple[str, dict]] = []
+        self.requests: list[dict] = []
         self._responses = responses
 
-    async def post(self, url: str, **kwargs) -> httpx.Response:
-        self.calls.append((url, kwargs))
-        key = url.rsplit("/", 1)[-1]
-        return self._responses[key](kwargs)
+    def build_request(self, method: str, url: str, **kwargs):
+        record = {"method": method, "url": url, **kwargs}
+        self.requests.append(record)
+        return record
+
+    async def send(self, request, **kwargs) -> httpx.Response:
+        key = request["url"].rsplit("/", 1)[-1]
+        return self._responses[key]()
 
 
 class AcquireContractTest(unittest.IsolatedAsyncioTestCase):
@@ -493,13 +514,11 @@ class RequestTimeoutTest(unittest.IsolatedAsyncioTestCase):
     async def test_acquire_timeout_covers_wait_plus_network_margin(self):
         fake = RecordingHttp(
             {
-                "acquire": lambda _kwargs: httpx.Response(
-                    200, json=LEASE_PAYLOAD
-                ),
-                "renew": lambda _kwargs: httpx.Response(
+                "acquire": lambda: httpx.Response(200, json=LEASE_PAYLOAD),
+                "renew": lambda: httpx.Response(
                     200, json={"ok": True, "expires_at": 1765503600}
                 ),
-                "release": lambda _kwargs: httpx.Response(204),
+                "release": lambda: httpx.Response(204),
             }
         )
         client = LeaseClient(
@@ -510,18 +529,14 @@ class RequestTimeoutTest(unittest.IsolatedAsyncioTestCase):
         await client.renew(lease)
         await client.release(lease)
 
-        timeouts = [kwargs["timeout"] for _url, kwargs in fake.calls]
+        timeouts = [request["timeout"] for request in fake.requests]
         self.assertEqual(timeouts[0], 630)
         self.assertEqual(timeouts[1], 15)
         self.assertEqual(timeouts[2], 15)
 
     async def test_short_wait_still_gets_network_margin(self):
         fake = RecordingHttp(
-            {
-                "acquire": lambda _kwargs: httpx.Response(
-                    200, json=LEASE_PAYLOAD
-                )
-            }
+            {"acquire": lambda: httpx.Response(200, json=LEASE_PAYLOAD)}
         )
         client = LeaseClient(
             make_settings(), "https://center.example", client=fake
@@ -529,7 +544,50 @@ class RequestTimeoutTest(unittest.IsolatedAsyncioTestCase):
 
         await client.acquire(10)
 
-        self.assertEqual(fake.calls[0][1]["timeout"], 40)
+        self.assertEqual(fake.requests[0]["timeout"], 40)
+
+
+class StreamingResponseLimitTest(unittest.IsolatedAsyncioTestCase):
+    def _client(self, stream):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=stream)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(http.aclose)
+        return LeaseClient(
+            make_settings(), "https://center.example", client=http
+        )
+
+    async def test_streaming_over_limit_aborts_before_extra_chunks(self):
+        stream = ChunkedStream(
+            [
+                b"x" * 500_000,
+                b"x" * 500_000,
+                b"x" * 100_000,
+                b"x" * 10,
+            ]
+        )
+        client = self._client(stream)
+
+        with self.assertRaises(LeaseProtocolError):
+            await client.acquire(600)
+
+        # 前两块共 1,000,000 < 1 MiB；第三块后立即超限，第四块不得被消费。
+        self.assertEqual(stream.yielded, 3)
+        self.assertTrue(stream.closed)
+
+    async def test_streaming_under_limit_parses_json_and_closes(self):
+        payload = json.dumps(LEASE_PAYLOAD).encode("utf-8")
+        stream = ChunkedStream(
+            [payload[:10], payload[10:20], payload[20:]]
+        )
+        client = self._client(stream)
+
+        lease = await client.acquire(600)
+
+        self.assertEqual(lease.lease_id, "lease-abc")
+        self.assertEqual(lease.expires_at, 1765500000)
+        self.assertTrue(stream.closed)
 
 
 class ClientConfigTest(unittest.IsolatedAsyncioTestCase):
