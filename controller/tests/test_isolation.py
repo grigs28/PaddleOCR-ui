@@ -37,6 +37,7 @@ from controller.__main__ import (
 )
 from controller.config import ControllerSettings
 from controller.recovery import RecoveryLock
+from controller.__main__ import RecoveryGuard
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROLLER_DIR = REPO_ROOT / "controller"
@@ -403,16 +404,23 @@ class EnabledRuntimeCredentialTest(unittest.TestCase):
         path = self.tmp / "recovery.lock"
         first = RecoveryLock(path)
         second = RecoveryLock(path)
-        self.assertTrue(first.try_hold())
-        self.assertTrue(first.try_hold())  # 同实例重入
-        self.assertFalse(second.try_hold())
-        first.drop()  # 只减少重入计数，不得提前释放
-        self.assertFalse(second.try_hold())
+        token1 = first.try_hold()
+        token2 = first.try_hold()
+        self.assertIsNotNone(token1)
+        self.assertIsNotNone(token2)
+        self.assertIsNot(first, second)
+        self.assertIsNone(second.try_hold())
+        self.assertEqual(second.last_error, "busy")
+        self.assertTrue(first.drop(token1))  # 只释放 token1 的 acquisition
         self.assertTrue(first.held)
-        first.drop()
+        self.assertFalse(second.try_hold())
+        self.assertFalse(first.drop(token1))  # 重复 drop 不释放他人
+        self.assertTrue(first.held)
+        self.assertTrue(first.drop(token2))
         self.assertFalse(first.held)
-        self.assertTrue(second.try_hold())
-        second.drop()
+        token3 = second.try_hold()
+        self.assertIsNotNone(token3)
+        second.drop(token3)
 
         from controller.__main__ import DEFAULT_LOCK_FILE, DEFAULT_RECOVERY_LOCK_FILE
 
@@ -422,16 +430,38 @@ class EnabledRuntimeCredentialTest(unittest.TestCase):
         path = self.tmp / "recovery.lock"
         holder = RecoveryLock(path)
         contender = RecoveryLock(path)
-        self.assertTrue(holder.try_hold())
-        self.assertFalse(contender.try_hold())
+        holder_token = holder.try_hold()
+        self.assertIsNotNone(holder_token)
+        self.assertIsNone(contender.try_hold())
         self.assertEqual(contender.last_error, "busy")
-        holder.drop()
+        holder.drop(holder_token)
 
         blocker = self.tmp / "blocker"
         blocker.write_text("not a directory", encoding="utf-8")
         unavailable = RecoveryLock(blocker / "recovery.lock")
-        self.assertFalse(unavailable.try_hold())
+        self.assertIsNone(unavailable.try_hold())
         self.assertEqual(unavailable.last_error, "unavailable")
+
+    def test_recovery_guard_releases_only_own_overlapping_token(self) -> None:
+        lock = RecoveryLock(self.tmp / "recovery.lock")
+        guard = RecoveryGuard(lock)
+        contender = RecoveryLock(self.tmp / "recovery.lock")
+
+        guard.acquire()  # startup
+        guard.acquire()  # overlapping release
+        self.assertEqual(lock.depth, 2)
+        self.assertIsNone(contender.try_hold())
+        self.assertEqual(contender.last_error, "busy")
+
+        guard.release()  # release 完成，但 startup token 仍持有
+        self.assertTrue(lock.held)
+        self.assertIsNone(contender.try_hold())
+
+        guard.release()  # startup 完成，真正释放
+        self.assertFalse(lock.held)
+        token = contender.try_hold()
+        self.assertIsNotNone(token)
+        contender.drop(token)
 
 
 def _load_watchdog_module():
@@ -444,11 +474,86 @@ def _load_watchdog_module():
     return module
 
 
-def _request_header(request, name: str) -> str | None:
-    for key, value in request.header_items():
-        if key.lower() == name.lower():
-            return value
-    return None
+class FakeSocket:
+    def __init__(self, peer_port: int) -> None:
+        self._local = ("127.0.0.1", 40000)
+        self._peer = ("127.0.0.1", peer_port)
+
+    def getsockname(self):
+        return self._local
+
+    def getpeername(self):
+        return self._peer
+
+
+class FakeResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def read(self, amount: int = -1) -> bytes:
+        return self._body
+
+
+class FakeConnection:
+    """记录 connect/request/close 顺序，用于证明验证先于发送。"""
+
+    def __init__(self, events: list, responder, host: str, port: int) -> None:
+        self.events = events
+        self.responder = responder
+        self.host = host
+        self.port = port
+        self.sock = None
+        self.last_request = None
+
+    def connect(self) -> None:
+        self.events.append(("connect", self.host, self.port))
+        self.sock = FakeSocket(self.port)
+
+    def request(self, method, path, body=None, headers=None) -> None:
+        self.last_request = (method, path, dict(headers or {}), body)
+        self.events.append(("request", method, path))
+
+    def getresponse(self):
+        method, path, headers, body = self.last_request
+        status, payload = self.responder(method, path, headers, body)
+        return FakeResponse(status, payload)
+
+    def close(self) -> None:
+        self.events.append(("close",))
+
+
+def _factory(events: list, responder):
+    """构造可注入 connection_factory，并记录 timeout/connections。"""
+
+    connections: list[FakeConnection] = []
+
+    def factory(host, port, timeout_s):
+        events.append(("factory", host, port, timeout_s))
+        connection = FakeConnection(events, responder, host, port)
+        connections.append(connection)
+        return connection
+
+    factory.connections = connections
+    return factory
+
+
+def _identity_check(identity, events: list):
+    def check(host, port, *, local_address=None, peer_address=None):
+        events.append(
+            ("verify", host, port, local_address, peer_address)
+        )
+        return identity
+
+    return check
+
+
+def _ok_responder(method, path, headers, body):
+    if path == "/status":
+        return 200, json.dumps(
+            {"controller": "paddleocr-controller", "state": "ready"}
+        ).encode()
+    return 200, b'{"ok": true}'
 
 
 class WatchdogSecurityTest(unittest.TestCase):
@@ -493,6 +598,32 @@ class WatchdogSecurityTest(unittest.TestCase):
                     self.wd.parse_loopback_url(value, expected_path="/status")
                 )
 
+    def test_production_peer_check_rejects_missing_process_info(self) -> None:
+        self.assertIsNone(
+            self.wd.inspect_peer_connection(
+                "127.0.0.1",
+                9,
+                local_address=("127.0.0.1", 1),
+                peer_address=("127.0.0.1", 9),
+            )
+        )
+        self.assertIsNone(
+            self.wd.inspect_peer_connection(
+                "127.0.0.1",
+                9,
+                local_address=("192.168.0.1", 1),
+                peer_address=("192.168.0.1", 9),
+            )
+        )
+        self.assertIsNone(
+            self.wd.inspect_peer_connection(
+                "0.0.0.0",
+                9,
+                local_address=("127.0.0.1", 1),
+                peer_address=("127.0.0.1", 9),
+            )
+        )
+
     def test_agent_base_url_is_normalized_without_double_path(self) -> None:
         expected = (
             "127.0.0.1",
@@ -527,55 +658,57 @@ class WatchdogSecurityTest(unittest.TestCase):
 
     def test_status_probe_refuses_untrusted_listener_before_sending_token(self) -> None:
         url = "http://127.0.0.1:7870/status"
-        called: list = []
-
-        def opener(request):
-            called.append(request)
-            return 200, json.dumps(
-                {"controller": "paddleocr-controller", "state": "ready"}
-            ).encode()
 
         for identity in (None, {}, {"uid": 1000, "pid": 1}, {"uid": True}):
             with self.subTest(identity=identity):
-                called.clear()
+                events: list = []
                 self.assertFalse(
                     self.wd.control_plane_ok(
                         url,
                         "SECRET-TOKEN",
-                        listener_check=lambda host, port: identity,
-                        open_request=opener,
+                        listener_check=_identity_check(identity, events),
+                        connection_factory=_factory(events, _ok_responder),
                     )
                 )
-                self.assertEqual(called, [])
+                self.assertNotIn(
+                    "request", [event[0] for event in events]
+                )
+                self.assertIn(("connect", "127.0.0.1", 7870), events)
 
     def test_status_probe_sends_token_only_after_identity_and_rejects_bad_states(
         self,
     ) -> None:
         url = "http://127.0.0.1:7870/status"
-        requests: list = []
-
-        def opener(request):
-            requests.append(request)
-            return 200, json.dumps(
-                {"controller": "paddleocr-controller", "state": "ready"}
-            ).encode()
-
+        events: list = []
+        factory = _factory(events, _ok_responder)
         self.assertTrue(
             self.wd.control_plane_ok(
                 url,
                 "SECRET-TOKEN",
-                listener_check=lambda host, port: {"uid": 0, "pid": 1},
-                open_request=opener,
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
             )
         )
+        kinds = [event[0] for event in events]
+        self.assertLess(kinds.index("connect"), kinds.index("verify"))
+        self.assertLess(kinds.index("verify"), kinds.index("request"))
         self.assertEqual(
-            _request_header(requests[0], "X-Controller-Token"), "SECRET-TOKEN"
+            events[-2], ("request", "GET", "/status")
+        )
+        self.assertEqual(
+            factory.connections[0].last_request[2].get(
+                "X-Controller-Token"
+            ),
+            "SECRET-TOKEN",
         )
 
         for state in ("error", "lease_lost"):
             with self.subTest(state=state):
+                bad_events: list = []
 
-                def opener_bad(request, value=state):
+                def responder(method, path, headers, body, value=state):
                     return 200, json.dumps(
                         {
                             "controller": "paddleocr-controller",
@@ -587,102 +720,111 @@ class WatchdogSecurityTest(unittest.TestCase):
                     self.wd.control_plane_ok(
                         url,
                         "SECRET-TOKEN",
-                        listener_check=lambda host, port: {
-                            "uid": 0,
-                            "pid": 1,
-                        },
-                        open_request=opener_bad,
+                        listener_check=_identity_check(
+                            {"uid": 0, "pid": 1}, bad_events
+                        ),
+                        connection_factory=_factory(bad_events, responder),
                     )
                 )
 
     def test_agent_stop_refuses_untrusted_listener(self) -> None:
-        called: list = []
-
-        def opener(request):
-            called.append(request)
-            return 200, b'{"ok": true}'
-
         for identity in (None, {"uid": 1000, "pid": 1}):
             with self.subTest(identity=identity):
-                called.clear()
+                events: list = []
                 self.assertFalse(
                     self.wd.stop_managed_container(
                         "http://127.0.0.1:5578",
                         "AGENT-TOKEN",
                         "vl-a",
-                        listener_check=lambda host, port: identity,
-                        open_request=opener,
+                        listener_check=_identity_check(identity, events),
+                        connection_factory=_factory(events, _ok_responder),
                     )
                 )
-                self.assertEqual(called, [])
+                self.assertNotIn(
+                    "request", [event[0] for event in events]
+                )
 
     def test_agent_stop_sends_token_only_after_identity(self) -> None:
-        requests: list = []
-
-        def opener(request):
-            requests.append(request)
-            return 200, b'{"ok": true}'
-
+        events: list = []
+        factory = _factory(events, _ok_responder)
         self.assertTrue(
             self.wd.stop_managed_container(
                 "http://127.0.0.1:5578",
                 "AGENT-TOKEN",
                 "vl-a",
-                listener_check=lambda host, port: {"uid": 0, "pid": 1},
-                open_request=opener,
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
             )
         )
+        kinds = [event[0] for event in events]
+        self.assertLess(kinds.index("connect"), kinds.index("verify"))
+        self.assertLess(kinds.index("verify"), kinds.index("request"))
+        self.assertEqual(events[-2], ("request", "POST", "/agent/exec"))
+        connection = factory.connections[0]
+        self.assertEqual(connection.host, "127.0.0.1")
+        self.assertEqual(connection.port, 5578)
         self.assertEqual(
-            requests[0].full_url, "http://127.0.0.1:5578/agent/exec"
+            connection.last_request[2].get("X-Agent-Token"),
+            "AGENT-TOKEN",
         )
-        self.assertNotIn("//agent/exec", requests[0].full_url)
         self.assertEqual(
-            _request_header(requests[0], "X-Agent-Token"), "AGENT-TOKEN"
-        )
-        self.assertEqual(
-            json.loads(requests[0].data.decode())["container"], "vl-a"
+            json.loads(connection.last_request[3].decode())["container"],
+            "vl-a",
         )
 
-    def test_redirect_handler_refuses_redirects(self) -> None:
-        handler = self.wd._NoRedirectHandler()
-        self.assertIsNone(
-            handler.redirect_request(
-                None, None, 302, "Found", {}, "http://127.0.0.1:1/"
+    def test_3xx_response_is_not_followed(self) -> None:
+        events: list = []
+        factory = _factory(events, lambda *args: (302, b""))
+        self.assertFalse(
+            self.wd.control_plane_ok(
+                "http://127.0.0.1:7870/status",
+                "SECRET-TOKEN",
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
             )
         )
+        # 只发出一次原始请求，未跟随 Location。
+        self.assertEqual(
+            [event[0] for event in events].count("request"), 1
+        )
 
-    def test_default_open_uses_short_control_and_long_agent_timeouts(
+    def test_connection_uses_short_control_and_long_agent_timeouts(
         self,
     ) -> None:
-        recorded: list[tuple[str, float]] = []
-
-        def fake_default(request, timeout_s):
-            recorded.append((request.full_url, timeout_s))
-            if request.full_url.endswith("/status"):
-                return 200, json.dumps(
-                    {"controller": "paddleocr-controller", "state": "ready"}
-                ).encode()
-            return 200, b'{"ok": true}'
-
-        with mock.patch.object(self.wd, "_default_open", fake_default):
-            self.assertTrue(
-                self.wd.control_plane_ok(
-                    "http://127.0.0.1:7870/status",
-                    "SECRET-TOKEN",
-                    listener_check=lambda host, port: {"uid": 0, "pid": 1},
-                )
+        events: list = []
+        factory = _factory(events, _ok_responder)
+        self.assertTrue(
+            self.wd.control_plane_ok(
+                "http://127.0.0.1:7870/status",
+                "SECRET-TOKEN",
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
             )
-            self.assertTrue(
-                self.wd.stop_managed_container(
-                    "http://127.0.0.1:5578",
-                    "AGENT-TOKEN",
-                    "vl-a",
-                    listener_check=lambda host, port: {"uid": 0, "pid": 1},
-                )
+        )
+        self.assertTrue(
+            self.wd.stop_managed_container(
+                "http://127.0.0.1:5578",
+                "AGENT-TOKEN",
+                "vl-a",
+                listener_check=_identity_check(
+                    {"uid": 0, "pid": 1}, events
+                ),
+                connection_factory=factory,
             )
+        )
 
-        self.assertEqual(recorded[0][1], self.wd.CONTROL_TIMEOUT_S)
-        self.assertEqual(recorded[1][1], self.wd.AGENT_TIMEOUT_S)
+        timeouts = [
+            event[3] for event in events if event[0] == "factory"
+        ]
+        self.assertEqual(
+            timeouts, [self.wd.CONTROL_TIMEOUT_S, self.wd.AGENT_TIMEOUT_S]
+        )
         self.assertGreaterEqual(self.wd.AGENT_TIMEOUT_S, 10)
         self.assertLess(self.wd.CONTROL_TIMEOUT_S, self.wd.AGENT_TIMEOUT_S)
 
@@ -693,14 +835,14 @@ class WatchdogSecurityTest(unittest.TestCase):
         agent = self.tmp / "agent.token"
         agent.write_text("AGENT-TOKEN\n", encoding="utf-8")
         os.chmod(agent, 0o600)
-        urls: list[str] = []
+        events: list = []
 
-        def opener(request):
-            urls.append(request.full_url)
-            if request.full_url.endswith("/status"):
+        def responder(method, path, headers, body):
+            if path == "/status":
                 return 503, b"{}"
             return 200, b'{"ok": true}'
 
+        factory = _factory(events, responder)
         rc = self.wd.main(
             {
                 "PADDLEOCR_CTRL_ENABLED": "1",
@@ -717,17 +859,28 @@ class WatchdogSecurityTest(unittest.TestCase):
                 "PADDLEOCR_CTRL_VL_CONTAINERS": "vl-a",
                 "PADDLEOCR_CTRL_V6_CONTAINERS": "v6-a",
             },
-            listener_check=lambda host, port: {"uid": 0, "pid": 1},
-            open_request=opener,
+            listener_check=_identity_check({"uid": 0, "pid": 1}, events),
+            connection_factory=factory,
         )
 
         self.assertEqual(rc, 0)
-        agent_urls = [url for url in urls if url.endswith("/agent/exec")]
-        self.assertEqual(
-            agent_urls,
-            ["http://127.0.0.1:5578/agent/exec"] * 2,
-        )
-        self.assertFalse(any("//agent/exec" in url for url in urls))
+        agent_requests = [
+            connection.last_request
+            for connection in factory.connections
+            if connection.last_request
+            and connection.last_request[1] == "/agent/exec"
+        ]
+        self.assertEqual(len(agent_requests), 2)
+        for method, path, headers, body in agent_requests:
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, "/agent/exec")
+            self.assertNotIn("//agent", path)
+            self.assertEqual(headers.get("X-Agent-Token"), "AGENT-TOKEN")
+        agent_targets = [
+            event for event in events
+            if event[0] == "factory" and event[2] == 5578
+        ]
+        self.assertEqual(len(agent_targets), 2)
 
     def test_main_reports_unavailable_recovery_lock_not_busy(self) -> None:
         control = self.tmp / "controller.token"
@@ -749,8 +902,10 @@ class WatchdogSecurityTest(unittest.TestCase):
                     blocker / "recovery.lock"
                 ),
             },
-            listener_check=lambda host, port: {"uid": 0, "pid": 1},
-            open_request=lambda request: (503, b"{}"),
+            listener_check=_identity_check({"uid": 0, "pid": 1}, []),
+            connection_factory=_factory(
+                [], lambda *args: (503, b"{}")
+            ),
         )
 
         self.assertEqual(rc, 1)
@@ -759,11 +914,8 @@ class WatchdogSecurityTest(unittest.TestCase):
         token = self.tmp / "controller.token"
         token.write_text("SECRET-TOKEN\n", encoding="utf-8")
         os.chmod(token, 0o600)
-        requests: list = []
-
-        def opener(request):
-            requests.append(request)
-            return 503, b"{}"
+        events: list = []
+        factory = _factory(events, lambda *args: (503, b"{}"))
 
         rc = self.wd.main(
             {
@@ -778,18 +930,21 @@ class WatchdogSecurityTest(unittest.TestCase):
                 ),
                 "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
             },
-            listener_check=lambda host, port: {"uid": 0, "pid": 1},
-            open_request=opener,
+            listener_check=_identity_check({"uid": 0, "pid": 1}, events),
+            connection_factory=factory,
         )
 
         self.assertEqual(rc, 0)
-        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(factory.connections), 1)
+        self.assertEqual(
+            factory.connections[0].last_request[1], "/status"
+        )
 
     def test_insecure_control_token_aborts_without_requests(self) -> None:
         token = self.tmp / "controller.token"
         token.write_text("SECRET-TOKEN\n", encoding="utf-8")
         os.chmod(token, 0o644)
-        requests: list = []
+        events: list = []
 
         rc = self.wd.main(
             {
@@ -804,12 +959,14 @@ class WatchdogSecurityTest(unittest.TestCase):
                 ),
                 "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
             },
-            listener_check=lambda host, port: {"uid": 0, "pid": 1},
-            open_request=lambda request: requests.append(request) or (503, b"{}"),
+            listener_check=_identity_check({"uid": 0, "pid": 1}, events),
+            connection_factory=_factory(
+                events, lambda *args: (503, b"{}")
+            ),
         )
 
         self.assertEqual(rc, 1)
-        self.assertEqual(requests, [])
+        self.assertEqual(events, [])
 
 
 class EntryPointTest(unittest.TestCase):

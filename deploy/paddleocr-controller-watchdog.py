@@ -18,14 +18,14 @@ root 进程；只有确认后才发送 token 并解析状态。``error``/``lease
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
+import socket
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from controller.recovery import RecoveryLock
@@ -46,20 +46,7 @@ CONTROL_TIMEOUT_S = 3.0
 AGENT_TIMEOUT_S = 10.0
 MAX_BODY_BYTES = 64 * 1024
 AGENT_EXEC_PATH = "/agent/exec"
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """拒绝 3xx；避免被重定向到非预期地址。
-
-    ``redirect_request`` 返回 ``None`` 时 urllib 会以 HTTPError 失败，调用方
-    将其视为不可信/不健康。
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+# 使用 http.client 显式连接：不跟随 redirect，3xx 由调用方按失败处理。
 
 
 def _env(environ, name: str, default: str = "") -> str:
@@ -193,10 +180,29 @@ def trusted_identity(identity, expected_uid: int) -> bool:
     )
 
 
-def _listen_inodes(port: int) -> list[int]:
-    """从 /proc/net/tcp 找到 127.0.0.1:port 的 LISTEN inode。"""
+def _ipv4_proc_key(address: str) -> str | None:
+    try:
+        return socket.inet_aton(address)[::-1].hex().upper()
+    except (OSError, ValueError):
+        return None
 
-    target = f"0100007F:{port:04X}"
+
+def _connection_inodes(local_address, peer_address) -> list[int]:
+    """按**实际连接四元组**从 /proc/net/tcp 匹配 socket inode。"""
+
+    if not local_address or not peer_address:
+        return []
+    try:
+        local_ip = _ipv4_proc_key(str(local_address[0]))
+        peer_ip = _ipv4_proc_key(str(peer_address[0]))
+        local_port = int(local_address[1])
+        peer_port = int(peer_address[1])
+    except (IndexError, TypeError, ValueError):
+        return []
+    if local_ip is None or peer_ip is None:
+        return []
+    local_key = f"{local_ip}:{local_port:04X}"
+    peer_key = f"{peer_ip}:{peer_port:04X}"
     inodes: list[int] = []
     try:
         with open("/proc/net/tcp", encoding="ascii", errors="ignore") as handle:
@@ -205,7 +211,9 @@ def _listen_inodes(port: int) -> list[int]:
                 fields = line.split()
                 if len(fields) < 10:
                     continue
-                if fields[1] != target or fields[3] != "0A":
+                if fields[1] != local_key or fields[2] != peer_key:
+                    continue
+                if fields[3] not in ("01", "08"):
                     continue
                 try:
                     inode = int(fields[9])
@@ -252,12 +260,25 @@ def _process_uid(pid: int) -> int | None:
     return None
 
 
-def inspect_loopback_listener(host: str, port: int):
-    """生产监听进程检查；任何信息缺失/不可读都返回 ``None``。"""
+def inspect_peer_connection(host, port, *, local_address, peer_address):
+    """生产连接验证：匹配本连接四元组与 /proc 进程/UID。
+
+    任何信息缺失、非 127.0.0.1、非预期端口都返回 ``None``，调用方不得发送
+    token。该检查发生在 **connect 之后、写入任何 HTTP 字节之前**。
+    """
 
     if host != "127.0.0.1":
         return None
-    for inode in _listen_inodes(port):
+    if not local_address or not peer_address:
+        return None
+    if local_address[0] != "127.0.0.1" or peer_address[0] != "127.0.0.1":
+        return None
+    try:
+        if int(peer_address[1]) != int(port):
+            return None
+    except (IndexError, TypeError, ValueError):
+        return None
+    for inode in _connection_inodes(local_address, peer_address):
         pid = _pid_for_inode(inode)
         if pid is None:
             continue
@@ -268,11 +289,89 @@ def inspect_loopback_listener(host: str, port: int):
     return None
 
 
-def _default_open(request, timeout_s: float):
-    """无重定向的 HTTP 请求，返回 ``(status, body)``。"""
+def _check_peer(
+    listener_check, host, port, local_address, peer_address
+):
+    """调用可注入检查器；兼容只接收 host/port 的旧检查器。"""
 
-    with _OPENER.open(request, timeout=timeout_s) as response:
-        return int(response.status), response.read(MAX_BODY_BYTES + 1)
+    try:
+        return listener_check(
+            host,
+            port,
+            local_address=local_address,
+            peer_address=peer_address,
+        )
+    except TypeError:
+        return listener_check(host, port)
+
+
+def secure_http_request(
+    host,
+    port,
+    method,
+    path,
+    *,
+    headers,
+    body,
+    timeout_s,
+    listener_check,
+    expected_uid,
+    connection_factory=None,
+):
+    """显式连接 → 在实际 socket 上验证对端 → 通过后才写 HTTP/token。
+
+    返回 ``(status, body)``；连接/验证/超时失败返回 ``None``。
+    """
+
+    factory = connection_factory or (
+        lambda h, p, t: http.client.HTTPConnection(h, p, timeout=t)
+    )
+    try:
+        connection = factory(host, port, timeout_s)
+    except (OSError, ValueError) as exc:
+        LOGGER.error("connect failed: %s", type(exc).__name__)
+        return None
+    try:
+        try:
+            connection.connect()
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            LOGGER.error("connect failed: %s", type(exc).__name__)
+            return None
+        sock = getattr(connection, "sock", None)
+        if sock is None:
+            LOGGER.error("peer verification failed: no socket")
+            return None
+        try:
+            local_address = sock.getsockname()
+            peer_address = sock.getpeername()
+        except (OSError, ValueError):
+            LOGGER.error("peer verification failed: no address")
+            return None
+        identity = _check_peer(
+            listener_check, host, port, local_address, peer_address
+        )
+        if not trusted_identity(identity, expected_uid):
+            LOGGER.error(
+                "refusing token: connected peer is not expected root process"
+            )
+            return None
+        try:
+            connection.request(
+                method, path, body=body, headers=dict(headers)
+            )
+            response = connection.getresponse()
+            status = int(response.status)
+            raw = response.read(MAX_BODY_BYTES + 1)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            LOGGER.error("request failed: %s", type(exc).__name__)
+            return None
+        return status, raw
+    finally:
+        try:
+            connection.close()
+        except (OSError, http.client.HTTPException):
+            pass
+
 
 
 def control_plane_ok(
@@ -280,10 +379,10 @@ def control_plane_ok(
     token: str | None,
     *,
     listener_check,
-    open_request=None,
+    connection_factory=None,
     expected_uid: int = DEFAULT_EXPECTED_UID,
 ) -> bool:
-    """带 token 的 ``/status`` 检查；未确认监听进程前绝不发送 token。"""
+    """带 token 的 ``/status``；只在已连接的 socket 验证通过后写 token。"""
 
     target = parse_loopback_url(status_url, expected_path="/status")
     if target is None:
@@ -291,27 +390,22 @@ def control_plane_ok(
     if not isinstance(token, str) or not token:
         return False
     host, port = target
-    identity = listener_check(host, port)
-    if not trusted_identity(identity, expected_uid):
-        LOGGER.error(
-            "refusing controller token: listener identity not expected root"
-        )
-        return False
 
-    request = urllib.request.Request(
-        status_url,
+    result = secure_http_request(
+        host,
+        port,
+        "GET",
+        "/status",
         headers={"X-Controller-Token": token},
-        method="GET",
+        body=None,
+        timeout_s=CONTROL_TIMEOUT_S,
+        listener_check=listener_check,
+        expected_uid=expected_uid,
+        connection_factory=connection_factory,
     )
-    opener = _default_open if open_request is None else open_request
-    try:
-        if open_request is None:
-            status, raw = opener(request, CONTROL_TIMEOUT_S)
-        else:
-            status, raw = opener(request)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        LOGGER.error("controller status failed: %s", type(exc).__name__)
+    if result is None:
         return False
+    status, raw = result
     if status != 200 or len(raw) > MAX_BODY_BYTES:
         return False
     try:
@@ -335,7 +429,7 @@ def consecutive_control_plane_checks(
     interval_s: float,
     *,
     listener_check,
-    open_request=None,
+    connection_factory=None,
     expected_uid: int = DEFAULT_EXPECTED_UID,
 ) -> bool:
     """连续探测；任一成功立即返回 True（控制面存活）。"""
@@ -345,7 +439,7 @@ def consecutive_control_plane_checks(
             status_url,
             token,
             listener_check=listener_check,
-            open_request=open_request,
+            connection_factory=connection_factory,
             expected_uid=expected_uid,
         ):
             return True
@@ -360,45 +454,39 @@ def stop_managed_container(
     container: str,
     *,
     listener_check,
-    open_request=None,
+    connection_factory=None,
     expected_uid: int = DEFAULT_EXPECTED_UID,
 ) -> bool:
-    """确认 Agent 监听进程后才发送 token 并停止单个受管容器。"""
+    """确认实际连接的 Agent 对端后才发送 token 并停止受管容器。"""
 
     target = parse_loopback_base_url(agent_url)
     if target is None:
         LOGGER.error("agent URL is not an exact loopback base URL")
         return False
     host, port, _base = target
-    identity = listener_check(host, port)
-    if not trusted_identity(identity, expected_uid):
-        LOGGER.error("refusing agent token: listener identity not expected root")
-        return False
 
-    request_url = agent_exec_url(agent_url)
-    if request_url is None:
-        LOGGER.error("agent URL cannot be normalized to /agent/exec")
-        return False
     body = json.dumps(
         {"op": "docker.stop", "container": container}
     ).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if agent_token:
         headers["X-Agent-Token"] = agent_token
-    request = urllib.request.Request(
-        request_url, data=body, headers=headers, method="POST"
+    result = secure_http_request(
+        host,
+        port,
+        "POST",
+        AGENT_EXEC_PATH,
+        headers=headers,
+        body=body,
+        timeout_s=AGENT_TIMEOUT_S,
+        listener_check=listener_check,
+        expected_uid=expected_uid,
+        connection_factory=connection_factory,
     )
-    opener = _default_open if open_request is None else open_request
-    try:
-        if open_request is None:
-            status, raw = opener(request, AGENT_TIMEOUT_S)
-        else:
-            status, raw = opener(request)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        LOGGER.error(
-            "stop %s failed: %s", container, type(exc).__name__
-        )
+    if result is None:
+        LOGGER.error("stop %s failed before verified request", container)
         return False
+    status, raw = result
     if status < 200 or status >= 300 or len(raw) > MAX_BODY_BYTES:
         LOGGER.error("stop %s failed: HTTP %s", container, status)
         return False
@@ -414,7 +502,9 @@ def stop_managed_container(
     return True
 
 
-def main(environ=None, *, listener_check=None, open_request=None) -> int:
+def main(
+    environ=None, *, listener_check=None, connection_factory=None
+) -> int:
     environ = os.environ if environ is None else environ
     logging.basicConfig(
         stream=sys.stderr,
@@ -422,7 +512,7 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     listener_check = (
-        inspect_loopback_listener if listener_check is None else listener_check
+        inspect_peer_connection if listener_check is None else listener_check
     )
 
     status_url = _env(
@@ -468,7 +558,7 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
         attempts,
         interval_s,
         listener_check=listener_check,
-        open_request=open_request,
+        connection_factory=connection_factory,
         expected_uid=expected_uid,
     ):
         LOGGER.info("controller status OK")
@@ -482,7 +572,8 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
         return 0
 
     lock = RecoveryLock(recovery_lock_path)
-    if not lock.try_hold():
+    lock_token = lock.try_hold()
+    if lock_token is None:
         if lock.last_error == "busy":
             LOGGER.warning("controller holds recovery lock; skip container stop")
             return 0
@@ -496,7 +587,7 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
             status_url,
             token,
             listener_check=listener_check,
-            open_request=open_request,
+            connection_factory=connection_factory,
             expected_uid=expected_uid,
         ):
             LOGGER.info("controller recovered while waiting for recovery lock")
@@ -526,13 +617,13 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
                 agent_token,
                 container,
                 listener_check=listener_check,
-                open_request=open_request,
+                connection_factory=connection_factory,
                 expected_uid=expected_uid,
             ):
                 failures += 1
         return 1 if failures else 0
     finally:
-        lock.drop()
+        lock.drop(lock_token)
 
 
 if __name__ == "__main__":

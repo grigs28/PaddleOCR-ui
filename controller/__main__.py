@@ -131,17 +131,27 @@ def _load_credential(environ, name: str, *, required: bool) -> str | None:
 
 
 class RecoveryGuard:
-    """把 :class:`RecoveryLock` 适配为 ControllerService 的守卫协议。"""
+    """把 :class:`RecoveryLock` 适配为 ControllerService 的守卫协议。
+
+    每次 acquire 保存独立 token；release 只释放本次 token，重叠的
+    startup/release 不会提前解锁对方。
+    """
 
     def __init__(self, lock: RecoveryLock) -> None:
         self._lock = lock
+        self._tokens: list[object] = []
 
     def acquire(self) -> None:
-        if not self._lock.try_hold():
+        token = self._lock.try_hold()
+        if token is None:
             raise RuntimeError("recovery lock busy")
+        self._tokens.append(token)
 
     def release(self) -> None:
-        self._lock.drop()
+        if not self._tokens:
+            return
+        token = self._tokens.pop()
+        self._lock.drop(token)
 
 
 def build_engine_specs(
