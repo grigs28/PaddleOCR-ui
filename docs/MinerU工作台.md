@@ -60,3 +60,7 @@
 3. 任务完成后：中栏出现 PDF，右栏 Markdown/JSON；
 4. 滚动中栏，右栏跟随翻页；点击右栏块，PDF 出现高亮框；
 5. 切换 JSON Tab，重复第 4 步。
+
+> 基线说明：08 生产当前运行 `feature/vl18-upgrade`（1.3.10+）。本功能分支为
+> `feat/mineru-ws-vl18`；不要只合 master（master 缺少 VL1.8 相关配置字段，
+> 用现有 `.env` 启动会 Pydantic 校验失败）。
