@@ -4,6 +4,15 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.4.0] - 2026-12-12
+
+### 新增
+- 「上传任务」页改为三栏工作台：左侧任务队列、中间 PDF 预览、右侧 Markdown/JSON
+- MinerU 任务支持 PDF 与 Markdown/JSON 双向滚动联动、块级 bbox 高亮（基于 structured_content.json）
+- 新增只读结果文件接口 `/api/v1/files/{id}/assets` 与 `/api/v1/files/{id}/asset`
+- 保留 PP-OCRv6「可视化」Tab；非 MinerU/旧任务回退原有预览
+- 文档：`docs/MinerU工作台.md`
+
 ## [1.3.0] - 2026-11-23
 
 ### 新增
