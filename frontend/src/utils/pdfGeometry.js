@@ -52,11 +52,14 @@ export function quadToBbox(quad) {
 
 /**
  * 页面在给定缩放下的显示尺寸（CSS 像素）。只影响 canvas 尺寸，不影响百分比矩形。
+ * 最终任一边不超过 maxDimension，避免超大页/缩放绕过内存限制。
  */
-export function scaledPageSize(width, height, scale) {
+export function scaledPageSize(width, height, scale, maxDimension = MAX_PAGE_DIMENSION) {
   if (!isFiniteNumber(width) || !isFiniteNumber(height) || width <= 0 || height <= 0) return null
   if (!isFiniteNumber(scale) || scale <= 0) return null
-  return { width: width * scale, height: height * scale }
+  if (!isFiniteNumber(maxDimension) || maxDimension <= 0) return null
+  const safeScale = Math.min(scale, maxDimension / Math.max(width, height))
+  return { width: width * safeScale, height: height * safeScale }
 }
 
 /**
@@ -93,8 +96,8 @@ export function activeOverlayKey(hotspots, activeBlockKey) {
 
 const MIN_ZOOM_SCALE = 0.25
 const MAX_ZOOM_SCALE = 4
-const MAX_CANVAS_PIXELS = 16_777_216
-const MAX_PAGE_DIMENSION = 20_000
+export const MAX_CANVAS_PIXELS = 16_777_216
+export const MAX_PAGE_DIMENSION = 20_000
 
 /**
  * 缩放输入钳制：0/负数落到最小缩放，非数字回落到 1，避免输入 0 跳到 100%。
@@ -106,18 +109,28 @@ export function clampZoomScale(value) {
 }
 
 /**
+ * 页面尺寸写入 baseSize/渲染前校验：必须是有限正数且不超过最大边长。
+ */
+export function isRenderablePageSize(width, height, maxDimension = MAX_PAGE_DIMENSION) {
+  if (!isFiniteNumber(width) || !isFiniteNumber(height)) return false
+  if (!isFiniteNumber(maxDimension) || maxDimension <= 0) return false
+  if (width <= 0 || height <= 0) return false
+  return width <= maxDimension && height <= maxDimension
+}
+
+/**
  * 计算 PDF 页面渲染到 canvas 的 backing scale。
- * 按页面积和 DPR 限制 canvas 总像素；异常页尺寸返回 null，调用方不渲染。
+ * 按页面积、DPR 和最大边长限制 canvas 尺寸；异常页尺寸返回 null，调用方不渲染。
  */
 export function canvasRenderScale(pageWidth, pageHeight, displayScale, dpr = 1,
   maxPixels = MAX_CANVAS_PIXELS, maxDimension = MAX_PAGE_DIMENSION) {
-  if (!isFiniteNumber(pageWidth) || !isFiniteNumber(pageHeight)) return null
+  if (!isRenderablePageSize(pageWidth, pageHeight, maxDimension)) return null
   if (!isFiniteNumber(displayScale) || !isFiniteNumber(dpr)) return null
-  if (pageWidth <= 0 || pageHeight <= 0 || displayScale <= 0 || dpr <= 0) return null
-  if (pageWidth > maxDimension || pageHeight > maxDimension) return null
+  if (displayScale <= 0 || dpr <= 0) return null
   if (!isFiniteNumber(maxPixels) || maxPixels <= 0) return null
 
   const wanted = displayScale * dpr
-  const maxScale = Math.sqrt(maxPixels / (pageWidth * pageHeight))
-  return Math.min(wanted, maxScale)
+  const maxPixelsScale = Math.sqrt(maxPixels / (pageWidth * pageHeight))
+  const maxDimensionScale = maxDimension / Math.max(pageWidth, pageHeight)
+  return Math.min(wanted, maxPixelsScale, maxDimensionScale)
 }

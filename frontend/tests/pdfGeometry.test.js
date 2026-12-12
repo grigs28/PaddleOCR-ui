@@ -6,6 +6,9 @@ import {
   bboxToPercentRect,
   canvasRenderScale,
   clampZoomScale,
+  isRenderablePageSize,
+  MAX_CANVAS_PIXELS,
+  MAX_PAGE_DIMENSION,
   pageOverlayBlocks,
   quadToBbox,
   scaledPageSize,
@@ -119,4 +122,31 @@ test('canvasRenderScale 限制 canvas 总像素并拒绝异常页尺寸', () => 
   assert.equal(canvasRenderScale(100, 100, 0, 1), null)
   assert.equal(canvasRenderScale(100, 100, 1, 0), null)
   assert.equal(canvasRenderScale(100, 100, NaN, 1), null)
+})
+
+test('isRenderablePageSize 在写入 baseSize 前拒绝超大/非法页尺寸', () => {
+  assert.equal(isRenderablePageSize(595.3, 841.9), true)
+  assert.equal(isRenderablePageSize(MAX_PAGE_DIMENSION, MAX_PAGE_DIMENSION), true)
+  assert.equal(isRenderablePageSize(MAX_PAGE_DIMENSION + 1, 100), false)
+  assert.equal(isRenderablePageSize(100, MAX_PAGE_DIMENSION + 1), false)
+  assert.equal(isRenderablePageSize(0, 100), false)
+  assert.equal(isRenderablePageSize(NaN, 100), false)
+  assert.equal(isRenderablePageSize(Infinity, 100), false)
+})
+
+test('最终显示尺寸与 canvas 边长均不超过 MAX_PAGE_DIMENSION', () => {
+  const display = scaledPageSize(20000, 10000, 4)
+  assert.ok(display.width <= MAX_PAGE_DIMENSION)
+  assert.ok(display.height <= MAX_PAGE_DIMENSION)
+  assert.equal(display.width, MAX_PAGE_DIMENSION)
+  assert.equal(display.height, 10000)
+
+  const renderScale = canvasRenderScale(20000, 10000, 4, 2)
+  assert.ok(20000 * renderScale <= MAX_PAGE_DIMENSION)
+  assert.ok(10000 * renderScale <= MAX_PAGE_DIMENSION)
+
+  // 正常尺寸不受新上限影响
+  assert.deepEqual(scaledPageSize(595.3, 841.9, 1), { width: 595.3, height: 841.9 })
+  assert.equal(canvasRenderScale(595.3, 841.9, 1, 1), 1)
+  assert.equal(MAX_CANVAS_PIXELS, 16777216)
 })

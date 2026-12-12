@@ -59,6 +59,7 @@ import {
   activeOverlayKey,
   canvasRenderScale,
   clampZoomScale,
+  isRenderablePageSize,
   pageOverlayBlocks,
   scaledPageSize,
 } from '../utils/pdfGeometry.js'
@@ -227,6 +228,11 @@ async function renderCurrentPage() {
     pageProxy = page
 
     const base = page.getViewport({ scale: 1 })
+    // 异常页尺寸必须在写入 baseSize / canvas 前拒绝，避免占位和超大分配
+    if (!isRenderablePageSize(base.width, base.height)) {
+      pageError.value = 'PDF 页面尺寸异常，无法渲染'
+      return
+    }
     baseSize.value = { width: base.width, height: base.height }
 
     const display = scaledPageSize(base.width, base.height, effectiveScale.value)
