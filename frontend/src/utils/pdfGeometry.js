@@ -62,14 +62,28 @@ export function scaledPageSize(width, height, scale, maxDimension = MAX_PAGE_DIM
   return { width: width * safeScale, height: height * safeScale }
 }
 
+export const MINERU_COORDINATE_SPACE = 'mineru-1000'
+const MINERU_COORDINATE_SIZE = 1000
+
 /**
  * 生成当前页的 overlay 热点。只保留 bbox 能可靠换算的块。
- * 页宽高缺失时（如 PP-OCRv6）使用 PDF 实际视口尺寸回退；仍无法定位则不创建热点。
+ * - MinerU content_list 使用 0–1000 归一化坐标，固定以 1000×1000 为分母，
+ *   不使用页宽高或 PDF 视口回退。
+ * - 其他引擎（VL 像素、PP 四点框）仍按页宽高换算；缺失时用 PDF 实际视口回退，
+ *   仍无法定位则不创建热点。
  */
 export function pageOverlayBlocks(page, fallbackWidth = null, fallbackHeight = null) {
   if (!page || !Array.isArray(page.blocks)) return []
-  const width = isFiniteNumber(page.width) && page.width > 0 ? page.width : fallbackWidth
-  const height = isFiniteNumber(page.height) && page.height > 0 ? page.height : fallbackHeight
+
+  let width
+  let height
+  if (page.coordinateSpace === MINERU_COORDINATE_SPACE) {
+    width = MINERU_COORDINATE_SIZE
+    height = MINERU_COORDINATE_SIZE
+  } else {
+    width = isFiniteNumber(page.width) && page.width > 0 ? page.width : fallbackWidth
+    height = isFiniteNumber(page.height) && page.height > 0 ? page.height : fallbackHeight
+  }
 
   const hotspots = []
   for (const block of page.blocks) {

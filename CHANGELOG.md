@@ -4,6 +4,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.8] - 2026-12-12
+
+### 新增
+- MinerU content_list 结果开放块视图与 PDF 坐标双向联动：页标记 `coordinateSpace: 'mineru-1000'`，`pageOverlayBlocks` 对该空间固定以 1000×1000 为分母；复用同一 scopedPages、currentPage、activeBlockKey、syncSource、PDF 跳页与 bbox 中心定位
+- MinerU 块内容适配：text/list/equation/页眉页脚/页码保留文本，表格保留 `table_body` HTML（继续 MarkdownIt + DOMPurify），图片/图表优先 `content`，缺失时使用 caption；不把 `img_path` 伪造成图片 URL
+- 非法、零面积、越界 bbox 不生成热点；无 bbox 的块仍显示内容但不可定位
+
+### 不变
+- 仅带 `page_idx` 的 MinerU 结果进入块视图；缺少 `page_idx` 仍走 legacy Markdown；MinerU 大 blocks 结果不进入 1.5.7 的 legacy 长 Markdown 分块路径
+- VL/PP 坐标语义、PP-OCRv6 文字层、Office 预览、结果下载、外部 OCR API 与权限契约不变
+
+### 测试
+- 前端 105 项、后端 44 项全部通过，生产构建成功；覆盖 0/1000 边界、越界/零面积/缺 bbox、跳页/空页、table_body、旋转与缩放百分比、双向 key、跨任务防串、大结果不分块
+- 真实 Chrome 使用 187 页 / 1,378 块 / 66.5MB 样本：第 1 页 12 个热点位置与 bbox 一致；第 79/80 页 `/Rotate=270` 视口 419.5×595.3，表格与页号 70/71 热点对齐并完成双向点击；24.3 万字符 MinerU blocks 结果不产生分块 DOM，页面错误 0
+
 ## [1.5.7] - 2026-12-12
 
 ### 优化

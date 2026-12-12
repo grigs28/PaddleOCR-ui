@@ -190,6 +190,7 @@ bash start.sh
 - 路由守卫检查 `document.cookie` 里是否有 `paddleocr_session`。
 - Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。
 - 预览组件分工：`FilePreview.vue` 负责源文件空态/图片/Office 状态文案（仅渲染，ensure 与有界轮询在 `stores/task.js`）；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。工作区卸载会停止 Office 轮询，`restoreFromApi` 在未 ready 时恢复。
+- MinerU content_list 的页带 `coordinateSpace: 'mineru-1000'`（0–1000 归一化 bbox），`pageOverlayBlocks` 对该空间固定以 1000×1000 为分母，其他引擎仍按页宽高/PDF 视口回退；MinerU 与 VL 共用块视图和 PDF 双向联动（无 `page_idx` 仍走 legacy）。表格内容保留 `table_body` 并经 MarkdownIt+DOMPurify，图片/图表不伪造 `img_path` URL。
 - 任务状态排序权重在 `stores/task.js::STATUS_ORDER`（processing > queued > pending > completed > failed > cancelled）。
 
 ## 关键外部依赖

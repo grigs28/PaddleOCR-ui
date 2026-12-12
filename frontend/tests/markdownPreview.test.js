@@ -48,3 +48,25 @@ test('复制和下载仍使用原始完整 Markdown，不伪造分页', () => {
   assert.match(componentSource, /v-else v-html="renderedHtml"/)
   assert.equal(/markdown-chunk[^]*pagination/i.test(componentSource), false)
 })
+
+test('MinerU 块视图不再被禁用，可视化仍只用于 PP lines', () => {
+  assert.equal(/isMineru/.test(componentSource), false, '不得保留只针对 MinerU 的禁用')
+
+  const blocks = /const showBlocksTab = computed\(\(\) => ([\s\S]*?)\)\n/.exec(componentSource)
+  assert.ok(blocks, '未找到 showBlocksTab')
+  assert.match(blocks[1], /props\.mode === 'blocks'/)
+  assert.match(blocks[1], /props\.pages\.length > 0/)
+  assert.equal(/mineru/i.test(blocks[1]), false)
+
+  const visual = /const showVisualTab = computed\(\(\) => ([\s\S]*?)\)\n/.exec(componentSource)
+  assert.ok(visual, '未找到 showVisualTab')
+  assert.match(visual[1], /props\.mode === 'lines'/)
+  assert.equal(/mineru/i.test(visual[1]), false)
+})
+
+test('MinerU 块内容仍经 MarkdownIt + sanitizeHtml 渲染（含表格 HTML）', () => {
+  const render = /html:\s*sanitizeHtml\(md\.render\(block\.content \|\| ''\)\)/.exec(componentSource)
+  assert.ok(render, '块内容必须使用 MarkdownIt 渲染后消毒')
+  assert.match(componentSource, /v-else-if="viewMode === 'blocks'"/)
+  assert.match(componentSource, /block\.label !== 'text'/)
+})

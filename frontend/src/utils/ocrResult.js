@@ -1,4 +1,4 @@
-import { quadToBbox } from './pdfGeometry.js'
+import { MINERU_COORDINATE_SPACE, quadToBbox } from './pdfGeometry.js'
 
 const VL_ENGINES = new Set(['vl16', 'vl18'])
 
@@ -168,6 +168,42 @@ function isValidPageIndex(value) {
   return Number.isInteger(value) && value >= 0
 }
 
+function joinTextParts(values) {
+  if (!Array.isArray(values)) return ''
+  return values
+    .map((value) => toContent(value))
+    .filter((value) => value !== '')
+    .join('\n\n')
+}
+
+/**
+ * MinerU 块内容适配：表格保留 table_body HTML，列表取 list_items，
+ * 图片/图表优先 content，其次 caption；绝不把 img_path 拼成伪造图片 URL。
+ */
+function mineruBlockContent(item) {
+  if (!item || typeof item !== 'object') return ''
+  const type = toContent(item.type).toLowerCase()
+
+  if (type === 'table') {
+    const body = toContent(item.table_body)
+    if (body) return body
+    return joinTextParts(item.table_caption) || toContent(item.text)
+  }
+
+  if (type === 'list') {
+    return joinTextParts(item.list_items) || toContent(item.text)
+  }
+
+  if (type === 'image' || type === 'chart') {
+    const content = toContent(item.content)
+    if (content) return content
+    const captions = type === 'image' ? item.image_caption : item.chart_caption
+    return joinTextParts(captions) || toContent(item.text)
+  }
+
+  return toContent(item.text)
+}
+
 function normalizeMineru(input) {
   const parsed = parseInput(input)
   if (parsed.error) return { pages: [], mode: 'legacy', raw: null, error: parsed.error }
@@ -198,7 +234,7 @@ function normalizeMineru(input) {
     const blocks = group.map(({ item, itemIndex }, blockIndex) => ({
       key: `${pageIndex + 1}:${itemIndex}:${blockIndex}`,
       label: toContent(item.type) || 'text',
-      content: toContent(item.text),
+      content: mineruBlockContent(item),
       bbox: normalizeBbox(item.bbox),
       quad: null,
       order:
@@ -208,6 +244,7 @@ function normalizeMineru(input) {
 
     pages.push({
       pageNumber: pageIndex + 1,
+      coordinateSpace: MINERU_COORDINATE_SPACE,
       width: null,
       height: null,
       blocks,

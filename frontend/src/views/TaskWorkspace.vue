@@ -141,9 +141,9 @@ const scopedPages = computed(() => prefixBlockKeys(
   taskStore.selectedTaskId,
 ))
 
-// MinerU 的 bbox 是 0–1000 自有坐标系，不进入 PDF 像素坐标 overlay；
-// 但完整 pages 仍传给查看器与结果面板，只是关闭 overlay 生成。
-const PDF_OVERLAY_ENGINES = new Set(['vl16', 'vl18', 'ppocrv6'])
+// MinerU 的 bbox 是 0–1000 归一化坐标，由 pageOverlayBlocks 按坐标空间换算；
+// 完整 pages 仍与 VL/PP 共用同一 scopedPages、页码和活动块联动状态。
+const PDF_OVERLAY_ENGINES = new Set(['vl16', 'vl18', 'ppocrv6', 'mineru'])
 const pdfOverlayEnabled = computed(() => (
   PDF_OVERLAY_ENGINES.has(String(selectedMeta.value?.engine || '').toLowerCase())
 ))

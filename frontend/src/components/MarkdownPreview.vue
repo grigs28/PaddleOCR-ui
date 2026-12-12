@@ -113,9 +113,9 @@ const blocksBodyRef = ref(null)
 const jsonViewRef = ref(null)
 const blockElements = new Map()
 
-const isMineru = computed(() => String(props.engine || '').toLowerCase() === 'mineru')
-const showBlocksTab = computed(() => !isMineru.value && props.mode === 'blocks' && props.pages.length > 0)
-const showVisualTab = computed(() => !isMineru.value && props.mode === 'lines' && props.pages.length > 0)
+// MinerU 与 VL 一样使用分页块视图；可视化文字层仍只用于 PP-OCRv6 lines。
+const showBlocksTab = computed(() => props.mode === 'blocks' && props.pages.length > 0)
+const showVisualTab = computed(() => props.mode === 'lines' && props.pages.length > 0)
 const pageTotal = computed(() => pageCountOf(props.pages))
 const currentSafePage = computed(() => clampPageNumber(props.currentPage, pageTotal.value))
 // 只按 pageNumber 找页；缺页/跳页时不回退到相邻数组元素

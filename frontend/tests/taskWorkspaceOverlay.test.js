@@ -3,18 +3,28 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-// Task 1 范围：MinerU 保持普通展示，PDF overlay 只开放 VL/PP。
-// Task 4 才允许把 mineru 加入坐标系联动；这里用静态断言防止提前放开。
+// Task 4：MinerU 的 0–1000 坐标也可进入 PDF overlay；VL/PP 保持原有像素/四点框联动。
 const taskWorkspaceSource = readFileSync(
   fileURLToPath(new URL('../src/views/TaskWorkspace.vue', import.meta.url)),
   'utf8',
 )
 
-test('TaskWorkspace 的 PDF_OVERLAY_ENGINES 只含 VL/PP，不含 mineru', () => {
+test('TaskWorkspace 的 PDF_OVERLAY_ENGINES 包含 VL/PP 与 mineru', () => {
   const match = /const PDF_OVERLAY_ENGINES = new Set\(\[([^\]]*)\]\)/.exec(taskWorkspaceSource)
   assert.ok(match, '未找到 PDF_OVERLAY_ENGINES 定义')
 
   const engines = [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1])
-  assert.deepEqual(engines, ['vl16', 'vl18', 'ppocrv6'])
-  assert.equal(engines.includes('mineru'), false, 'Task 4 之前不得为 MinerU 开启 overlay')
+  assert.deepEqual(engines, ['vl16', 'vl18', 'ppocrv6', 'mineru'])
+})
+
+test('TaskWorkspace 仍把同一 scopedPages 交给原文件与结果面板', () => {
+  assert.match(taskWorkspaceSource, /prefixBlockKeys\(\s*normalizedResult\.value\.pages/)
+  assert.match(taskWorkspaceSource, /:pages="scopedPages"/)
+  assert.equal(
+    (taskWorkspaceSource.match(/:pages="scopedPages"/g) || []).length,
+    2,
+    'PDF 与结果面板必须共用同一 scopedPages',
+  )
+  assert.match(taskWorkspaceSource, /@block-select="onPdfBlockSelect"/)
+  assert.match(taskWorkspaceSource, /@block-select="onTextBlockSelect"/)
 })

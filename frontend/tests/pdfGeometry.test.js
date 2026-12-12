@@ -134,6 +134,84 @@ test('isRenderablePageSize 在写入 baseSize 前拒绝超大/非法页尺寸', 
   assert.equal(isRenderablePageSize(Infinity, 100), false)
 })
 
+test('MinerU 0–1000 坐标空间以 1000×1000 为分母，含 0/1000 边界', () => {
+  const mineruPage = {
+    pageNumber: 1,
+    coordinateSpace: 'mineru-1000',
+    width: null,
+    height: null,
+    blocks: [
+      { key: 'full', label: 'text', content: '整页', bbox: [0, 0, 1000, 1000] },
+      { key: 'half', label: 'table', content: '半页', bbox: [0, 0, 500, 500] },
+      { key: 'corner', label: 'page_number', content: '角', bbox: [900, 900, 1000, 1000] },
+      { key: 'zero', label: 'text', content: '零面积', bbox: [1000, 1000, 1000, 1000] },
+    ],
+  }
+
+  const hotspots = pageOverlayBlocks(mineruPage)
+  assert.deepEqual(hotspots.map((block) => block.key), ['full', 'half', 'corner'])
+  assert.deepEqual(hotspots[0].rect, { left: 0, top: 0, width: 100, height: 100 })
+  assert.deepEqual(hotspots[1].rect, { left: 0, top: 0, width: 50, height: 50 })
+  assert.deepEqual(hotspots[2].rect, { left: 90, top: 90, width: 10, height: 10 })
+})
+
+test('MinerU 0–1000 空间拒绝越界/缺 bbox，且不使用 PDF 页尺寸回退', () => {
+  const page = {
+    pageNumber: 1,
+    coordinateSpace: 'mineru-1000',
+    width: null,
+    height: null,
+    blocks: [
+      { key: 'ok', label: 'text', content: '有效', bbox: [100, 200, 900, 800] },
+      { key: 'neg', label: 'text', content: '负坐标', bbox: [-1, 0, 100, 100] },
+      { key: 'over', label: 'text', content: '越界', bbox: [0, 0, 1001, 100] },
+      { key: 'missing', label: 'text', content: '缺坐标', bbox: null },
+      { key: 'short', label: 'text', content: '短坐标', bbox: [0, 0, 10] },
+      { key: 'nan', label: 'text', content: '非数字', bbox: [0, 0, 'x', 10] },
+    ],
+  }
+
+  const hotspots = pageOverlayBlocks(page, 595.276, 419.528)
+  assert.deepEqual(hotspots.map((block) => block.key), ['ok'])
+  assert.deepEqual(hotspots[0].rect, { left: 10, top: 20, width: 80, height: 60 })
+
+  // 像素坐标页仍以页宽高为分母，证明分母按 coordinateSpace 区分
+  const pixelPage = {
+    pageNumber: 1,
+    width: 200,
+    height: 400,
+    blocks: [{ key: 'pixel', label: 'text', content: '像素坐标', bbox: [100, 200, 180, 360] }],
+  }
+  const pixel = pageOverlayBlocks(pixelPage)
+  assert.deepEqual(pixel[0].rect, { left: 50, top: 50, width: 40, height: 40 })
+})
+
+test('MinerU 旋转视口与缩放不改变百分比矩形，空页不生成热点', () => {
+  const page = {
+    pageNumber: 79,
+    coordinateSpace: 'mineru-1000',
+    width: null,
+    height: null,
+    blocks: [{ key: 'rotated', label: 'table', content: '旋转页', bbox: [100, 200, 900, 800] }],
+  }
+
+  const portrait = pageOverlayBlocks(page, 419.528, 595.276)
+  const landscape = pageOverlayBlocks(page, 595.276, 419.528)
+  assert.deepEqual(portrait, landscape)
+  assert.deepEqual(portrait[0].rect, { left: 10, top: 20, width: 80, height: 60 })
+
+  // 缩放只改变显示尺寸，热点百分比不变
+  const scaled = scaledPageSize(419.528, 595.276, 2.5)
+  assert.deepEqual(
+    pageOverlayBlocks(page, scaled.width, scaled.height)[0].rect,
+    portrait[0].rect,
+  )
+
+  assert.deepEqual(pageOverlayBlocks({ ...page, blocks: [] }), [])
+  assert.equal(activeOverlayKey(portrait, 'rotated'), 'rotated')
+  assert.equal(activeOverlayKey(portrait, '1:0:0'), null)
+})
+
 test('最终显示尺寸与 canvas 边长均不超过 MAX_PAGE_DIMENSION', () => {
   const display = scaledPageSize(20000, 10000, 4)
   assert.ok(display.width <= MAX_PAGE_DIMENSION)

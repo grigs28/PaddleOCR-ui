@@ -4,6 +4,7 @@ import test from 'node:test'
 import { JSDOM } from 'jsdom'
 
 import { normalizeOcrResult } from '../src/utils/ocrResult.js'
+import { isChunkedMarkdownResult } from '../src/utils/markdownChunks.js'
 import {
   clampPageNumber,
   createLegacyJsonCache,
@@ -183,6 +184,146 @@ test('MinerU：缺少 page_idx 时返回 legacy 模式', () => {
   assert.equal(result.mode, 'legacy')
   assert.equal(result.error, null)
   assert.deepEqual(result.pages, [])
+})
+
+test('MinerU：每页标记 mineru-1000 坐标空间，跳页/空页仍保留', () => {
+  const result = normalizeOcrResult({
+    engine: 'mineru',
+    resultJson: [
+      { type: 'text', text: '第一页', page_idx: 0, bbox: [0, 0, 1000, 1000] },
+      { type: 'page_number', text: '3', page_idx: 2, bbox: [900, 990, 1000, 1000] },
+    ],
+  })
+
+  assert.equal(result.mode, 'blocks')
+  assert.deepEqual(result.pages.map((page) => page.pageNumber), [1, 2, 3])
+  for (const page of result.pages) {
+    assert.equal(page.coordinateSpace, 'mineru-1000')
+    assert.equal(page.width, null)
+    assert.equal(page.height, null)
+  }
+  assert.equal(result.pages[1].blocks.length, 0)
+  assert.equal(result.pages[2].blocks[0].label, 'page_number')
+  assert.deepEqual(result.pages[2].blocks[0].bbox, [900, 990, 1000, 1000])
+})
+
+test('MinerU：内容适配保留 table_body/list_items，图片图表用内容或 caption 且不伪造路径', () => {
+  const tableBody = '<table><tr><td>单元格</td></tr></table>'
+  const result = normalizeOcrResult({
+    engine: 'mineru',
+    resultJson: [
+      { type: 'text', text: '正文', page_idx: 0, bbox: [0, 0, 500, 100] },
+      { type: 'header', text: '页眉', page_idx: 0, bbox: [0, 0, 200, 20] },
+      { type: 'footer', text: '页脚', page_idx: 0, bbox: [100, 900, 900, 940] },
+      { type: 'page_number', text: '12', page_idx: 0, bbox: [900, 950, 1000, 1000] },
+      {
+        type: 'list',
+        sub_type: 'text',
+        list_items: ['第一项', '第二项'],
+        page_idx: 0,
+        bbox: [10, 100, 500, 300],
+      },
+      {
+        type: 'table',
+        table_body: tableBody,
+        table_caption: ['表 1'],
+        img_path: 'images/table.jpg',
+        page_idx: 0,
+        bbox: [10, 300, 500, 500],
+      },
+      {
+        type: 'equation',
+        text: '$$x = 1$$',
+        text_format: 'latex',
+        page_idx: 0,
+        bbox: [10, 500, 500, 540],
+      },
+      {
+        type: 'image',
+        img_path: 'images/described.jpg',
+        content: '图片描述',
+        image_caption: ['图 2'],
+        page_idx: 0,
+        bbox: [10, 540, 500, 700],
+      },
+      {
+        type: 'image',
+        img_path: 'images/captioned.jpg',
+        content: '',
+        image_caption: ['仅有图注'],
+        page_idx: 0,
+        bbox: [10, 700, 500, 800],
+      },
+      {
+        type: 'chart',
+        img_path: 'images/chart.jpg',
+        content: '| 阶段 | 数值 |\n| --- | --- |\n| 改造后 | 低 |',
+        chart_caption: ['图 1 节能方法'],
+        page_idx: 0,
+        bbox: [10, 800, 500, 1000],
+      },
+    ],
+  })
+
+  const blocks = result.pages[0].blocks
+  const byLabel = (label) => blocks.filter((block) => block.label === label)
+  assert.equal(byLabel('text')[0].content, '正文')
+  assert.equal(byLabel('header')[0].content, '页眉')
+  assert.equal(byLabel('footer')[0].content, '页脚')
+  assert.equal(byLabel('page_number')[0].content, '12')
+  assert.equal(byLabel('list')[0].content, '第一项\n\n第二项')
+  assert.equal(byLabel('table')[0].content, tableBody)
+  assert.equal(blocks.find((block) => block.label === 'table').raw.img_path, 'images/table.jpg')
+  assert.equal(byLabel('equation')[0].content, '$$x = 1$$')
+
+  const [described, captioned] = byLabel('image')
+  assert.equal(described.content, '图片描述')
+  assert.equal(captioned.content, '仅有图注')
+  assert.equal(byLabel('chart')[0].content.includes('| 改造后 | 低 |'), true)
+
+  // 内容适配不把 img_path 伪造成图片 URL
+  for (const block of blocks) {
+    assert.equal(String(block.content).includes('images/'), false)
+    assert.equal(String(block.content).includes('img_path'), false)
+  }
+})
+
+test('MinerU：无 bbox 的块保留内容但不生成坐标；大结果仍为 blocks，不进入 legacy 分块', () => {
+  const largeItems = Array.from({ length: 5000 }, (_, index) => ({
+    type: 'text',
+    text: `第 ${index} 块内容`,
+    page_idx: index % 3,
+    bbox: index % 10 === 0 ? null : [0, 0, 1000, 1000],
+  }))
+  largeItems.push({ type: 'text', text: '缺少坐标', page_idx: 0 })
+
+  const result = normalizeOcrResult({ engine: 'mineru', resultJson: largeItems })
+
+  assert.equal(result.mode, 'blocks')
+  assert.ok(JSON.stringify(largeItems).length > 200_000)
+  assert.equal(result.pages[0].blocks.some((block) => block.bbox === null), true)
+  assert.equal(
+    isChunkedMarkdownResult(JSON.stringify(largeItems), {
+      viewMode: 'md',
+      mode: result.mode,
+    }),
+    false,
+  )
+})
+
+test('MinerU：任务前缀保留 coordinateSpace，跨任务块 key 不串', () => {
+  const result = normalizeOcrResult({
+    engine: 'mineru',
+    resultJson: [{ type: 'text', text: '块', page_idx: 0, bbox: [0, 0, 1000, 1000] }],
+  })
+  const first = prefixBlockKeys(result.pages, 11)
+  const second = prefixBlockKeys(result.pages, 22)
+
+  assert.equal(first[0].coordinateSpace, 'mineru-1000')
+  assert.equal(second[0].coordinateSpace, 'mineru-1000')
+  assert.equal(first[0].blocks[0].key, '11:1:0:0')
+  assert.equal(second[0].blocks[0].key, '22:1:0:0')
+  assert.notEqual(first[0].blocks[0].key, second[0].blocks[0].key)
 })
 
 test('非法 JSON、null 和其他非法输入不抛异常', () => {
