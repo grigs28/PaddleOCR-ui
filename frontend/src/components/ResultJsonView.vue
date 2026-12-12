@@ -50,7 +50,7 @@ const limitText = computed(() => LEGACY_JSON_LIMIT.toLocaleString('en-US'))
 
 const emptyText = computed(() => {
   if (props.pages.length > 0 && display.value.mode === 'page-empty') {
-    return '当前页没有可用的 JSON 数据'
+    return '当前页没有可用的 JSON 结果'
   }
   return '该任务没有可用的 JSON 结果'
 })

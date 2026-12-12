@@ -181,12 +181,19 @@ function clearCanvas() {
   canvas.height = 0
 }
 
+function cleanupPage(page) {
+  if (!page?.cleanup) return
+  try {
+    const result = page.cleanup()
+    // pdfjs-dist v5 的 cleanup 返回 Promise；拒绝时安全忽略，避免未捕获异常
+    if (result?.catch) result.catch(() => {})
+  } catch { /* 页面已释放 */ }
+}
+
 function destroyDocument() {
   renderSeq += 1
   cancelActiveRender()
-  if (pageProxy?.cleanup) {
-    try { pageProxy.cleanup() } catch { /* 页面已释放 */ }
-  }
+  cleanupPage(pageProxy)
   pageProxy = null
   pdfDoc.value = null
   numPages.value = 0
@@ -226,9 +233,7 @@ async function renderCurrentPage() {
     const page = await doc.getPage(currentDisplayPage.value)
     if (requestId !== renderSeq || doc !== pdfDoc.value) return
 
-    if (pageProxy && pageProxy !== page && pageProxy.cleanup) {
-      try { pageProxy.cleanup() } catch { /* 旧页已释放 */ }
-    }
+    if (pageProxy && pageProxy !== page) cleanupPage(pageProxy)
     pageProxy = page
 
     const base = page.getViewport({ scale: 1 })

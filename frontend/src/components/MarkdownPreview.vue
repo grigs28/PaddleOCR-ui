@@ -16,6 +16,15 @@
       <el-button size="small" @click="copyResult">复制</el-button>
     </div>
 
+    <!-- 非 PDF 多页任务也必须能翻页：块视图/可视化/JSON 共用受控页码 -->
+    <div v-if="showPagePager" class="markdown-pager">
+      <button type="button" class="markdown-pager-btn" title="上一页" aria-label="上一页"
+        :disabled="currentSafePage <= 1" @click="goPage(-1)">‹</button>
+      <span class="markdown-pager-count">{{ currentSafePage }} / {{ pageTotal }} 页</span>
+      <button type="button" class="markdown-pager-btn" title="下一页" aria-label="下一页"
+        :disabled="currentSafePage >= pageTotal" @click="goPage(1)">›</button>
+    </div>
+
     <!-- PP-OCRv6 受控文字层：只渲染当前页 -->
     <div v-if="viewMode === 'visual'" class="markdown-body-area markdown-visual">
       <PPOCRPreview v-if="pages.length" :pages="pages" :current-page="currentPage"
@@ -91,6 +100,9 @@ const pageTotal = computed(() => pageCountOf(props.pages))
 const currentSafePage = computed(() => clampPageNumber(props.currentPage, pageTotal.value))
 // 只按 pageNumber 找页；缺页/跳页时不回退到相邻数组元素
 const currentPageData = computed(() => findPageByNumber(props.pages, currentSafePage.value))
+const showPagePager = computed(() => (
+  pageTotal.value > 0 && ['blocks', 'visual', 'json'].includes(viewMode.value)
+))
 
 const renderedHtml = computed(() => (props.result ? sanitizeHtml(md.render(props.result)) : ''))
 const plainText = computed(() => props.result || '')
@@ -120,6 +132,11 @@ function selectBlock(block) {
   if (!block || !block.key) return
   if (block.key === props.activeBlockKey && props.syncSource === 'text') return
   emit('block-select', block.key, currentPageData.value?.pageNumber ?? currentSafePage.value)
+}
+
+function goPage(delta) {
+  const next = clampPageNumber(currentSafePage.value + delta, pageTotal.value)
+  if (next !== currentSafePage.value) emit('page-change', next)
 }
 
 // 来源不是文本自身时（PDF 点击），把活动块滚动到视口中部
@@ -173,8 +190,27 @@ async function copyResult() {
     ElMessage.warning('当前视图没有可复制的内容')
     return
   }
-  await navigator.clipboard.writeText(text)
-  ElMessage.success('已复制')
+  try {
+    // HTTP 部署下 navigator.clipboard 不可用，回退到 textarea + execCommand
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.style.position = 'fixed'
+      textarea.style.left = '-9999px'
+      document.body.appendChild(textarea)
+      try {
+        textarea.select()
+        document.execCommand('copy')
+      } finally {
+        textarea.remove()
+      }
+    }
+    ElMessage.success('已复制')
+  } catch {
+    ElMessage.error('复制失败，请手动选择')
+  }
 }
 </script>
 
@@ -204,6 +240,47 @@ async function copyResult() {
   padding: 16px;
   border-radius: 4px;
   background: #ffffff;
+}
+
+.markdown-pager {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: #5d6b7e;
+  font-size: 12px;
+}
+
+.markdown-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #d7dee7;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #33475f;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.markdown-pager-btn:hover:not(:disabled) {
+  border-color: #0d7377;
+  color: #0d7377;
+}
+
+.markdown-pager-btn:disabled {
+  color: #b7c2cd;
+  cursor: not-allowed;
+}
+
+.markdown-pager-count {
+  font-family: var(--ocr-font-mono, ui-monospace, monospace);
+  white-space: nowrap;
 }
 
 .markdown-visual {

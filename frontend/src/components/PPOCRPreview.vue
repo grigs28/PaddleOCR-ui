@@ -5,7 +5,7 @@
         :disabled="displayPage <= 1" @click="goPage(-1)">‹</button>
       <span class="ppocr-page-count">{{ displayPage }} / {{ pageTotal }} 页</span>
       <button type="button" class="ppocr-nav" title="下一页" aria-label="下一页"
-        :disabled="displayPage >= pages.length" @click="goPage(1)">›</button>
+        :disabled="displayPage >= pageTotal" @click="goPage(1)">›</button>
       <el-slider :model-value="zoom" :min="20" :max="200" style="width: 120px;" size="small"
         @update:model-value="$emit('zoom-change', $event)" />
       <span class="ppocr-zoom">{{ zoom }}%</span>
