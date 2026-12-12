@@ -1072,3 +1072,74 @@ test('ensure 未 resolve 时卸载再恢复，响应 running 后正常轮询到 
   assert.equal(store.officePreview.status, 'ready')
   assert.equal(store._officePollTimer, null, 'ready 后停止轮询')
 })
+
+test('恢复 A 期间选择 B：A 恢复结束不得新增 A ensure 或清 B 轮询', async (t) => {
+  const store = freshStore()
+  const timers = mockOfficeTimers(t)
+  let resolveMetaA = null
+  mockGetByUrl(t, async (parsed, config, url) => {
+    if (url === '/api/v1/tasks') {
+      return {
+        data: {
+          tasks: [
+            { id: 'A', input_filename: 'report-A.docx', status: 'completed', engine: 'vl16' },
+            { id: 'B', input_filename: 'report-B.docx', status: 'completed', engine: 'vl16' },
+          ],
+        },
+      }
+    }
+    if (/\/preview\/status$/.test(url)) return { data: { status: 'ready' } }
+    if (parsed.kind === 'meta' && parsed.id === 'A') {
+      return new Promise((resolve) => { resolveMetaA = resolve })
+    }
+    if (parsed.kind === 'result') return resultResponseFor(parsed.id)
+    return metaResponseFor(parsed.id, {
+      input_filename: `report-${parsed.id}.docx`, status: 'completed',
+    })
+  })
+  const posts = mockOfficePost(t, async () => ({ data: { status: 'running' } }))
+  // 工作区卸载前的 A 选中态（陈旧 processing）；结果已有，restore 只刷新元数据
+  store.selectedTaskId = 'A'
+  store.selectedTask = {
+    id: 'A', input_filename: 'report-A.docx', status: 'processing', engine: 'vl16',
+  }
+  store.selectedPreview = { url: '/api/v1/files/A/preview', type: 'office' }
+  store.officePreview = { taskId: 'A', status: 'idle', error: 'task_not_completed' }
+  store.selectedResult = 'result-A'
+  store.currentPage = 2
+  store.activeBlockKey = '2:0:0'
+
+  const restoring = store.restoreFromApi()
+  await flushMicro()
+  assert.ok(resolveMetaA, 'A 的恢复元数据应挂起')
+
+  // 恢复 A 尚未结束，用户选择 B；B ensure running 并安排轮询
+  await store.selectTask('B')
+  await flushMicro()
+  assert.equal(store.officePreview.taskId, 'B')
+  assert.equal(store.officePreview.status, 'running')
+  assert.equal(posts.length, 1)
+  assert.ok(store._officePollTimer != null, 'B 应有轮询定时器')
+  const bTimer = store._officePollTimer
+  const bSeq = store._officeRequestSeq
+
+  // A 的恢复元数据迟到返回
+  resolveMetaA(metaResponseFor('A', {
+    input_filename: 'report-A.docx', status: 'completed',
+  }))
+  await restoring
+  await flushMicro()
+
+  assert.equal(posts.length, 1, 'A 恢复结束不得新增 A ensure')
+  assert.equal(store._officePollTimer, bTimer, 'A 恢复结束不得清 B 的轮询定时器')
+  assert.equal(store._officeRequestSeq, bSeq, 'A 恢复结束不得推进 office 代次')
+  assert.equal(store.selectedTaskId, 'B')
+  assert.equal(store.officePreview.taskId, 'B')
+  assert.equal(store.officePreview.status, 'running')
+
+  // B 继续轮询到 ready
+  timers.shift()()
+  await flushMicro()
+  assert.equal(store.officePreview.status, 'ready')
+  assert.equal(store._officePollTimer, null)
+})
