@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.8
+PaddleOCR Web UI v1.5.9
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-12  v1.5.9 域控制器 0.2.0 改为每引擎 EngineRuntime：引擎级 5 秒空闲
+           回收、lock/generation 串行 stop/start、故障隔离与域租约分层释放；
+           GPU busy/lease_lost/owner_mismatch 均 fail-closed 并退避重试；
+           免鉴权 /health 不再暴露租约身份与详细错误。
 2026-12-12  v1.5.8 MinerU content_list 开放块视图与 PDF 0–1000 坐标双向联动；
            表格按 caption/table_body/footnote 完整保留，图片/图表保留
            caption+content 且不伪造 URL；混合缺失 page_idx 时整篇回退

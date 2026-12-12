@@ -882,6 +882,39 @@ class WatchdogSecurityTest(unittest.TestCase):
             )
         )
 
+    def test_engine_level_error_and_owner_mismatch_are_not_mass_stop(self) -> None:
+        url = "http://127.0.0.1:7870/status"
+        for state in ("ready", "owner_mismatch"):
+            with self.subTest(state=state):
+                events: list = []
+
+                def responder(method, path, headers, body, value=state):
+                    return 200, json.dumps(
+                        {
+                            "controller": "paddleocr-controller",
+                            "state": value,
+                            "engines": {
+                                "vl": {"state": "ready", "loaded": True},
+                                "v6": {
+                                    "state": "degraded",
+                                    "loaded": False,
+                                    "last_error": "stop_failed",
+                                },
+                            },
+                        }
+                    ).encode()
+
+                self.assertTrue(
+                    self.wd.control_plane_ok(
+                        url,
+                        "SECRET-TOKEN",
+                        listener_check=_identity_check(
+                            {"uid": 0, "pid": 1}, events
+                        ),
+                        connection_factory=_factory(events, responder),
+                    )
+                )
+
     def test_status_probe_refuses_untrusted_listener_before_sending_token(self) -> None:
         url = "http://127.0.0.1:7870/status"
 

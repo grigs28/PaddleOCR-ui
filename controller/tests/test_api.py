@@ -28,8 +28,10 @@ from controller.config import ControllerSettings
 from controller.service import (
     ActivityLimitError,
     EngineLoadTimeoutError,
+    EngineNotLoadedError,
     LeaseLostError,
     LeaseWaitTimeoutError,
+    OwnerMismatchError,
     ReleaseConflictError,
     ReleaseInProgressError,
     ServiceDisabledError,
@@ -58,8 +60,26 @@ def _snapshot(**overrides) -> dict:
             "expires_at": 1893456000,
         },
         "engines": {
-            "vl": {"loaded": True, "inflight": 1, "warmup_until": None},
-            "v6": {"loaded": False, "inflight": 0, "warmup_until": None},
+            "vl": {
+                "state": "ready",
+                "loaded": True,
+                "inflight": 1,
+                "waiters": 0,
+                "idle_deadline": None,
+                "stop_pending": False,
+                "last_error": None,
+                "warmup_until": None,
+            },
+            "v6": {
+                "state": "idle",
+                "loaded": False,
+                "inflight": 0,
+                "waiters": 0,
+                "idle_deadline": None,
+                "stop_pending": False,
+                "last_error": "stop_failed",
+                "warmup_until": None,
+            },
         },
         "inflight": {"total": 1, "vl": 1, "v6": 0},
         "ensure_waiters": 0,
@@ -95,6 +115,38 @@ class FakeService:
     def snapshot(self) -> dict:
         self.calls.append(("snapshot",))
         return self.snapshot_data
+
+    def health_snapshot(self) -> dict:
+        self.calls.append(("health_snapshot",))
+        data = self.snapshot_data
+        engines = {
+            engine: {
+                key: value
+                for key, value in summary.items()
+                if key
+                in (
+                    "state",
+                    "loaded",
+                    "waiters",
+                    "inflight",
+                    "idle_deadline",
+                    "stop_pending",
+                    "warmup_until",
+                )
+            }
+            for engine, summary in data.get("engines", {}).items()
+        }
+        return {
+            "state": data.get("state"),
+            "enabled": data.get("enabled"),
+            "dry_run": data.get("dry_run"),
+            "takeover": data.get("takeover"),
+            "write_operations_available": data.get("write_operations_available"),
+            "lease_held": data.get("lease") is not None,
+            "engines": engines,
+            "inflight": data.get("inflight"),
+            "gpu_free": data.get("gpu_free"),
+        }
 
     async def ensure(self, engine: str, request_id: str, wait_s: int) -> dict:
         self.calls.append(("ensure", engine, request_id, wait_s))
@@ -181,11 +233,11 @@ class HealthTest(ApiTestBase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["controller"], "paddleocr-controller")
         self.assertEqual(payload["version"], "9.9.9")
-        for key in ("state", "lease", "engines", "inflight", "gpu"):
+        for key in ("state", "lease_held", "engines", "inflight", "gpu"):
             with self.subTest(key=key):
                 self.assertIn(key, payload)
         self.assertEqual(payload["state"], "ready")
-        self.assertEqual(payload["lease"]["lease_id"], "lease-1")
+        self.assertIs(payload["lease_held"], True)
         self.assertEqual(payload["gpu"]["free"], True)
 
     async def test_health_never_exposes_token(self) -> None:
@@ -197,6 +249,37 @@ class HealthTest(ApiTestBase):
         self.assertEqual(response.status, 200)
         self.assertNotIn("token", payload)
         self.assertNotIn(secret, json.dumps(payload))
+
+    async def test_health_redacts_lease_identity_operation_and_errors(self) -> None:
+        response, payload = await self.get_json("/health", token=None)
+
+        self.assertEqual(response.status, 200)
+        serialized = json.dumps(payload)
+        for forbidden in (
+            "lease-1",
+            "lease_id",
+            "server_id",
+            "srv-71",
+            "gpus",
+            "operation",
+            "last_error",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, payload)
+                self.assertNotIn(forbidden, serialized)
+        self.assertEqual(payload["engines"]["vl"]["state"], "ready")
+        self.assertFalse(payload["engines"]["vl"]["stop_pending"])
+        self.assertTrue(payload["engines"]["v6"]["stop_pending"] is False)
+
+    async def test_status_exposes_authenticated_detail(self) -> None:
+        response, payload = await self.get_json("/status", token=TOKEN)
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["lease"]["lease_id"], "lease-1")
+        self.assertEqual(payload["lease"]["server_id"], "srv-71")
+        self.assertEqual(payload["lease"]["gpus"], [0])
+        self.assertIn("operation", payload)
+        self.assertEqual(payload["engines"]["v6"]["last_error"], "stop_failed")
 
     async def test_health_does_not_require_token_configuration(self) -> None:
         self.settings.controller_token_file = None
@@ -507,6 +590,26 @@ class TouchTest(ApiTestBase):
 
         self.assertEqual(response.status, 503)
         self.assertEqual(payload["error"], "write_unavailable")
+
+    async def test_touch_stopped_engine_maps_to_409(self) -> None:
+        self.service.touch_error = EngineNotLoadedError("engine stopped")
+
+        response, payload = await self.post_json(
+            "/touch", {"engine": "vl", "request_id": "req-1", "phase": "heartbeat"}
+        )
+
+        self.assertEqual(response.status, 409)
+        self.assertEqual(payload["error"], "engine_not_loaded")
+
+    async def test_ensure_owner_mismatch_maps_to_503(self) -> None:
+        self.service.ensure_error = OwnerMismatchError("owner mismatch")
+
+        response, payload = await self.post_json(
+            "/ensure", {"engine": "vl", "request_id": "req-1", "wait_s": 30}
+        )
+
+        self.assertEqual(response.status, 503)
+        self.assertEqual(payload["error"], "owner_mismatch")
 
 
 class WarmupTest(ApiTestBase):

@@ -4,6 +4,25 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.9] - 2026-12-12
+
+### 新增
+- 域控制器 0.2.0：VL 与 PP-OCRv6 改为每引擎 `EngineRuntime` 独立状态机（`state/loaded/waiters/inflight/last_activity/idle_deadline/stop_pending/last_error/lock/generation/stop_task/idle_timer/ready_hold_until/warmup_until`），`lock + generation` 串行该引擎 stop/start，`stop_pending` 时 ensure 等待 stop 结束后重新 `docker.ps + health + start`，陈旧 loaded 不再假装 ready
+- 每引擎空闲 timer 使用可注入 `clock/timer_sleep` 的绝对 deadline 循环：基准为 `max(last_activity, last_waiter_left, load_done, recovery_until, warmup_until)`，到期后最多 5 秒启动回收；ensure 到 touch(start) 之间的 ready hold 同样不超过 5 秒，warmup 会取消/重算 timer
+- 引擎级故障隔离：单个引擎启动/停止失败只写该引擎 `error/degraded`，不写域 `error`、不阻断另一引擎；stop 失败置 `loaded=false/degraded` 并保留租约指数退避重试，后续 ensure 重新对账
+- 域租约分层释放：只有 VL/v6 全部回收、全队列清空且整卡 GPU 达标后才 release；GPU busy 使用 `release_retry_at` 持续退避重查，不强制 release；新 ensure/touch 在未 stopping 前取消重试并复用租约，stopping 后 ensure 等待并重新 acquire、touch 返回稳定 409/503
+- `lease_lost` 受控恢复：仅当租约为空、清理完成、引擎已停且 GPU 达标才重置 idle 重新 acquire，否则 fail-closed；takeover 探针失败与 startup GPU busy 改为退避重试，不再永久锁死
+- 接管期间周期复核 5562 owner 三字段；失配进入 `owner_mismatch`，拒绝新 ensure/start/容器动作，不 release、不自动 stop，watchdog 不按普通 error 全域停止
+- `/health` 只保留状态与每引擎摘要（state/loaded/waiters/inflight/idle_deadline/stop_pending/warmup_until），不再返回 lease_id/server_id/gpus、operation 或详细错误；完整信息仅在鉴权 `/status`
+
+### 不变
+- Aster 中心租约服务、5562 只转发 + ensure/touch、VL/v6 均由我方控制器管理；不修改 Aster/MinerU 代码或生产配置，不改 08 引擎地址
+- v6 全局启用勾选与任务创建路由校验属于后续 1.5.10，不在本版本
+- 既有安全/权限/租约语义、DRY_RUN 三重闸门、watchdog 只 stop 受管容器且不 acquire/release 均保持不变
+
+### 测试
+- 控制器 313 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避、startup GPU/探针重试、lease_lost 受控恢复、owner_mismatch、recovery_until 与 shutdown/aclose 派生任务清理
+
 ## [1.5.8] - 2026-12-12
 
 ### 新增

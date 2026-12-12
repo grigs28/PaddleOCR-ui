@@ -286,6 +286,9 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
             "vl": specs["vl"].containers,
             "v6": specs["v6"].containers,
         },
+        owner_recheck_s=settings.owner_recheck_s,
+        stop_retry_base_s=settings.stop_retry_base_s,
+        release_retry_base_s=settings.release_retry_base_s,
         recovery_guard=recovery_guard,
     )
     return Runtime(

@@ -61,6 +61,11 @@ class ControllerSettings(BaseSettings):
     gpu_free_mb_threshold: int = Field(default=1024, ge=0)
     warmup_hold_s: int = Field(default=300, ge=0)
     shutdown_drain_timeout_s: int = Field(default=10800, ge=0)
+    # 接管期间周期性复核 5562 owner 三字段；失配进入 owner_mismatch。
+    owner_recheck_s: int = Field(default=30, gt=0)
+    # 引擎 stop / 全域 release 失败后的指数退避（秒）。
+    stop_retry_base_s: int = Field(default=1, gt=0)
+    release_retry_base_s: int = Field(default=1, gt=0)
 
     # 受控文件路径；内容（token）绝不进入配置模板、日志、状态或响应。
     controller_token_file: Path | None = None

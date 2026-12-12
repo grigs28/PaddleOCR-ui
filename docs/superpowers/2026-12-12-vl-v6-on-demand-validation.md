@@ -31,7 +31,26 @@
 
 ## Task 1：引擎级 5 秒回收与域租约分层（1.5.9 / controller 0.2.0）
 
-待实施。不得用域级 stop_all 冒充引擎级回收；必须覆盖 VL 活跃/v6 回收与反向、stop/ensure 竞争和 GPU busy 重试。
+### 实施（2026-12-12）
+
+- 控制器升级到 **0.2.0**，`controller/service.py` 引入每引擎 `EngineRuntime`：`state/loaded/waiters/inflight/last_activity/idle_deadline/stop_pending/last_error/lock/generation/stop_task/idle_timer/ready_hold_until/warmup_until`，并补充 `load_done/last_waiter_left/stop_retry_at`。
+- `lock + generation` 串行每个引擎的 stop/start；`stop_pending` 时 ensure 等待 stop 任务结束后重新 `docker.ps + health + start`；运行中但 health 失败会先清理再启动，陈旧 `loaded` 不再返回 ready。
+- 每引擎 idle timer 使用注入 `clock/timer_sleep` 的绝对 deadline 循环，基准为 `max(last_activity,last_waiter_left,load_done,recovery_until,warmup_until)`，deadline=基准+5 秒；ensure→touch(start) 的 ready hold ≤5 秒；warmup 设置/取消/重算 timer；tick 仅做兜底对账。
+- 引擎级启动/停止失败只写该引擎 `error/degraded` 与 `last_error`，不写域 `error`、不阻断另一引擎；stop 失败保持 `loaded=false`、保留租约并按指数退避重试。
+- 域租约释放分层：所有引擎 `loaded=false`、waiters/inflight 为 0、无派生任务且 GPU `free` 才 release；GPU busy 写 `release_retry_at` 持续重查，不强制 release；新 ensure/touch 在未 stopping 前取消重试并复用租约，stopping 后 ensure 等待并重新 acquire、touch 返回 409/503。
+- `lease_lost` 清理与 GPU 校验完成才回 idle 重新 acquire，否则 fail-closed；startup GPU busy、takeover 探针/`takeover.ok` 缺失改为退避重试；接管期间周期复核 5562 owner 三字段，失配进入 `owner_mismatch`，拒绝新动作但不 release、不自动 stop。
+- `/health` 使用 `health_snapshot()`：只返回 state/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。watchdog 仍只认 `error/lease_lost`，不会因引擎级 degraded 或 owner_mismatch 停全部容器。
+- 配置新增 `OWNER_RECHECK_S`、`STOP_RETRY_BASE_S`、`RELEASE_RETRY_BASE_S`（env example 已同步），控制器 `__version__=0.2.0`。
+
+### 测试（本地绿）
+
+- `python -m unittest discover -s controller/tests -t .`：**313/313**（基线 280 + 新增 33），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针重试、lease_lost 受控恢复、owner_mismatch、recovery_until、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
+- 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
+- 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
+
+### 部署（71 DRY_RUN）
+
+留空：本任务仅完成代码、测试与文档，未部署、未启动真实接管、未修改任何生产配置。
 
 ## Task 2：PP-OCRv6 全局启用勾选（1.5.10）
 

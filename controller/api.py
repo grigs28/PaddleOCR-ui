@@ -27,10 +27,13 @@ from controller.service import (
     ActivityLimitError,
     ControllerService,
     EngineLoadTimeoutError,
+    EngineNotLoadedError,
     LeaseWaitTimeoutError,
+    OwnerMismatchError,
     ReleaseConflictError,
     ReleaseInProgressError,
     ServiceError,
+    StartupIncompleteError,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,17 @@ _SNAPSHOT_FIELDS = (
     "operation",
     "recovery_until",
     "last_error",
+    "release_retry_at",
+    "startup_retry_at",
+)
+
+# 免鉴权 /health 只暴露 owner/controller/engines 级摘要：不含 lease 身份、
+# operation、retry 时间或详细错误；详细字段仅鉴权 /status 返回。
+_HEALTH_FIELDS = (
+    "state",
+    "lease_held",
+    "engines",
+    "inflight",
 )
 
 
@@ -116,7 +130,8 @@ def _health_payload(snapshot: dict, version: str) -> dict:
         "controller": CONTROLLER_NAME,
         "version": version,
     }
-    payload.update(_snapshot_fields(snapshot))
+    payload.update({name: snapshot.get(name) for name in _HEALTH_FIELDS})
+    payload["gpu"] = {"free": snapshot.get("gpu_free")}
     return payload
 
 
@@ -168,17 +183,19 @@ def _service_error_status(exc: ServiceError) -> int:
         return 504
     if exc.code in ("lease_wait_timeout", "engine_load_timeout"):
         return 504
-    if isinstance(exc, ReleaseConflictError):
+    if isinstance(exc, (ReleaseConflictError, EngineNotLoadedError)):
         return 409
-    if exc.code == "release_conflict":
+    if exc.code in ("release_conflict", "engine_not_loaded"):
         return 409
+    # owner_mismatch / startup_incomplete / release_in_progress 等均为 503，
+    # 网关可据此重新 ensure 或等待。
     return 503
 
 
 async def _handle_health(request: web.Request) -> web.Response:
     service: ControllerService = request.app[SERVICE_KEY]
     try:
-        snapshot = service.snapshot()
+        snapshot = service.health_snapshot()
     except Exception as exc:  # noqa: BLE001 - 健康检查不得泄露内部异常
         logger.error("health snapshot failed: %s", type(exc).__name__)
         return _error_response(500, "internal_error")

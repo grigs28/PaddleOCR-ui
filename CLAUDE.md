@@ -222,5 +222,7 @@ bash start.sh
 - 71 部署目录为 `/opt/paddleocr-controller`，独立 `.venv`；控制面仅 `127.0.0.1:7870`，unit 为 `paddleocr-controller.service`，watchdog 为 `paddleocr-controller-watchdog.timer`。
 - 配置位于 `/etc/paddleocr/controller.env`（0600），默认 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`；真实接管必须另行明确授权并满足 owner 健康信号与 `takeover.ok`，禁止直接开启。
 - 控制器管理 VL 两容器与旧 v6 `paddleocr-gpu/5561`；Agent 地址为 `http://192.168.0.71:5578`，只使用本机接口字面 IP，并在实际连接上验证服务端 root 进程。
-- 队列（等待 ensure + inflight）全部完成后最多 5 秒空闲，才执行 stop→整卡 GPU 校验→release；未达标绝不放卡。
+- 控制器版本 0.2.0：每引擎独立 `EngineRuntime`（`controller/service.py`），`lock + generation` 串行该引擎 stop/start；某引擎 `waiters+inflight` 归零后按 `max(last_activity,last_waiter_left,load_done,recovery_until,warmup_until)+5s` 回收，ready hold ≤5s，warmup 取消/重算 timer。引擎 stop 失败只置该引擎 `degraded` 并退避重试，不写域 error。
+- 仅当 VL/v6 全部回收、全队列清空且整卡 GPU `used_mb<=1024` 才 release 域租约；GPU busy 用 `release_retry_at` 持续重查，不强制 release。`lease_lost` 需租约为空、清理完成、引擎已停且 GPU 达标才回 idle 重新 acquire；`owner_mismatch` 拒绝新动作但既不 release 也不自动 stop。
+- `/health` 免鉴权且只返回状态/每引擎摘要，不暴露 lease_id/server_id/gpus/operation/详细错误；完整信息只在鉴权 `/status`。
 - 控制器测试：`python -m unittest discover -s controller/tests -t . -v`。设计、计划和部署验证见 `docs/superpowers/specs/2026-12-12-paddleocr-domain-controller-design.md`、`docs/superpowers/plans/2026-12-12-paddleocr-domain-controller.md`、`docs/superpowers/2026-12-12-域控制器验证记录.md`。

@@ -1,18 +1,19 @@
-"""域控制器状态机：ensure、保活、空闲回收与启动对账。
+"""域控制器状态机：引擎级 ensure、保活、5 秒回收与域租约分层。
 
-设计要点：
+设计要点（0.2.0）：
 
-- 所有时间来自注入的 ``clock``（aware UTC）；所有等待使用注入的 ``sleep``，
-  测试不需要真实 sleep。
-- ``ensure`` 的等待者与 ``touch`` 登记的在途请求分开表示：等待者只增加
-  ``ensure_waiters``，绝不伪装成引擎活动；任一非零都阻止空闲回收。
-- 共享 acquire 在后台按 chunk 运行，总预算 ``lease_wait_total_s``；单个
-  ``ensure`` 的 ``wait_s`` 到期只影响本次等待，后台 acquire 继续。
-- 域完全空闲后需持续 ``idle_grace_s``（默认 5 秒）才回收；回收顺序为
-  drain → 反序 stop → 整卡 GPU 校验 → release。stop/GPU 失败进入 error 且
-  绝不 release。
-- 写路径同时检查 ``write_operations_available``（三重闸门 + token 路径），
-  TAKEOVER 还要求启动对账通过 5562 三字段与 ``takeover.ok``。
+- 每个引擎有独立 :class:`EngineRuntime`；``lock + generation`` 串行该引擎的
+  stop/start，``stop_pending`` 时 ensure 等待 stop 结束再重新对账。
+- 引擎空闲基准为 ``max(last_activity,last_waiter_left,load_done,
+  recovery_until,warmup_until)``，deadline = 基准 + ``idle_grace_s``（≤5 秒）。
+  每引擎 asyncio timer 使用注入 ``timer_sleep``/``clock`` 的绝对 deadline 循环，
+  不依赖 1 秒 tick；tick 只做兜底对账。
+- 引擎级启动/停止失败只写该引擎状态，不写域 ``error``，不阻断另一引擎；
+  stop 失败置 ``loaded=false/degraded`` 并退避重试，后续 ensure 重新对账。
+- 只有所有受管引擎回收、全队列清空、整卡 GPU 达标后才 release 域租约；
+  GPU busy 使用 ``release_retry_at`` 持续退避重查，不强制 release。
+- 域 ``error`` 仅用于 lease_lost/启动对账等致命状态；owner_mismatch 拒绝新动作
+  但既不 release 也不自动 stop。
 """
 
 from __future__ import annotations
@@ -51,14 +52,15 @@ ALLOWED_PHASES = frozenset({"start", "heartbeat", "end"})
 RUNNING_STATES = frozenset({"running", "restarting"})
 LOST_HTTP_STATUSES = frozenset({401, 403, 404, 409, 410})
 BLOCKED_RELEASE_STATES = frozenset({"draining", "stopping", "releasing"})
-IDLE_RELEASABLE_STATES = frozenset(
-    {"idle", "ready", "serving", "acquiring", "loading"}
-)
+IDLE_RELEASABLE_STATES = frozenset({"idle", "ready", "acquiring"})
+ENGINE_LOADING_STATES = frozenset({"waiting_lease", "loading"})
+FATAL_ENGINE_STOP_ERRORS = frozenset({"stop_failed", "reconcile_failed"})
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_MAX_ACTIVITY_ENTRIES = 10000
 SAFE_OPERATION_ERROR_CODES = frozenset(
     {"stop_failed", "gpu_busy", "reconcile_failed"}
 )
+DEFAULT_READY_HOLD_S = 5
 
 
 class ServiceError(Exception):
@@ -103,6 +105,22 @@ class TakeoverRefusedError(ServiceError):
     code = "takeover_refused"
 
 
+class StartupIncompleteError(ServiceError):
+    code = "startup_incomplete"
+
+
+class EngineNotLoadedError(ServiceError):
+    """目标引擎已停止/正在 stop；网关必须重新 ensure。"""
+
+    code = "engine_not_loaded"
+
+
+class OwnerMismatchError(ServiceError):
+    """5562 owner 三字段失配；拒绝新动作并等待运维处理。"""
+
+    code = "owner_mismatch"
+
+
 class OperationNotFoundError(ServiceError):
     code = "operation_not_found"
 
@@ -121,6 +139,18 @@ class _NullRecoveryGuard:
         pass
 
 
+class _TakeoverRetry(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class _OwnerFieldsMismatch(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -135,6 +165,53 @@ def _as_utc(value: datetime, what: str = "时间") -> datetime:
 
 def _running(state: str | None) -> bool:
     return isinstance(state, str) and state.strip().lower() in RUNNING_STATES
+
+
+@dataclass
+class EngineRuntime:
+    """单个引擎的独立状态、锁、代次与派生任务。"""
+
+    name: str
+    state: str = "idle"
+    loaded: bool = False
+    waiters: int = 0
+    inflight: int = 0
+    last_activity: datetime | None = None
+    idle_deadline: datetime | None = None
+    stop_pending: bool = False
+    last_error: str | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    generation: int = 0
+    stop_task: asyncio.Task | None = field(default=None, repr=False)
+    idle_timer: asyncio.Task | None = field(default=None, repr=False)
+    ready_hold_until: datetime | None = None
+    warmup_until: datetime | None = None
+    load_task: asyncio.Task | None = field(default=None, repr=False)
+    load_done: datetime | None = None
+    last_waiter_left: datetime | None = None
+    stop_retry_at: datetime | None = None
+    stop_backoff_s: float = 1.0
+
+    def summary(self, *, detailed: bool = True) -> dict:
+        payload = {
+            "state": self.state,
+            "loaded": self.loaded,
+            "waiters": self.waiters,
+            "inflight": self.inflight,
+            "idle_deadline": _iso(self.idle_deadline),
+            "stop_pending": self.stop_pending,
+            "warmup_until": _iso(self.warmup_until),
+        }
+        if detailed:
+            payload.update(
+                {
+                    "last_error": self.last_error,
+                    "ready_hold_until": _iso(self.ready_hold_until),
+                    "last_activity": _iso(self.last_activity),
+                    "stop_retry_at": _iso(self.stop_retry_at),
+                }
+            )
+        return payload
 
 
 @dataclass
@@ -178,6 +255,7 @@ class ControllerService:
         state_store=None,
         clock=None,
         sleep=None,
+        timer_sleep=None,
         takeover_probe=None,
         takeover_ok_path: str | Path = "/etc/paddleocr/takeover.ok",
         containers_by_engine: dict[str, tuple[str, ...]] | None = None,
@@ -185,6 +263,13 @@ class ControllerService:
         drain_poll_interval_s: float = 1.0,
         renew_backoff_base_s: float = 1.0,
         renew_backoff_max_s: float = 60.0,
+        release_retry_base_s: float = 1.0,
+        release_retry_max_s: float = 60.0,
+        stop_retry_base_s: float = 1.0,
+        stop_retry_max_s: float = 60.0,
+        startup_retry_base_s: float = 1.0,
+        startup_retry_max_s: float = 60.0,
+        owner_recheck_s: float = 30.0,
         max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
         recovery_guard=None,
     ) -> None:
@@ -202,6 +287,9 @@ class ControllerService:
         self._state_store = state_store
         self._clock = clock if clock is not None else _utcnow
         self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._timer_sleep = (
+            timer_sleep if timer_sleep is not None else self._sleep
+        )
         self._takeover_probe = takeover_probe
         self._takeover_ok_path = Path(takeover_ok_path)
         self._containers = {
@@ -216,27 +304,37 @@ class ControllerService:
         self._drain_poll_interval_s = drain_poll_interval_s
         self._renew_backoff_base_s = renew_backoff_base_s
         self._renew_backoff_max_s = renew_backoff_max_s
+        self._release_retry_base_s = release_retry_base_s
+        self._release_retry_max_s = release_retry_max_s
+        self._stop_retry_base_s = stop_retry_base_s
+        self._stop_retry_max_s = stop_retry_max_s
+        self._startup_retry_base_s = startup_retry_base_s
+        self._startup_retry_max_s = startup_retry_max_s
+        self._owner_recheck_s = float(owner_recheck_s)
         self._max_activity_entries = max_activity_entries
         self._recovery_guard = (
             recovery_guard if recovery_guard is not None else _NullRecoveryGuard()
         )
 
+        self._engine_runtimes: dict[str, EngineRuntime] = {
+            engine: EngineRuntime(engine) for engine in self._containers
+        }
+
         self._state = "disabled" if not settings.enabled else "idle"
         self._lease: LeaseInfo | None = None
-        self._loaded: set[str] = set()
         self._ensure_waiters = 0
         self._tracked_activity: dict[tuple[str, str], datetime] = {}
-        self._warmup_pins: dict[str, datetime] = {}
-        self._empty_since: datetime | None = None
         self._recovery_until: datetime | None = None
         self._last_error: str | None = None
         self._last_gpu_free: bool | None = None
 
         self._startup_done = False
         self._startup_task: asyncio.Task | None = None
+        self._startup_retry_at: datetime | None = None
+        self._startup_backoff_s = startup_retry_base_s
+        self._owner_recheck_at: datetime | None = None
         self._acquire_task: asyncio.Task | None = None
         self._acquire_backoff_s = renew_backoff_base_s
-        self._load_tasks: dict[str, asyncio.Task] = {}
         self._renew_at: datetime | None = None
         self._renew_not_before: datetime | None = None
         self._renew_attempt = 0
@@ -245,6 +343,12 @@ class ControllerService:
         self._operations: dict[str, Operation] = {}
         self._last_operation: Operation | None = None
         self._active_release: Operation | None = None
+        self._release_retry_at: datetime | None = None
+        self._release_retry_task: asyncio.Task | None = None
+        self._closing = False
+        self._release_backoff_s = release_retry_base_s
+        self._lease_lost_retry_at: datetime | None = None
+        self._lease_lost_backoff_s = release_retry_base_s
         # 只记录被 release 主动取消的加载任务；用弱引用避免无界增长。
         self._release_cancelled_tasks: weakref.WeakSet = weakref.WeakSet()
         self._cleanup_pending = False
@@ -269,16 +373,40 @@ class ControllerService:
             seconds=margin
         )
 
+    def _engine(self, engine: str) -> EngineRuntime:
+        try:
+            return self._engine_runtimes[engine]
+        except KeyError as exc:
+            raise ValueError(f"未知引擎: {engine}") from exc
+
+    def _idle_grace_s(self) -> float:
+        return float(self.settings.idle_grace_s)
+
+    def _ready_hold_s(self) -> float:
+        return min(float(DEFAULT_READY_HOLD_S), self._idle_grace_s())
+
     # ---------------------------------------------------------------- gates
     def _raise_if_blocked(self) -> None:
         if not self.settings.enabled:
             raise ServiceDisabledError("控制器未启用")
+        if self._state == "owner_mismatch":
+            raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
         if self._state == "lease_lost":
             raise LeaseLostError("租约已丢失，拒绝新请求")
         if self._state == "error":
             raise ServiceError("控制器处于 error 状态", code="controller_error")
         if self._state in BLOCKED_RELEASE_STATES:
             raise ReleaseInProgressError("正在释放，拒绝新请求")
+
+    def _raise_if_fatal_for_ensure(self) -> None:
+        if not self.settings.enabled:
+            raise ServiceDisabledError("控制器未启用")
+        if self._state == "owner_mismatch":
+            raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
+        if self._state == "lease_lost":
+            raise LeaseLostError("租约已丢失，拒绝新请求")
+        if self._state == "error":
+            raise ServiceError("控制器处于 error 状态", code="controller_error")
 
     def _require_write(self) -> None:
         if not self.settings.enabled:
@@ -312,23 +440,32 @@ class ControllerService:
             raise ValueError("wait_s 必须是正整数")
 
         self._require_write()
-        self._raise_if_blocked()
+        self._raise_if_fatal_for_ensure()
         await self._ensure_startup()
-        self._raise_if_blocked()
+        self._raise_if_fatal_for_ensure()
 
         targets = ENGINE_ORDER if engine == "both" else (engine,)
         self._ensure_waiters += 1
-        # 新等待者进入即打断既有空闲计时，结束后重新计满 5 秒。
-        self._empty_since = None
+        for target in targets:
+            runtime = self._engine(target)
+            runtime.waiters += 1
+            runtime.generation += 1
+            runtime.ready_hold_until = None
+            self._cancel_idle_timer(target)
+        # 新请求在域 release 尚未进入 stopping 时取消 GPU busy 重试。
+        self._cancel_release_retry_for_new_request()
         try:
             deadline = self._now() + timedelta(seconds=wait_s)
             while True:
-                self._raise_if_blocked()
+                self._raise_if_fatal_for_ensure()
+                if self._state in BLOCKED_RELEASE_STATES:
+                    await self._await_active_release()
+                    continue
                 now = self._now()
                 expiry = self._lease_expiry()
                 if expiry is not None and now >= expiry:
                     await self._lose_lease("lease_expired")
-                    self._raise_if_blocked()
+                    self._raise_if_fatal_for_ensure()
                 if self._lease is None:
                     if self._acquire_task is None or self._acquire_task.done():
                         # 上一次共享 acquire 的失败不得永久毒化；下一次 ensure
@@ -339,31 +476,44 @@ class ControllerService:
                     await self._sleep(self._poll_interval_s)
                     continue
                 if self._renew_failed and any(
-                    name not in self._loaded for name in targets
+                    not self._engine(name).loaded for name in targets
                 ):
                     raise ServiceError(
                         "续租失败，拒绝新的引擎加载", code="renew_failed"
                     )
                 break
 
-            self._state = "loading"
-            for target in targets:
-                self._raise_if_blocked()
-                await self._load_engine(target)
+            self._cancel_release_retry()
             if self._state not in (
+                "owner_mismatch",
                 "lease_lost",
                 "error",
                 *BLOCKED_RELEASE_STATES,
             ):
-                self._state = (
-                    "serving"
-                    if self.activity.active_count() > 0
-                    else "ready"
-                )
+                self._state = "loading"
+            for target in targets:
+                self._raise_if_fatal_for_ensure()
+                if self._state in BLOCKED_RELEASE_STATES:
+                    await self._await_active_release()
+                    self._raise_if_fatal_for_ensure()
+                await self._ensure_engine(target)
+            self._refresh_domain_state()
             self._persist_state()
         finally:
             self._ensure_waiters -= 1
-            self._mark_empty_if_idle(self._now())
+            now = self._now()
+            for target in targets:
+                runtime = self._engine(target)
+                runtime.waiters = max(0, runtime.waiters - 1)
+                runtime.last_waiter_left = now
+                if runtime.loaded and runtime.waiters == 0:
+                    runtime.ready_hold_until = now + timedelta(
+                        seconds=self._ready_hold_s()
+                    )
+                self._schedule_idle_timer_if_idle(target, now)
+            self._refresh_domain_state()
+            self._maybe_schedule_domain_release(now)
+            self._persist_state()
         return self.snapshot()
 
     def start_startup(self) -> asyncio.Task:
@@ -380,6 +530,21 @@ class ControllerService:
             return
         # shield：单个 ensure 等待者被取消不得取消共享 startup 任务。
         await asyncio.shield(self.start_startup())
+        if self._startup_done:
+            return
+        if self._state == "owner_mismatch":
+            raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
+        raise StartupIncompleteError("启动对账尚未完成")
+
+    async def _await_active_release(self) -> None:
+        operation = self._active_release
+        if operation is not None and operation.task is not None:
+            try:
+                await asyncio.shield(operation.task)
+            except asyncio.CancelledError:
+                pass
+        else:
+            await self._sleep(self._poll_interval_s)
 
     def _start_acquire(self) -> None:
         if self._acquire_task is not None and not self._acquire_task.done():
@@ -394,6 +559,7 @@ class ControllerService:
         while True:
             if self._state in (
                 "disabled",
+                "owner_mismatch",
                 "lease_lost",
                 "error",
                 *BLOCKED_RELEASE_STATES,
@@ -438,129 +604,411 @@ class ControllerService:
         self._renew_not_before = self._now()
         self._renew_at = self._compute_renew_at(lease)
         self._last_error = None
+        self._lease_lost_retry_at = None
         if self._state in ("idle", "acquiring", "ready"):
             self._state = "acquiring"
         self._persist_state()
 
-    async def _load_engine(self, engine: str) -> None:
-        if engine in self._loaded:
+    async def _ensure_engine(self, engine: str) -> None:
+        runtime = self._engine(engine)
+        while True:
+            stop_task = runtime.stop_task
+            if stop_task is not None and not stop_task.done():
+                try:
+                    await asyncio.shield(stop_task)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - stop 结果由 runtime 记录
+                    pass
+                continue
+            load_task = runtime.load_task
+            if load_task is None or load_task.done():
+                load_task = asyncio.create_task(self._load_engine_task(engine))
+                runtime.load_task = load_task
+                load_task.add_done_callback(
+                    lambda finished, name=engine: self._forget_load_task(
+                        name, finished
+                    )
+                )
+            try:
+                # shield：单个等待者取消不得连带取消共享加载任务。
+                await asyncio.shield(load_task)
+            except asyncio.CancelledError:
+                if load_task in self._release_cancelled_tasks:
+                    raise ReleaseInProgressError("正在释放，等待者被取消") from None
+                raise
+            finally:
+                if load_task.done() and runtime.load_task is load_task:
+                    runtime.load_task = None
             return
-        task = self._load_tasks.get(engine)
-        if task is None:
-            task = asyncio.create_task(self._load_engine_task(engine))
-            self._load_tasks[engine] = task
-            task.add_done_callback(
-                lambda finished, name=engine: self._forget_load_task(name, finished)
-            )
-        try:
-            # shield：单个等待者取消不得连带取消共享加载任务。
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task in self._release_cancelled_tasks:
-                # 仅 release 主动取消的加载任务转换为业务冲突；其他取消保持
-                # asyncio CancelledError 语义。
-                raise ReleaseInProgressError("正在释放，等待者被取消") from None
-            raise
-        finally:
-            if task.done():
-                self._forget_load_task(engine, task)
 
     def _forget_load_task(self, engine: str, task: asyncio.Task) -> None:
-        if self._load_tasks.get(engine) is task:
-            self._load_tasks.pop(engine, None)
+        runtime = self._engine_runtimes.get(engine)
+        if runtime is not None and runtime.load_task is task:
+            runtime.load_task = None
         if not task.cancelled():
             # 取回异常，避免共享任务无等待者时产生
             # “Task exception was never retrieved” 噪声。
             task.exception()
 
-    def _raise_if_load_not_allowed(self) -> None:
-        """engines.start 前的 fail-closed 前置检查。"""
+    def _raise_if_load_not_allowed(self, *, check_renew: bool = True) -> None:
+        """engines.start 前的 fail-closed 前置检查。
+
+        ``check_renew=False`` 只用于对已加载引擎做容器状态/健康对账：续租失败
+        不得阻断健康引擎继续 serving，只阻断新的 start。
+        """
 
         if self._state in BLOCKED_RELEASE_STATES:
             raise ReleaseInProgressError("正在释放，拒绝新的加载")
+        if self._state == "owner_mismatch":
+            raise OwnerMismatchError("5562 owner 不匹配，拒绝新的加载")
         if self._state == "lease_lost":
             raise LeaseLostError("租约已丢失，拒绝新的加载")
         if self._state == "error":
             raise ServiceError("控制器处于 error 状态", code="controller_error")
-        if self._renew_failed:
+        if check_renew and self._renew_failed:
             raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
         if self._lease is None or self._now() >= self._lease_expiry():
             raise ServiceError("租约不可用", code="lease_unavailable")
 
     async def _load_engine_task(self, engine: str) -> None:
-        self._raise_if_load_not_allowed()
-        try:
-            states = await self._read_states()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 无法对账时 fail-closed
-            raise ServiceError("容器状态对账失败", code="reconcile_failed") from exc
-
-        if _engine_has_running(states, engine, self._containers):
+        runtime = self._engine(engine)
+        async with runtime.lock:
+            self._raise_if_load_not_allowed(check_renew=False)
             try:
-                healthy = await self._engines.health(engine)
+                states = await self._read_states()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                raise ServiceError("引擎健康检查失败", code="engine_load_failed") from exc
-            if healthy:
-                self._raise_if_load_not_allowed()
-                self._loaded.add(engine)
-                return
-
-        self._raise_if_load_not_allowed()
-        if self._renew_failed:
-            raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
-
-        self._state = "loading"
-        try:
-            started = await self._engines.start(engine)
-        except asyncio.CancelledError:
-            raise
-        except EngineStartTimeout as exc:
-            self._state = "error"
-            self._last_error = "engine_load_timeout"
-            raise EngineLoadTimeoutError("引擎加载超时") from exc
-        except Exception as exc:  # noqa: BLE001 - 启动失败保留租约
-            self._state = "error"
-            self._last_error = "engine_load_failed"
-            raise ServiceError("引擎启动失败", code="engine_load_failed") from exc
-        if started is False:
-            self._state = "error"
-            self._last_error = "engine_load_failed"
-            raise ServiceError("引擎未就绪", code="engine_load_failed")
-        try:
-            # 长启动期间 lease 可能已丢失/到期或进入释放，必须在加入 loaded
-            # 前再次校验并停止刚启动的引擎。
-            self._raise_if_load_not_allowed()
-        except Exception:
-            stop_failed = False
-            try:
-                await self._engines.stop(engine)
-            except Exception:  # noqa: BLE001 - 保留残留清理任务
-                stop_failed = True
-            if stop_failed:
-                self._state = "error"
-                self._last_error = "engine_started_without_lease"
-                self._mark_cleanup_pending(
-                    "load", "engine_started_without_lease"
+            except Exception as exc:  # noqa: BLE001 - 无法对账时 fail-closed
+                self._set_engine_error(
+                    engine, "reconcile_failed", state="error"
                 )
-            elif self._state not in (
-                "lease_lost",
-                "error",
-                *BLOCKED_RELEASE_STATES,
-            ):
-                self._state = "error"
-                self._last_error = "engine_started_without_lease"
-            self._persist_state()
-            raise
-        self._loaded.add(engine)
+                raise ServiceError(
+                    "容器状态对账失败", code="reconcile_failed"
+                ) from exc
+
+            if _engine_has_running(states, engine, self._containers):
+                healthy = False
+                try:
+                    healthy = await self._engines.health(engine)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 健康不可用不得当 ready
+                    healthy = False
+                if healthy:
+                    self._raise_if_load_not_allowed(check_renew=False)
+                    self._set_engine_ready(engine)
+                    self._arm_ready_hold(engine)
+                    return
+                # running 但不健康：先清理陈旧容器再走 start，避免假 ready。
+                try:
+                    await self._engines.stop(engine)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 记录后仍尝试启动
+                    runtime.loaded = False
+                    self._set_engine_error(
+                        engine, "stop_failed", state="degraded"
+                    )
+                    self._schedule_stop_retry(engine)
+                    raise ServiceError(
+                        "无法清理不健康引擎", code="stop_failed"
+                    ) from None
+
+            # stale loaded：容器未运行或健康失败，不得沿用旧 loaded。
+            runtime.loaded = False
+            runtime.state = "idle"
+            self._raise_if_load_not_allowed()
+            if self._renew_failed:
+                raise ServiceError(
+                    "续租失败，拒绝新的引擎加载", code="renew_failed"
+                )
+
+            runtime.state = "loading"
+            try:
+                started = await self._engines.start(engine)
+            except asyncio.CancelledError:
+                raise
+            except EngineStartTimeout as exc:
+                self._set_engine_error(
+                    engine, "engine_load_timeout", state="error"
+                )
+                raise EngineLoadTimeoutError("引擎加载超时") from exc
+            except Exception as exc:  # noqa: BLE001 - 启动失败保留租约
+                self._set_engine_error(
+                    engine, "engine_load_failed", state="error"
+                )
+                raise ServiceError(
+                    "引擎启动失败", code="engine_load_failed"
+                ) from exc
+            if started is False:
+                self._set_engine_error(
+                    engine, "engine_load_failed", state="error"
+                )
+                raise ServiceError("引擎未就绪", code="engine_load_failed")
+            try:
+                # 长启动期间 lease 可能已丢失/到期或进入释放，必须在加入
+                # loaded 前再次校验并停止刚启动的引擎。
+                self._raise_if_load_not_allowed()
+            except Exception:
+                stop_failed = False
+                try:
+                    await self._engines.stop(engine)
+                except Exception:  # noqa: BLE001 - 保留残留清理任务
+                    stop_failed = True
+                runtime.loaded = False
+                self._set_engine_error(
+                    engine, "engine_started_without_lease", state="error"
+                )
+                if stop_failed:
+                    self._schedule_stop_retry(engine)
+                self._persist_state()
+                raise
+            self._set_engine_ready(engine)
+            self._arm_ready_hold(engine)
+
+    def _set_engine_ready(self, engine: str) -> None:
+        runtime = self._engine(engine)
+        now = self._now()
+        runtime.loaded = True
+        runtime.state = "ready"
+        runtime.last_error = None
+        runtime.stop_retry_at = None
+        runtime.stop_backoff_s = self._stop_retry_base_s
+        runtime.load_done = now
+
+    def _set_engine_error(
+        self, engine: str, code: str, *, state: str = "error"
+    ) -> None:
+        runtime = self._engine(engine)
+        runtime.loaded = False
+        runtime.state = state
+        runtime.last_error = code
+        runtime.ready_hold_until = None
+        runtime.idle_deadline = None
+        self._cancel_idle_timer(engine)
 
     async def _read_states(self) -> dict[str, str]:
         states = await self._agent.container_states()
         if not isinstance(states, dict):
             raise ServiceError("docker.ps 状态不是映射", code="reconcile_failed")
         return states
+
+    # ------------------------------------------------------------- idle timer
+    def _idle_baseline(self, engine: str) -> datetime | None:
+        runtime = self._engine(engine)
+        candidates = [
+            runtime.last_activity,
+            runtime.last_waiter_left,
+            runtime.load_done,
+            self._recovery_until,
+            runtime.warmup_until,
+        ]
+        present = [value for value in candidates if value is not None]
+        if not present:
+            return None
+        return max(present)
+
+    def _compute_idle_deadline(self, engine: str, now: datetime) -> datetime:
+        baseline = self._idle_baseline(engine)
+        if baseline is None:
+            baseline = now
+        return baseline + timedelta(seconds=self._idle_grace_s())
+
+    def _idle_timer_allowed(self, engine: str) -> bool:
+        runtime = self._engine(engine)
+        if not self.settings.enabled or not self.settings.write_operations_available:
+            return False
+        if not runtime.loaded or runtime.stop_pending:
+            return False
+        if runtime.waiters > 0 or self.activity.active_count(engine) > 0:
+            return False
+        if self._active_release is not None:
+            return False
+        if self._state in (
+            "owner_mismatch",
+            "lease_lost",
+            "error",
+            *BLOCKED_RELEASE_STATES,
+        ):
+            return False
+        if self._lease is None:
+            return False
+        # recovery_until 已经作为 idle baseline 的一部分参与 deadline 计算，
+        # 不能在宽限期内拒绝调度 timer，否则宽限结束后无人唤醒。
+        return True
+
+    def _cancel_idle_timer(self, engine: str) -> None:
+        runtime = self._engine(engine)
+        timer = runtime.idle_timer
+        if timer is not None and not timer.done():
+            timer.cancel()
+        runtime.idle_timer = None
+        runtime.idle_deadline = None
+
+    def _schedule_idle_timer_if_idle(
+        self, engine: str, now: datetime
+    ) -> None:
+        runtime = self._engine(engine)
+        if not self._idle_timer_allowed(engine):
+            self._cancel_idle_timer(engine)
+            return
+        deadline = self._compute_idle_deadline(engine, now)
+        runtime.idle_deadline = deadline
+        current = runtime.idle_timer
+        if current is not None and not current.done():
+            current.cancel()
+        runtime.generation += 1
+        generation = runtime.generation
+        try:
+            runtime.idle_timer = asyncio.create_task(
+                self._idle_timer_loop(engine, generation, deadline)
+            )
+        except RuntimeError:  # 不在事件循环内（例如同步调用点）
+            runtime.idle_timer = None
+
+    async def _idle_timer_loop(
+        self, engine: str, generation: int, deadline: datetime
+    ) -> None:
+        runtime = self._engine(engine)
+        current = asyncio.current_task()
+        try:
+            while True:
+                if runtime.generation != generation:
+                    return
+                now = self._now()
+                if now >= deadline:
+                    self._begin_engine_stop(
+                        engine, generation, force=False, reason="idle"
+                    )
+                    return
+                await self._timer_sleep((deadline - now).total_seconds())
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if runtime.idle_timer is current:
+                runtime.idle_timer = None
+
+    def _arm_ready_hold(self, engine: str) -> None:
+        runtime = self._engine(engine)
+        now = self._now()
+        runtime.ready_hold_until = now + timedelta(
+            seconds=self._ready_hold_s()
+        )
+        self._schedule_idle_timer_if_idle(engine, now)
+
+    # ----------------------------------------------------------- engine stop
+    def _begin_engine_stop(
+        self,
+        engine: str,
+        generation: int | None,
+        *,
+        force: bool,
+        reason: str,
+    ) -> asyncio.Task:
+        runtime = self._engine(engine)
+        existing = runtime.stop_task
+        if existing is not None and not existing.done():
+            return existing
+        runtime.stop_pending = True
+        runtime.state = "stopping"
+        runtime.idle_deadline = None
+        task = asyncio.create_task(
+            self._stop_engine_task(engine, generation, force=force, reason=reason)
+        )
+        runtime.stop_task = task
+        task.add_done_callback(
+            lambda finished, name=engine: self._on_stop_done(name, finished)
+        )
+        return task
+
+    def _on_stop_done(self, engine: str, task: asyncio.Task) -> None:
+        runtime = self._engine_runtimes.get(engine)
+        if runtime is not None and runtime.stop_task is task:
+            runtime.stop_task = None
+            runtime.stop_pending = False
+        if not task.cancelled():
+            task.exception()
+
+    async def _stop_engine_task(
+        self,
+        engine: str,
+        generation: int | None,
+        *,
+        force: bool,
+        reason: str,
+    ) -> bool:
+        runtime = self._engine(engine)
+        current = asyncio.current_task()
+        try:
+            async with runtime.lock:
+                if not force:
+                    if generation is not None and runtime.generation != generation:
+                        runtime.state = "ready" if runtime.loaded else "idle"
+                        return False
+                    if runtime.waiters > 0 or self.activity.active_count(engine) > 0:
+                        runtime.state = "ready" if runtime.loaded else "idle"
+                        return False
+                self._cancel_idle_timer(engine)
+                runtime.idle_deadline = None
+                runtime.state = "stopping"
+                try:
+                    await self._engines.stop(engine)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 引擎级故障隔离
+                    runtime.loaded = False
+                    runtime.state = "degraded"
+                    runtime.last_error = "stop_failed"
+                    self._schedule_stop_retry(engine)
+                    return False
+                runtime.loaded = False
+                runtime.state = "idle"
+                runtime.last_error = None
+                runtime.stop_retry_at = None
+                runtime.stop_backoff_s = self._stop_retry_base_s
+                runtime.ready_hold_until = None
+                runtime.warmup_until = None
+                return True
+        finally:
+            runtime.stop_pending = False
+            if runtime.stop_task is current:
+                runtime.stop_task = None
+            self._refresh_domain_state()
+            self._maybe_schedule_domain_release(self._now())
+            self._persist_state()
+
+    async def _stop_engine_now(
+        self, engine: str, *, force: bool, reason: str
+    ) -> bool:
+        runtime = self._engine(engine)
+        while True:
+            existing = runtime.stop_task
+            if existing is not None and not existing.done():
+                try:
+                    await asyncio.shield(existing)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+                if not force:
+                    return not runtime.loaded
+                continue
+            task = self._begin_engine_stop(
+                engine,
+                runtime.generation,
+                force=force,
+                reason=reason,
+            )
+            return bool(await asyncio.shield(task))
+
+    def _schedule_stop_retry(self, engine: str) -> None:
+        runtime = self._engine(engine)
+        delay = runtime.stop_backoff_s
+        runtime.stop_retry_at = self._now() + timedelta(seconds=delay)
+        runtime.stop_backoff_s = min(
+            runtime.stop_backoff_s * 2, self._stop_retry_max_s
+        )
 
     # ----------------------------------------------------------------- touch
     def touch(self, engine: str, request_id: str, phase: str) -> dict:
@@ -571,8 +1019,18 @@ class ControllerService:
             raise ValueError("request_id 必须是 1..128 个安全字符")
         if phase not in ALLOWED_PHASES:
             raise ValueError(f"未知活动阶段: {phase}")
+
+        runtime = self._engine(engine)
+        if phase in ("start", "heartbeat"):
+            if self._state == "owner_mismatch":
+                raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
+            if self._state in ("lease_lost", "error", "disabled"):
+                self._raise_if_blocked()
+            if not runtime.loaded or runtime.stop_pending:
+                raise EngineNotLoadedError("引擎未加载或正在停止，请重新 ensure")
         if phase == "start":
-            # 释放/丢失/error 下禁止新 start；heartbeat/end 仍允许完成 drain。
+            # 新 start 在 draining/stopping/releasing 下拒绝；已有请求的
+            # heartbeat 仍允许完成 drain，但不能在已停止引擎上静默登记。
             self._raise_if_blocked()
 
         key = (engine, request_id)
@@ -584,16 +1042,26 @@ class ControllerService:
         if phase == "start":
             self.activity.start(engine, request_id, now)
             self._tracked_activity[key] = now
-            self._empty_since = None
+            runtime.last_activity = now
+            runtime.ready_hold_until = None
+            runtime.generation += 1
+            self._cancel_idle_timer(engine)
+            self._cancel_release_retry_for_new_request()
         elif phase == "heartbeat":
             self.activity.heartbeat(engine, request_id, now)
             self._tracked_activity[key] = now
-            self._empty_since = None
+            runtime.last_activity = now
+            runtime.generation += 1
+            self._cancel_idle_timer(engine)
+            self._cancel_release_retry_for_new_request()
         else:
-            self.activity.end(engine, request_id, now)
+            removed = self.activity.end(engine, request_id, now)
             self._tracked_activity.pop(key, None)
-            self._mark_empty_if_idle(now)
+            if removed:
+                runtime.last_activity = now
+                self._schedule_idle_timer_if_idle(engine, now)
         self._refresh_activity_state()
+        self._persist_state()
         return {
             "engine": engine,
             "phase": phase,
@@ -602,22 +1070,35 @@ class ControllerService:
         }
 
     def _refresh_activity_state(self) -> None:
-        if self._lease is None or self._state not in ("ready", "serving"):
-            return
-        self._state = "serving" if self.activity.active_count() > 0 else "ready"
+        self._refresh_domain_state()
 
-    def _mark_empty_if_idle(self, now: datetime) -> None:
-        """在活动/等待者真正结束的时刻开始计算 5 秒空闲宽限。"""
-
-        if self._lease is None or self._empty_since is not None:
+    def _refresh_domain_state(self) -> None:
+        if not self.settings.enabled:
+            self._state = "disabled"
             return
-        if self._ensure_waiters > 0 or self.activity.active_count() > 0:
+        if self._state in (
+            "owner_mismatch",
+            "lease_lost",
+            "error",
+            *BLOCKED_RELEASE_STATES,
+        ):
             return
-        if self._warmup_pins or self._active_release is not None:
+        if self._lease is None:
+            if self._acquire_task is not None and not self._acquire_task.done():
+                self._state = "acquiring"
+            else:
+                self._state = "idle"
             return
-        if self._recovery_until is not None and now < self._recovery_until:
+        if any(
+            runtime.load_task is not None and not runtime.load_task.done()
+            for runtime in self._engine_runtimes.values()
+        ):
+            self._state = "loading"
             return
-        self._empty_since = now
+        if self.activity.active_count() > 0:
+            self._state = "serving"
+            return
+        self._state = "ready"
 
     # ---------------------------------------------------------------- warmup
     async def warmup(self, engine: str) -> dict:
@@ -628,24 +1109,30 @@ class ControllerService:
             f"warmup-{uuid.uuid4().hex}",
             self.settings.lease_wait_total_s,
         )
-        if self.settings.warmup_hold_s > 0:
-            self._warmup_pins[engine] = self._now() + timedelta(
+        runtime = self._engine(engine)
+        if self.settings.warmup_hold_s > 0 and runtime.loaded:
+            runtime.warmup_until = self._now() + timedelta(
                 seconds=self.settings.warmup_hold_s
             )
-            self._empty_since = None
+            runtime.generation += 1
+            self._schedule_idle_timer_if_idle(engine, self._now())
             self._persist_state()
         return self.snapshot()
 
     # --------------------------------------------------------------- release
     def request_release(self, force: bool = False) -> str:
         self._require_write()
+        if self._state == "owner_mismatch":
+            raise OwnerMismatchError("5562 owner 不匹配，拒绝 release")
         if self.settings.takeover and not self._startup_done:
             raise ServiceError(
                 "启动对账尚未完成", code="startup_required"
             )
         if self._active_release is not None or self._state in BLOCKED_RELEASE_STATES:
             raise ReleaseConflictError("释放已在进行中")
-        if self._lease is None and not self._loaded:
+        if self._lease is None and not any(
+            runtime.loaded for runtime in self._engine_runtimes.values()
+        ):
             raise ReleaseConflictError("当前没有可释放的租约或引擎")
         if not force and (
             self.activity.active_count() > 0 or self._ensure_waiters > 0
@@ -656,6 +1143,8 @@ class ControllerService:
         return operation.operation_id
 
     def _begin_release(self, force: bool) -> Operation:
+        if self._closing:
+            raise ReleaseConflictError("控制器正在关闭")
         if self._active_release is not None:
             raise ReleaseConflictError("释放已在进行中")
         # 释放阶段持恢复锁，watchdog 在控制器停止/释放期间不得并行处置。
@@ -675,8 +1164,11 @@ class ControllerService:
             self._last_operation = operation
             self._active_release = operation
             self._state = "draining"
-            self._warmup_pins.clear()
-            self._empty_since = None
+            self._release_retry_at = None
+            self._cancel_release_retry()
+            for engine in self._engine_runtimes:
+                self._cancel_idle_timer(engine)
+                self._engine(engine).warmup_until = None
             if force:
                 # force 必须在返回 operation id 前立即取消活动与等待者。
                 self._cancel_waiters_and_activity()
@@ -705,36 +1197,77 @@ class ControllerService:
                     await self._sleep(self._drain_poll_interval_s)
 
             self._state = "stopping"
-            states = await self._read_states()
+            for engine in self._engine_runtimes:
+                self._cancel_idle_timer(engine)
+            # 等待已派发的引擎 stop 任务，避免 release 与最后的 stop 竞争。
+            for runtime in self._engine_runtimes.values():
+                task = runtime.stop_task
+                if task is not None and not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 结果由 runtime 记录
+                        pass
+            try:
+                states = await self._read_states()
+            except Exception as exc:  # noqa: BLE001 - 无法对账不得 release
+                self._mark_cleanup_pending("release", "reconcile_failed")
+                self._release_failed(
+                    operation, "reconcile_failed", schedule_retry=True
+                )
+                raise ServiceError(
+                    "容器状态对账失败", code="reconcile_failed"
+                ) from exc
+
             failures: dict[str, Exception] = {}
             for engine in reversed(ENGINE_ORDER):
-                if _engine_has_running(states, engine, self._containers):
-                    try:
-                        await self._engines.stop(engine)
-                    except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
-                        failures[engine] = exc
-                        continue
-                self._loaded.discard(engine)
+                runtime = self._engine(engine)
+                if runtime.loaded or _engine_has_running(
+                    states, engine, self._containers
+                ):
+                    stopped = await self._stop_engine_now(
+                        engine, force=True, reason="release"
+                    )
+                    if not stopped:
+                        failures[engine] = ServiceError(
+                            "引擎停止失败", code="stop_failed"
+                        )
             if failures:
                 self._mark_cleanup_pending("release", "stop_failed")
-                names = ", ".join(sorted(failures))
-                raise ServiceError(
-                    f"引擎停止失败: {names}", code="stop_failed"
+                self._release_failed(
+                    operation, "stop_failed", schedule_retry=True
                 )
-            self._clear_cleanup()
+                raise ServiceError("引擎停止失败", code="stop_failed")
 
+            self._clear_cleanup()
             self._state = "releasing"
-            gpu_free = await self._engines.gpu_free_ok()
+            try:
+                gpu_free = await self._engines.gpu_free_ok()
+            except Exception as exc:  # noqa: BLE001 - GPU 状态不可用不得 release
+                self._last_gpu_free = None
+                self._release_failed(
+                    operation, "gpu_busy", schedule_retry=True
+                )
+                raise ServiceError("整卡 GPU 状态不可用", code="gpu_busy") from exc
             self._last_gpu_free = bool(gpu_free)
             if not gpu_free:
+                self._release_failed(
+                    operation, "gpu_busy", schedule_retry=True
+                )
                 raise ServiceError("整卡 GPU 未达标", code="gpu_busy")
+            if self._state == "owner_mismatch":
+                # owner 失配时绝不 release（避免与旧网关双管理）。
+                raise ServiceError(
+                    "5562 owner 不匹配，拒绝 release", code="owner_mismatch"
+                )
 
             if self._lease is not None:
                 await self._lease_client.release(self._lease)
                 self._lease = None
             self._clear_activity()
             self._state = "idle"
-            self._empty_since = None
+            self._release_backoff_s = self._release_retry_base_s
             operation.status = "succeeded"
             operation.finished_at = self._now().isoformat()
         except asyncio.CancelledError:
@@ -742,21 +1275,47 @@ class ControllerService:
             operation.error = "cancelled"
             operation.finished_at = self._now().isoformat()
             raise
-        except Exception as exc:  # noqa: BLE001 - 保留租约并进入 error
+        except Exception as exc:  # noqa: BLE001 - 保留租约，不写域 error
             error_code = self._stable_release_error_code(exc)
-            if error_code in ("stop_failed", "reconcile_failed"):
-                self._mark_cleanup_pending("release", error_code)
-            self._state = "error"
+            # 稳定错误码写域级观测字段，但不把域 state 置为 error；引擎故障
+            # 只反映在各自 EngineRuntime.last_error。
             self._last_error = error_code
             operation.status = "failed"
             operation.error = error_code
             operation.finished_at = self._now().isoformat()
+            if self._release_retry_at is None:
+                # 任一失败都按退避重查；新 ensure/touch 会在未 stopping 时
+                # 取消该重试并复用租约。
+                self._schedule_release_retry()
+            if self._state in BLOCKED_RELEASE_STATES or self._state not in (
+                "error",
+                "lease_lost",
+                "owner_mismatch",
+            ):
+                self._state = (
+                    "ready"
+                    if any(
+                        runtime.loaded
+                        for runtime in self._engine_runtimes.values()
+                    )
+                    else "idle"
+                )
         finally:
             try:
                 self._active_release = None
                 self._persist_state()
             finally:
                 self._recovery_guard.release()
+                self._maybe_schedule_domain_release(self._now())
+
+    def _release_failed(
+        self, operation: Operation, code: str, *, schedule_retry: bool
+    ) -> None:
+        operation.status = "failed"
+        operation.error = code
+        operation.finished_at = self._now().isoformat()
+        if schedule_retry:
+            self._schedule_release_retry()
 
     @staticmethod
     def _stable_release_error_code(exc: Exception) -> str:
@@ -764,6 +1323,116 @@ class ControllerService:
         if isinstance(code, str) and code in SAFE_OPERATION_ERROR_CODES:
             return code
         return "release_failed"
+
+    def _schedule_release_retry(self) -> None:
+        now = self._now()
+        if self._release_retry_at is None:
+            self._release_retry_at = now + timedelta(
+                seconds=self._release_backoff_s
+            )
+            self._release_backoff_s = min(
+                self._release_backoff_s * 2, self._release_retry_max_s
+            )
+        if self._release_retry_task is not None and not self._release_retry_task.done():
+            return
+        try:
+            self._release_retry_task = asyncio.create_task(
+                self._release_retry_loop()
+            )
+        except RuntimeError:
+            self._release_retry_task = None
+
+    async def _release_retry_loop(self) -> None:
+        current = asyncio.current_task()
+        try:
+            while True:
+                retry_at = self._release_retry_at
+                if retry_at is None:
+                    return
+                now = self._now()
+                if now < retry_at:
+                    await self._timer_sleep((retry_at - now).total_seconds())
+                    continue
+                if self._state in BLOCKED_RELEASE_STATES:
+                    return
+                if (
+                    self._ensure_waiters > 0
+                    or self.activity.active_count() > 0
+                ):
+                    self._release_retry_at = None
+                    return
+                self._release_retry_at = None
+                if self._can_attempt_domain_release(now):
+                    try:
+                        self._begin_release(force=False)
+                    except ReleaseConflictError:
+                        pass
+                return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._release_retry_task is current:
+                self._release_retry_task = None
+
+    def _cancel_release_retry(self) -> None:
+        task = self._release_retry_task
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+        self._release_retry_task = None
+        self._release_retry_at = None
+        self._release_backoff_s = self._release_retry_base_s
+
+    def _cancel_release_retry_for_new_request(self) -> None:
+        if self._state in BLOCKED_RELEASE_STATES:
+            return
+        self._cancel_release_retry()
+
+    def _can_attempt_domain_release(self, now: datetime) -> bool:
+        if self._lease is None:
+            return False
+        if self._state not in IDLE_RELEASABLE_STATES:
+            return False
+        if self._ensure_waiters > 0 or self.activity.active_count() > 0:
+            return False
+        if any(
+            runtime.warmup_until is not None and now < runtime.warmup_until
+            for runtime in self._engine_runtimes.values()
+        ):
+            return False
+        if self._active_release is not None:
+            return False
+        for runtime in self._engine_runtimes.values():
+            if runtime.loaded or runtime.stop_pending:
+                return False
+            if runtime.stop_retry_at is not None:
+                # stop 失败的退避期内不得立即重启全域回收，避免绕过退避。
+                return False
+            if runtime.load_task is not None and not runtime.load_task.done():
+                return False
+            if runtime.stop_task is not None and not runtime.stop_task.done():
+                return False
+        if self._recovery_until is not None and now < self._recovery_until:
+            return False
+        if self._release_retry_at is not None and now < self._release_retry_at:
+            return False
+        return True
+
+    def _maybe_schedule_domain_release(self, now: datetime) -> None:
+        if not self.settings.enabled or self._closing:
+            return
+        if not self._can_attempt_domain_release(now):
+            return
+        if self._release_retry_at is not None:
+            self._release_retry_at = None
+        try:
+            self._begin_release(force=False)
+        except ReleaseConflictError:
+            pass
 
     def _mark_cleanup_pending(self, origin: str, code: str) -> None:
         self._cleanup_pending = True
@@ -780,10 +1449,24 @@ class ControllerService:
         for engine, request_id in list(self._tracked_activity):
             self.activity.end(engine, request_id, now)
         self._tracked_activity.clear()
-        for task in list(self._load_tasks.values()):
+        for engine in self._engine_runtimes:
+            self._cancel_idle_timer(engine)
+        for runtime in self._engine_runtimes.values():
+            task = runtime.load_task
+            if task is not None and not task.done():
+                self._release_cancelled_tasks.add(task)
+                task.cancel()
+        for task in list(self._load_tasks_snapshot()):
             if not task.done():
                 self._release_cancelled_tasks.add(task)
                 task.cancel()
+
+    def _load_tasks_snapshot(self) -> list[asyncio.Task]:
+        return [
+            runtime.load_task
+            for runtime in self._engine_runtimes.values()
+            if runtime.load_task is not None
+        ]
 
     def _clear_activity(self) -> None:
         now = self._now()
@@ -798,7 +1481,9 @@ class ControllerService:
         if self._active_release is not None and self._active_release.task is not None:
             await asyncio.shield(self._active_release.task)
             return self.snapshot()
-        if self._lease is None and not self._loaded:
+        if self._lease is None and not any(
+            runtime.loaded for runtime in self._engine_runtimes.values()
+        ):
             self._state = "idle"
             return self.snapshot()
         if not self.settings.write_operations_available:
@@ -823,13 +1508,9 @@ class ControllerService:
                 "expires_at": self._lease.expires_at,
             }
         engines: dict[str, dict] = {}
-        for engine in ENGINE_ORDER:
-            pin = self._warmup_pins.get(engine)
-            engines[engine] = {
-                "loaded": engine in self._loaded,
-                "inflight": self.activity.active_count(engine),
-                "warmup_until": _iso(pin),
-            }
+        for engine, runtime in self._engine_runtimes.items():
+            runtime.inflight = self.activity.active_count(engine)
+            engines[engine] = runtime.summary(detailed=True)
         return {
             "state": self._state,
             "enabled": self.settings.enabled,
@@ -851,6 +1532,31 @@ class ControllerService:
             ),
             "recovery_until": _iso(self._recovery_until),
             "last_error": self._last_error,
+            "gpu_free": self._last_gpu_free,
+            "release_retry_at": _iso(self._release_retry_at),
+            "startup_retry_at": _iso(self._startup_retry_at),
+        }
+
+    def health_snapshot(self) -> dict:
+        """免鉴权健康快照：不含 lease 身份、operation 与详细错误。"""
+
+        engines = {
+            engine: runtime.summary(detailed=False)
+            for engine, runtime in self._engine_runtimes.items()
+        }
+        return {
+            "state": self._state,
+            "enabled": self.settings.enabled,
+            "dry_run": self.settings.dry_run,
+            "takeover": self.settings.takeover,
+            "write_operations_available": self.settings.write_operations_available,
+            "lease_held": self._lease is not None,
+            "engines": engines,
+            "inflight": {
+                "total": self.activity.active_count(),
+                "vl": self.activity.active_count("vl"),
+                "v6": self.activity.active_count("v6"),
+            },
             "gpu_free": self._last_gpu_free,
         }
 
@@ -876,15 +1582,29 @@ class ControllerService:
             self._state = "disabled"
             return self.snapshot()
 
-        if self._state == "error" and self._cleanup_pending:
+        if not self._startup_done:
+            if self._startup_retry_at is not None and now >= self._startup_retry_at:
+                self._startup_retry_at = None
+                try:
+                    await asyncio.shield(self.start_startup())
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError:
+                    # 重试仍失败：状态机已记录 owner_mismatch/startup retry，
+                    # tick 循环继续，不得让异常终止后台 tick。
+                    pass
+
+        if (
+            self._cleanup_pending
+            and self._state in ("error", "lease_lost")
+        ):
             await self._retry_error_cleanup()
 
         if self._lease is not None:
             expiry = self._lease_expiry()
             if expiry is not None and now >= expiry:
                 await self._lose_lease("lease_expired")
-                return self.snapshot()
-            if (
+            elif (
                 self._renew_at is not None
                 and now >= self._renew_at
                 and (
@@ -896,6 +1616,8 @@ class ControllerService:
                 if self._state in ("lease_lost", "error"):
                     return self.snapshot()
 
+        await self._maybe_owner_recheck(now)
+
         self.activity.expire_stale(now)
         stale_s = self.activity.stale_s
         for key in [
@@ -904,35 +1626,122 @@ class ControllerService:
             if (now - last_seen).total_seconds() >= stale_s
         ]:
             self._tracked_activity.pop(key, None)
-        for engine in list(self._warmup_pins):
-            if now >= self._warmup_pins[engine]:
-                del self._warmup_pins[engine]
+        for engine, runtime in self._engine_runtimes.items():
+            # warmup_until 是 idle baseline 的一部分：到期后 deadline 仍应保持
+            # 为 warmup_until + 5 秒，不能在这里清掉并让 baseline 回退到
+            # load_done 造成提前回收。stop 成功时才清除。
+            runtime.inflight = self.activity.active_count(engine)
 
-        if self._lease is not None and self._state in ("ready", "serving"):
-            self._state = (
-                "serving" if self.activity.active_count() > 0 else "ready"
+        if self._state == "lease_lost" and self._lease is None:
+            if (
+                not self._cleanup_pending
+                and self._lease_lost_retry_at is not None
+                and now >= self._lease_lost_retry_at
+            ):
+                await self._retry_lease_lost_gpu(now)
+
+        if self._state not in (
+            "owner_mismatch",
+            "lease_lost",
+            *BLOCKED_RELEASE_STATES,
+        ):
+            await self._sweep_engine_deadlines(now)
+            await self._retry_engine_stops(now)
+
+        self._refresh_domain_state()
+        self._maybe_schedule_domain_release(now)
+        return self.snapshot()
+
+    async def _sweep_engine_deadlines(self, now: datetime) -> None:
+        if self._state in (
+            "owner_mismatch",
+            "lease_lost",
+            "error",
+            *BLOCKED_RELEASE_STATES,
+        ):
+            return
+        for engine, runtime in self._engine_runtimes.items():
+            if runtime.stop_pending or not runtime.loaded:
+                continue
+            if runtime.waiters > 0 or self.activity.active_count(engine) > 0:
+                continue
+            if not self._idle_timer_allowed(engine):
+                continue
+            deadline = runtime.idle_deadline or self._compute_idle_deadline(
+                engine, now
+            )
+            runtime.idle_deadline = deadline
+            if now < deadline:
+                self._schedule_idle_timer_if_idle(engine, now)
+                continue
+            runtime.generation += 1
+            task = self._begin_engine_stop(
+                engine,
+                runtime.generation,
+                force=False,
+                reason="idle_sweep",
+            )
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - stop 结果在 runtime 中
+                pass
+
+    async def _retry_engine_stops(self, now: datetime) -> None:
+        for engine, runtime in list(self._engine_runtimes.items()):
+            retry_at = runtime.stop_retry_at
+            if retry_at is None or now < retry_at:
+                continue
+            if runtime.loaded:
+                runtime.stop_retry_at = None
+                continue
+            runtime.stop_retry_at = None
+            await self._stop_engine_now(
+                engine, force=True, reason="stop_retry"
             )
 
-        if self._can_idle_release(now):
-            if self._empty_since is None:
-                self._empty_since = now
-            elif (
-                (now - self._empty_since).total_seconds()
-                >= self.settings.idle_grace_s
-            ):
-                try:
-                    self._begin_release(force=False)
-                except ReleaseConflictError:
-                    pass
-        else:
-            self._empty_since = None
-        return self.snapshot()
+    async def _maybe_owner_recheck(self, now: datetime) -> None:
+        if not self.settings.takeover or not self.settings.write_operations_available:
+            return
+        if not self._startup_done:
+            return
+        if self._state in ("error", "lease_lost", *BLOCKED_RELEASE_STATES):
+            return
+        if self._owner_recheck_at is not None and now < self._owner_recheck_at:
+            return
+        self._owner_recheck_at = now + timedelta(seconds=self._owner_recheck_s)
+        if self._takeover_probe is None:
+            return
+        try:
+            health = await self._takeover_probe()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 周期探针瞬时失败不改变状态
+            self._last_error = "owner_probe_failed"
+            return
+        if not isinstance(health, dict):
+            self._last_error = "owner_probe_failed"
+            return
+        try:
+            self._validate_owner_fields(health)
+        except _OwnerFieldsMismatch:
+            self._state = "owner_mismatch"
+            self._last_error = "owner_mismatch"
+            for engine in self._engine_runtimes:
+                self._cancel_idle_timer(engine)
+            self._persist_state()
+            return
+        if self._state == "owner_mismatch":
+            self._last_error = None
+            self._refresh_domain_state()
 
     async def _retry_error_cleanup(self) -> None:
         """error 下 stop 失败后，每个 tick 继续尝试清理受管引擎。
 
         保留清理来源与原始稳定错误码：只有真正租约丢失（origin=lease_lost）
-        且清理完成才进入 lease_lost；release/startup 清理成功仍保持 error。
+        且清理与 GPU 校验完成才允许回到 idle；release/startup 清理成功仍保持
+        error。
         """
 
         if not self.settings.write_operations_available:
@@ -950,15 +1759,17 @@ class ControllerService:
             return
         failures: dict[str, Exception] = {}
         for engine in reversed(ENGINE_ORDER):
-            if engine in self._loaded or _engine_has_running(
+            runtime = self._engine(engine)
+            if runtime.loaded or _engine_has_running(
                 states, engine, self._containers
             ):
-                try:
-                    await self._engines.stop(engine)
-                except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
-                    failures[engine] = exc
-                    continue
-                self._loaded.discard(engine)
+                stopped = await self._stop_engine_now(
+                    engine, force=True, reason="cleanup_retry"
+                )
+                if not stopped:
+                    failures[engine] = ServiceError(
+                        "stop failed", code="stop_failed"
+                    )
         if failures:
             if origin == "lease_lost":
                 self._last_error = "lease_lost_stop_failed"
@@ -969,31 +1780,53 @@ class ControllerService:
 
         self._clear_cleanup()
         if origin == "lease_lost" and self._lease is None:
-            self._state = "lease_lost"
-            self._last_error = "lease_lost"
+            await self._finalize_lease_lost_cleanup()
         else:
             self._state = "error"
             self._last_error = code
         self._persist_state()
 
+    async def _finalize_lease_lost_cleanup(self) -> None:
+        now = self._now()
+        for runtime in self._engine_runtimes.values():
+            runtime.loaded = False
+            if runtime.state in ("ready", "serving", "stopping"):
+                runtime.state = "idle"
+        try:
+            gpu_free = await self._engines.gpu_free_ok()
+        except Exception:  # noqa: BLE001 - GPU 不可用不得当空闲
+            self._state = "lease_lost"
+            self._last_error = "lease_lost_gpu_check_failed"
+            self._lease_lost_retry_at = now + timedelta(
+                seconds=self._lease_lost_backoff_s
+            )
+            self._lease_lost_backoff_s = min(
+                self._lease_lost_backoff_s * 2, self._release_retry_max_s
+            )
+            return
+        self._last_gpu_free = bool(gpu_free)
+        if not gpu_free:
+            self._state = "lease_lost"
+            self._last_error = "lease_lost_gpu_busy"
+            self._lease_lost_retry_at = now + timedelta(
+                seconds=self._lease_lost_backoff_s
+            )
+            self._lease_lost_backoff_s = min(
+                self._lease_lost_backoff_s * 2, self._release_retry_max_s
+            )
+            return
+        self._lease_lost_retry_at = None
+        self._lease_lost_backoff_s = self._release_retry_base_s
+        self._state = "idle"
+        self._last_error = "lease_lost"
+
+    async def _retry_lease_lost_gpu(self, now: datetime) -> None:
+        self._lease_lost_retry_at = None
+        await self._finalize_lease_lost_cleanup()
+        self._persist_state()
+
     def _can_idle_release(self, now: datetime) -> bool:
-        if self._lease is None:
-            return False
-        if self._state not in IDLE_RELEASABLE_STATES:
-            return False
-        if self._ensure_waiters > 0:
-            return False
-        if self.activity.active_count() > 0:
-            return False
-        if self._warmup_pins:
-            return False
-        if self._active_release is not None:
-            return False
-        if any(not task.done() for task in self._load_tasks.values()):
-            return False
-        if self._recovery_until is not None and now < self._recovery_until:
-            return False
-        return True
+        return self._can_attempt_domain_release(now)
 
     async def _renew(self) -> None:
         if self._lease is None:
@@ -1021,7 +1854,7 @@ class ControllerService:
             self._renew_not_before = now + timedelta(seconds=delay)
             self._persist_state()
             return
-        except Exception as exc:  # noqa: BLE001 - 不延长本地有效期
+        except Exception:  # noqa: BLE001 - 不延长本地有效期
             self._renew_failed = True
             self._last_error = "renew_failed"
             self._renew_attempt += 1
@@ -1044,7 +1877,11 @@ class ControllerService:
     async def _lose_lease(self, reason: str) -> None:
         # 只有“已经丢失且租约已清空”才是真正重复；error 状态下的 TTL 到期
         # 仍必须清租约并尽力停止受管引擎，不能直接返回留下残留。
-        if self._state == "lease_lost" and self._lease is None:
+        if (
+            self._state == "lease_lost"
+            and self._lease is None
+            and not self._cleanup_pending
+        ):
             return
         was_error = self._state == "error"
         if not was_error:
@@ -1054,13 +1891,20 @@ class ControllerService:
         )
         self._lease = None
         self._renew_at = None
-        self._warmup_pins.clear()
-        for task in list(self._load_tasks.values()):
-            if not task.done():
+        self._renew_failed = False
+        self._lease_lost_retry_at = None
+        for engine in self._engine_runtimes:
+            self._cancel_idle_timer(engine)
+            self._engine(engine).warmup_until = None
+        for runtime in self._engine_runtimes.values():
+            task = runtime.load_task
+            if task is not None and not task.done():
                 task.cancel()
 
         if not self.settings.write_operations_available:
-            self._loaded.clear()
+            for runtime in self._engine_runtimes.values():
+                runtime.loaded = False
+                runtime.state = "idle"
             self._persist_state()
             return
 
@@ -1073,22 +1917,28 @@ class ControllerService:
 
         failures: dict[str, Exception] = {}
         for engine in reversed(ENGINE_ORDER):
+            runtime = self._engine(engine)
             if not (
                 reconcile_failed
-                or engine in self._loaded
+                or runtime.loaded
                 or _engine_has_running(states, engine, self._containers)
             ):
-                self._loaded.discard(engine)
+                runtime.loaded = False
+                if runtime.state in ("ready", "serving", "stopping"):
+                    runtime.state = "idle"
                 continue
-            try:
-                await self._engines.stop(engine)
-            except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
-                failures[engine] = exc
-                continue
-            self._loaded.discard(engine)
+            stopped = await self._stop_engine_now(
+                engine, force=True, reason="lease_lost"
+            )
+            if not stopped:
+                failures[engine] = ServiceError(
+                    "stop failed", code="stop_failed"
+                )
 
         if failures or reconcile_failed:
-            self._state = "error"
+            # 租约已丢失且清理未完成：fail-closed 的 lease_lost，而不是会触发
+            # watchdog 全域停止的普通 error。
+            self._state = "lease_lost"
             if reconcile_failed:
                 self._last_error = "lease_lost_reconcile_failed"
             else:
@@ -1096,10 +1946,9 @@ class ControllerService:
             self._mark_cleanup_pending("lease_lost", self._last_error)
             self._persist_state()
             return
-        # 真正的租约丢失且清理完成才进入 lease_lost；首次与重试成功一致。
+        # 真正丢失且清理完成：只有 GPU 也达标才允许回到 idle 重新 acquire。
         self._clear_cleanup()
-        self._state = "lease_lost"
-        self._last_error = "lease_lost"
+        await self._finalize_lease_lost_cleanup()
         self._persist_state()
 
     # ------------------------------------------------------------- reconcile
@@ -1113,9 +1962,26 @@ class ControllerService:
         # 启动对账阶段持恢复锁；watchdog 只在控制器未处于该阶段时才可处置。
         self._acquire_recovery_guard()
         cancelled = False
+        completed = False
         try:
             if self.settings.takeover:
-                await self._check_takeover()
+                try:
+                    await self._check_takeover()
+                except _OwnerFieldsMismatch as exc:
+                    self._state = "owner_mismatch"
+                    self._last_error = f"takeover_refused: {exc.reason}"
+                    self._schedule_startup_retry()
+                    self._persist_state()
+                    raise OwnerMismatchError(
+                        f"拒绝 TAKEOVER: {exc.reason}"
+                    ) from exc
+                except _TakeoverRetry as exc:
+                    self._last_error = f"takeover_refused: {exc.reason}"
+                    self._schedule_startup_retry()
+                    self._persist_state()
+                    raise StartupIncompleteError(
+                        f"启动对账重试: {exc.reason}"
+                    ) from exc
 
             now = self._now()
             self._recovery_until = now + timedelta(
@@ -1141,12 +2007,13 @@ class ControllerService:
             if adopted:
                 try:
                     states = await self._read_states()
-                except Exception as exc:  # noqa: BLE001 - 无法确认引擎状态
+                except Exception:  # noqa: BLE001 - 无法确认引擎状态
                     self._state = "error"
                     self._last_error = "reconcile_failed"
                     return self.snapshot()
-                self._loaded = set()
-                for engine in ENGINE_ORDER:
+                for engine, runtime in self._engine_runtimes.items():
+                    runtime.loaded = False
+                    runtime.state = "idle"
                     if not _engine_has_running(
                         states, engine, self._containers
                     ):
@@ -1156,13 +2023,31 @@ class ControllerService:
                     except Exception:  # noqa: BLE001 - 健康不可用不得当 ready
                         healthy = False
                     if healthy:
-                        self._loaded.add(engine)
-                # running 但 health 未通过的引擎不得进入 ready；ensure 会走
-                # docker.ps + health + start 的恢复路径。
-                self._state = "ready" if self._loaded else "idle"
+                        runtime.loaded = True
+                        runtime.state = "ready"
+                        runtime.load_done = now
+                self._state = (
+                    "ready"
+                    if any(
+                        runtime.loaded
+                        for runtime in self._engine_runtimes.values()
+                    )
+                    else "idle"
+                )
             else:
-                await self._startup_stop_unleased()
+                ok = await self._startup_stop_unleased()
+                if not ok:
+                    self._schedule_startup_retry()
+                    return self.snapshot()
 
+            self._startup_retry_at = None
+            self._startup_backoff_s = self._startup_retry_base_s
+            self._owner_recheck_at = self._now() + timedelta(
+                seconds=self._owner_recheck_s
+            )
+            completed = True
+            for engine in self._engine_runtimes:
+                self._schedule_idle_timer_if_idle(engine, self._now())
             self._persist_state()
             return self.snapshot()
         except asyncio.CancelledError:
@@ -1170,82 +2055,108 @@ class ControllerService:
             cancelled = True
             raise
         finally:
-            if not cancelled:
+            if not cancelled and completed:
                 self._startup_done = True
             self._recovery_guard.release()
 
-    async def _startup_stop_unleased(self) -> None:
+    def _schedule_startup_retry(self) -> None:
+        now = self._now()
+        self._startup_retry_at = now + timedelta(
+            seconds=self._startup_backoff_s
+        )
+        self._startup_backoff_s = min(
+            self._startup_backoff_s * 2, self._startup_retry_max_s
+        )
+
+    async def _startup_stop_unleased(self) -> bool:
+        """启动对账：停止未持租约的受管引擎。
+
+        Returns ``True`` 表示对账完成；``False`` 表示 GPA/启动对账暂不可用，
+        需要退避重试（不得变成永久 error）。
+        """
+
         try:
             states = await self._read_states()
         except Exception:  # noqa: BLE001
             self._last_error = "reconcile_failed"
+            for runtime in self._engine_runtimes.values():
+                runtime.loaded = False
             if self.settings.takeover and self.settings.write_operations_available:
                 self._state = "error"
                 self._mark_cleanup_pending("startup", "reconcile_failed")
             else:
-                self._loaded.clear()
                 self._state = "idle"
-            return
+            return True
 
-        self._loaded = {
-            engine
-            for engine in ENGINE_ORDER
-            if _engine_has_running(states, engine, self._containers)
-        }
+        for engine, runtime in self._engine_runtimes.items():
+            runtime.loaded = _engine_has_running(
+                states, engine, self._containers
+            )
+            runtime.state = "ready" if runtime.loaded else "idle"
         if not (self.settings.takeover and self.settings.write_operations_available):
             self._state = "idle"
-            return
+            return True
 
         failures: dict[str, Exception] = {}
         for engine in reversed(ENGINE_ORDER):
             if _engine_has_running(states, engine, self._containers):
-                try:
-                    await self._engines.stop(engine)
-                except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
-                    failures[engine] = exc
-                    continue
-                self._loaded.discard(engine)
+                stopped = await self._stop_engine_now(
+                    engine, force=True, reason="startup"
+                )
+                if not stopped:
+                    failures[engine] = ServiceError(
+                        "stop failed", code="stop_failed"
+                    )
         if failures:
             self._state = "error"
             self._last_error = "startup_stop_failed"
             self._mark_cleanup_pending("startup", "startup_stop_failed")
-            return
+            return True
         self._clear_cleanup()
         try:
             gpu_free = await self._engines.gpu_free_ok()
         except Exception:  # noqa: BLE001 - GPU 不可用不得当空闲
-            self._state = "error"
+            self._state = "idle"
             self._last_error = "startup_gpu_check_failed"
-            return
+            return False
         self._last_gpu_free = bool(gpu_free)
         if not gpu_free:
-            self._state = "error"
+            self._state = "idle"
             self._last_error = "startup_gpu_busy"
-            return
-        self._loaded.clear()
+            return False
+        for runtime in self._engine_runtimes.values():
+            runtime.loaded = False
+            runtime.state = "idle"
         self._state = "idle"
+        return True
 
     async def _check_takeover(self) -> None:
         if self._takeover_probe is None:
-            self._refuse_takeover("probe_not_configured")
+            raise _TakeoverRetry("probe_not_configured")
         try:
             health = await self._takeover_probe()
-        except Exception:  # noqa: BLE001
-            self._refuse_takeover("probe_failed")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 瞬时失败退避重试，不永久锁死
+            raise _TakeoverRetry("probe_failed") from None
         if not isinstance(health, dict):
-            self._refuse_takeover("probe_invalid")
-        if health.get("lifecycle_owner") != "paddleocr-controller":
-            self._refuse_takeover("lifecycle_owner")
-        if health.get("lease_management") is not False:
-            self._refuse_takeover("lease_management")
-        if health.get("container_management") is not False:
-            self._refuse_takeover("container_management")
+            raise _TakeoverRetry("probe_invalid")
+        self._validate_owner_fields(health)
         try:
             ok_file = self._takeover_ok_path.is_file()
         except OSError:
             ok_file = False
         if not ok_file:
-            self._refuse_takeover("takeover_ok_missing")
+            raise _TakeoverRetry("takeover_ok_missing")
+
+    @staticmethod
+    def _validate_owner_fields(health: dict) -> None:
+        if health.get("lifecycle_owner") != "paddleocr-controller":
+            raise _OwnerFieldsMismatch("lifecycle_owner")
+        if health.get("lease_management") is not False:
+            raise _OwnerFieldsMismatch("lease_management")
+        if health.get("container_management") is not False:
+            raise _OwnerFieldsMismatch("container_management")
 
     def _refuse_takeover(self, reason: str) -> None:
         self._state = "error"
@@ -1295,7 +2206,11 @@ class ControllerService:
         payload = {
             "state": self._state,
             "updated_at": self._now().isoformat(),
-            "engines": sorted(self._loaded),
+            "engines": sorted(
+                engine
+                for engine, runtime in self._engine_runtimes.items()
+                if runtime.loaded
+            ),
         }
         if self._lease is not None:
             payload.update(
@@ -1318,19 +2233,33 @@ class ControllerService:
 
     # --------------------------------------------------------------- cleanup
     async def aclose(self) -> None:
+        self._closing = True
         tasks: list[asyncio.Task] = []
+        for runtime in self._engine_runtimes.values():
+            if runtime.idle_timer is not None and not runtime.idle_timer.done():
+                tasks.append(runtime.idle_timer)
+            if runtime.stop_task is not None and not runtime.stop_task.done():
+                tasks.append(runtime.stop_task)
+            if runtime.load_task is not None and not runtime.load_task.done():
+                tasks.append(runtime.load_task)
         for task in (
             self._acquire_task,
             self._startup_task,
-            *self._load_tasks.values(),
+            self._release_retry_task,
+            *tasks,
             *(op.task for op in self._operations.values() if op.task is not None),
         ):
             if task is not None and not task.done():
                 tasks.append(task)
-        for task in tasks:
+        unique = list(dict.fromkeys(tasks))
+        for task in unique:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if unique:
+            await asyncio.gather(*unique, return_exceptions=True)
+        for runtime in self._engine_runtimes.values():
+            runtime.idle_timer = None
+            runtime.stop_task = None
+            runtime.load_task = None
 
 
 def _engine_has_running(
