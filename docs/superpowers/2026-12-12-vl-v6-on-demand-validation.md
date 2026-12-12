@@ -39,7 +39,7 @@
 - 引擎级启动/停止失败只写该引擎 `error/degraded` 与 `last_error`，不写域 `error`、不阻断另一引擎；stop 失败保持 `loaded=false`、保留租约并按指数退避重试。
 - 域租约释放分层：所有引擎 `loaded=false`、waiters/inflight 为 0、无派生任务且 GPU `free` 才 release；GPU busy 写 `release_retry_at` 持续重查，不强制 release；新 ensure/touch 在未 stopping 前取消重试并复用租约，stopping 后 ensure 等待并重新 acquire、touch 返回 409/503。
 - `lease_lost` 清理与 GPU 校验完成才回 idle 重新 acquire，否则 fail-closed；startup GPU busy、takeover 探针/`takeover.ok` 缺失改为退避重试；接管期间周期复核 5562 owner 三字段，失配进入 `owner_mismatch`，拒绝新动作但不 release、不自动 stop。
-- `/health` 使用 `health_snapshot()`：只返回 state/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。watchdog 仍只认 `error/lease_lost`，不会因引擎级 degraded 或 owner_mismatch 停全部容器。
+- `/health` 使用 `health_snapshot()`：只返回 state/startup_pending/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。watchdog 的 `BAD_STATES` 覆盖 `error/lease_lost/startup_incomplete`；引擎级 degraded 与 owner_mismatch 不会触发全域停容器。
 - 配置新增 `OWNER_RECHECK_S`、`STOP_RETRY_BASE_S`、`RELEASE_RETRY_BASE_S`（env example 已同步），控制器 `__version__=0.2.0`。
 
 ### 审查 Fix Round 1（2026-12-13）
@@ -49,12 +49,13 @@
 - draining 阶段 ensure 立即 409/503 且不新增 waiter；等待 stopping/releasing 的 ensure 取消会传播 CancelledError 并在 finally 减少计数。
 - stop retry 在 load/waiters/activity/stop_pending 时跳过，并使用 force=False 遵守 generation。
 - release/force release 取消并等待全部 load_task 后再 `docker.ps` 对账，启动中容器不会被遗漏。
-- startup `docker.ps`/stop 瞬时失败改走 startup backoff 重试，不进入永久 error，watchdog 不会全域 stop。
-- Fix Round 2：adopted stored-lease 分支 `docker.ps` 失败也回 idle + `_schedule_startup_retry()`，不置 startup_done；新增退避恢复测试。
+- startup `docker.ps`/stop 瞬时失败改走 startup backoff 重试，不进入永久 error；域状态显式为 `startup_incomplete`，health/status 标记 `startup_pending=true`，真实接管下 watchdog fail-safe 停受管容器，DRY_RUN 只记录。
+- Fix Round 2：adopted stored-lease 分支 `docker.ps` 失败也回 pending + `_schedule_startup_retry()`，不置 startup_done；新增退避恢复测试。
+- Fix Round 3：stored lease 续租失败区分暂时失败（保留存储租约、pending、backoff、不 stop）与 explicit lost（清内存租约并走受控 lose/cleanup，不直接完成 unleased）；引入 `startup_incomplete` 状态贯穿 ensure/release/health/status/watchdog；补两类续租失败与 startup_pending/watchdog/DRY_RUN 测试。
 
 ### 测试（本地绿）
 
-- `python -m unittest discover -s controller/tests -t .`：**324/324**（基线 280 + 新增 44），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
+- `python -m unittest discover -s controller/tests -t .`：**328/328**（基线 280 + 新增 48），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、stored lease 暂时续租失败 pending（不 stop）与 explicit lost 受控清理、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、startup_pending health/status 与 watchdog/DRY_RUN fail-safe、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段。
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 

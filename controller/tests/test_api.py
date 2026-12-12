@@ -87,6 +87,7 @@ def _snapshot(**overrides) -> dict:
         "recovery_until": None,
         "last_error": None,
         "gpu_free": True,
+        "startup_pending": False,
     }
     snapshot.update(overrides)
     return snapshot
@@ -146,6 +147,7 @@ class FakeService:
             "engines": engines,
             "inflight": data.get("inflight"),
             "gpu_free": data.get("gpu_free"),
+            "startup_pending": data.get("startup_pending", False),
         }
 
     async def ensure(self, engine: str, request_id: str, wait_s: int) -> dict:
@@ -270,6 +272,21 @@ class HealthTest(ApiTestBase):
         self.assertEqual(payload["engines"]["vl"]["state"], "ready")
         self.assertFalse(payload["engines"]["vl"]["stop_pending"])
         self.assertTrue(payload["engines"]["v6"]["stop_pending"] is False)
+
+    async def test_health_and_status_expose_startup_pending(self) -> None:
+        self.service.snapshot_data = _snapshot(
+            state="startup_incomplete", startup_pending=True
+        )
+
+        response, payload = await self.get_json("/health", token=None)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["state"], "startup_incomplete")
+        self.assertTrue(payload["startup_pending"])
+
+        response, payload = await self.get_json("/status", token=TOKEN)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["state"], "startup_incomplete")
+        self.assertTrue(payload["startup_pending"])
 
     async def test_status_exposes_authenticated_detail(self) -> None:
         response, payload = await self.get_json("/status", token=TOKEN)

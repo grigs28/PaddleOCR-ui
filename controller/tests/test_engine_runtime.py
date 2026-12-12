@@ -802,6 +802,8 @@ class StartupTransientTest(EngineRuntimeTestBase):
         snapshot = await service.startup_reconcile()
         self.assertFalse(service._startup_done)
         self.assertNotEqual(snapshot["state"], "error")
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
         self.assertEqual(snapshot["last_error"], "reconcile_failed")
         self.assertIsNotNone(snapshot["startup_retry_at"])
 
@@ -817,6 +819,86 @@ class StartupTransientTest(EngineRuntimeTestBase):
 
         snapshot = await service.ensure("vl", "r2", 30)
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+
+class StoredLeaseRenewFailureTest(EngineRuntimeTestBase):
+    def _save_stored_lease(self) -> StateStore:
+        store = StateStore(self.tmp_path / "state.json")
+        store.save(
+            {
+                "lease_id": "lease-stored",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        return store
+
+    async def test_transient_renew_failure_keeps_startup_pending_without_stop(self):
+        store = self._save_stored_lease()
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseError("temporary transport", status=500),
+            LeaseError("temporary transport 2", status=500),
+        ]
+        service = self.make_service(state_store=store)
+
+        snapshot = await service.startup_reconcile()
+        self.assertFalse(service._startup_done)
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
+        self.assertEqual(
+            snapshot["last_error"], "stored_lease_renew_failed"
+        )
+        self.assertIsNotNone(snapshot["startup_retry_at"])
+        self.assertIsNone(snapshot["lease"])
+        # 暂时失败不得 stop 未持租约引擎，也不得完成 startup。
+        self.assertEqual(self.engines.stop_calls, [])
+        self.assertEqual(self.engines.start_calls, [])
+
+        with self.assertRaises(ServiceError) as ctx:
+            await service.ensure("vl", "r1", 30)
+        self.assertEqual(ctx.exception.code, "startup_incomplete")
+        self.assertFalse(service._startup_done)
+
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertIsNotNone(snapshot["lease"])
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+        self.assertEqual(self.engines.stop_calls, [])
+
+    async def test_explicit_lost_runs_controlled_cleanup_not_healthy_unleased(self):
+        store = self._save_stored_lease()
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [LeaseError("lease lost", status=404)]
+        service = self.make_service(state_store=store)
+
+        snapshot = await service.startup_reconcile()
+        self.assertFalse(service._startup_done)
+        self.assertIsNone(snapshot["lease"])
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
+        self.assertEqual(snapshot["last_error"], "lease_lost")
+        # 显式 lost 走受控清理：停止受管引擎，绝不 release。
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+        self.assertEqual(self.lease.release_calls, [])
+        self.assertEqual(self.agent.states["vl-a"], "exited")
+
+        with self.assertRaises(ServiceError) as ctx:
+            service.request_release()
+        self.assertEqual(ctx.exception.code, "startup_incomplete")
+
+        await self.tick_at(self.clock.now + timedelta(seconds=1))
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["state"], "idle")
 
 
 class AdoptedLeaseRecoveryTest(EngineRuntimeTestBase):
@@ -851,7 +933,8 @@ class AdoptedLeaseRecoveryTest(EngineRuntimeTestBase):
         snapshot = await service.startup_reconcile()
         self.assertFalse(service._startup_done)
         self.assertNotEqual(snapshot["state"], "error")
-        self.assertEqual(snapshot["state"], "idle")
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
         self.assertEqual(snapshot["last_error"], "reconcile_failed")
         self.assertIsNotNone(snapshot["startup_retry_at"])
         self.assertIsNotNone(snapshot["lease"])

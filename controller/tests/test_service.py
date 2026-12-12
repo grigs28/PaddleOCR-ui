@@ -1640,7 +1640,8 @@ class StartupReconcileTest(ServiceTestBase):
         snapshot = await service.startup_reconcile()
         self.assertEqual(self.engines.stop_calls, ["v6", "vl"])
         # stop 瞬时失败不是永久 error，也不置 startup_done/watchdog 全域停。
-        self.assertEqual(snapshot["state"], "idle")
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
         self.assertFalse(service._startup_done)
         self.assertEqual(snapshot["last_error"], "startup_stop_failed")
         self.assertIsNotNone(snapshot["startup_retry_at"])
@@ -1658,7 +1659,7 @@ class StartupReconcileTest(ServiceTestBase):
         ]
         service = self.make_service()
         snapshot = await service.startup_reconcile()
-        self.assertEqual(snapshot["state"], "idle")
+        self.assertEqual(snapshot["state"], "startup_incomplete")
         self.assertNotEqual(snapshot["state"], "error")
         self.assertEqual(snapshot["last_error"], "startup_stop_failed")
         self.assertFalse(service._startup_done)
@@ -1692,6 +1693,14 @@ class StartupReconcileTest(ServiceTestBase):
         snapshot = await service.startup_reconcile()
         self.assertIsNone(snapshot["lease"])
         self.assertEqual(self.engines.stop_calls, ["vl"])
+        # 显式 lost 先受控清理，不能直接当作健康 unleased 完成。
+        self.assertEqual(snapshot["state"], "startup_incomplete")
+        self.assertTrue(snapshot["startup_pending"])
+        self.assertFalse(service._startup_done)
+
+        await self.tick_at(self.clock.now + timedelta(seconds=1))
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
         self.assertEqual(snapshot["state"], "idle")
 
     async def test_startup_reconcile_dry_run_only_reads(self):

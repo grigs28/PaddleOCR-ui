@@ -560,6 +560,18 @@ def _ok_responder(method, path, headers, body):
     return 200, b'{"ok": true}'
 
 
+def _startup_incomplete_responder(method, path, headers, body):
+    if path == "/status":
+        return 200, json.dumps(
+            {
+                "controller": "paddleocr-controller",
+                "state": "startup_incomplete",
+                "startup_pending": True,
+            }
+        ).encode()
+    return 200, b'{"ok": true}'
+
+
 class WatchdogSecurityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -963,7 +975,7 @@ class WatchdogSecurityTest(unittest.TestCase):
             "SECRET-TOKEN",
         )
 
-        for state in ("error", "lease_lost"):
+        for state in ("error", "lease_lost", "startup_incomplete"):
             with self.subTest(state=state):
                 bad_events: list = []
 
@@ -1197,6 +1209,46 @@ class WatchdogSecurityTest(unittest.TestCase):
         self.assertEqual(len(factory.connections), 1)
         self.assertEqual(
             factory.connections[0].last_request[1], "/status"
+        )
+
+    def test_startup_incomplete_dry_run_fails_safe_without_agent_actions(
+        self,
+    ) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+        events: list = []
+        factory = _factory(events, _startup_incomplete_responder)
+
+        rc = self.wd.main(
+            {
+                "PADDLEOCR_CTRL_ENABLED": "1",
+                "PADDLEOCR_CTRL_DRY_RUN": "1",
+                "PADDLEOCR_CTRL_TAKEOVER": "0",
+                "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(token),
+                "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                    self.tmp / "recovery.lock"
+                ),
+                "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            },
+            listener_check=_identity_check({"uid": 0, "pid": 1}, events),
+            connection_factory=factory,
+        )
+
+        self.assertEqual(rc, 0)
+        # startup_incomplete 已被视为不健康；DRY_RUN 只记录，不连 Agent。
+        self.assertEqual(
+            [event[0] for event in events].count("request"), 1
+        )
+        self.assertEqual(factory.connections[0].last_request[1], "/status")
+        self.assertFalse(
+            any(
+                connection.last_request
+                and connection.last_request[1] == "/agent/exec"
+                for connection in factory.connections
+            )
         )
 
     def test_insecure_control_token_aborts_without_requests(self) -> None:

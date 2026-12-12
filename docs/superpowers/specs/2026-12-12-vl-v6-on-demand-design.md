@@ -40,6 +40,8 @@
 - 域级 error 仅用于 lease_lost、启动对账失败等致命状态；普通 GPU busy 不进入会触发全域停止的 error。
 - lease_lost 后仅当 lease 为空、无 cleanup_pending、受管引擎已停且 GPU 达标时，ensure 可受控重置 idle 并重新 acquire；否则继续 fail-closed。
 - takeover 探针瞬时失败不得设置 startup_done 永久锁死；按 backoff 重试并继续拒绝写操作。startup GPU busy 复用退避重试与告警/runbook，不作为永久人工终态。
+- 新增显式 `startup_incomplete` 状态：stored lease 续租暂时失败、adopted `docker.ps` 失败、startup `docker.ps`/stop/GPU 检查暂时失败、takeover 探针暂时失败时，域保持该状态并设置 `startup_retry_at`，绝不 stop 未持租约引擎、不置 startup_done、不进入会永久锁死的 error。`/health` 与 `/status` 返回 `startup_pending=true`，ensure 触发受控 startup 重试，release 被拒绝。watchdog `BAD_STATES` 覆盖 `startup_incomplete`：真实接管下按 fail-safe 停止受管容器，DRY_RUN/P1 只记录不动作；控制器继续按 backoff 恢复，成功后才离开 pending。
+- stored lease 续租失败必须区分暂时失败与 explicit lost：暂时失败保留存储租约并保持 pending；explicit lost 清内存租约并走受控 lose/cleanup（停受管引擎、校验 GPU），不得直接当作健康 unleased 完成，清理后仍需 startup backoff 重新对账。
 - 接管期间周期性复核 5562 owner 三字段。失配时进入 owner_mismatch：拒绝所有新 ensure/start/容器动作，不 release、不自动 stop（避免与旧网关双管理），保留必要续租和告警，等待运维按回滚流程处理；watchdog 不得将其当普通 error 停全部引擎。
 
 ## 空闲与域租约释放

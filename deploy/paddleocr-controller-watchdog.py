@@ -3,8 +3,8 @@
 
 systemd timer 周期调用本脚本。脚本只信任**带控制 token 的 ``/status``**：
 先校验目标 URL 是精确回环地址，再用可注入的监听进程检查确认目标进程为预期
-root 进程；只有确认后才发送 token 并解析状态。``error``/``lease_lost`` 视为
-不健康。连续失败达到阈值后，才进入恢复动作。
+root 进程；只有确认后才发送 token 并解析状态。``error``/``lease_lost``/
+``startup_incomplete`` 视为不健康（startup 未完成时真实接管下 fail-safe）。连续失败达到阈值后，才进入恢复动作。
 
 恢复动作只做一件事：通过 71 Agent 的 ``/agent/exec`` 白名单 ``docker.stop``
 **受管 VL/v6 容器**，绝不操作其它容器，也绝不发中心租约请求。Agent 目标同样
@@ -42,7 +42,10 @@ DEFAULT_INTERVAL_S = 5
 DEFAULT_EXPECTED_UID = 0
 DEFAULT_VL_CONTAINERS = ("paddle-vlm-server", "paddle-vl18")
 DEFAULT_V6_CONTAINERS = ("paddleocr-gpu",)
-BAD_STATES = frozenset({"error", "lease_lost"})
+# startup_incomplete 是显式 pending 状态：控制器会按 startup backoff 重试，
+# 但健康语义上尚未完成接管。真实接管下 watchdog 视其不健康并执行 fail-safe
+# 受管容器 stop；DRY_RUN/P1 仍只记录、不连接 Agent。
+BAD_STATES = frozenset({"error", "lease_lost", "startup_incomplete"})
 CONTROLLER_NAME = "paddleocr-controller"
 CONTROL_TIMEOUT_S = 3.0
 AGENT_TIMEOUT_S = 10.0

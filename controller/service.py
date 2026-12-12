@@ -395,10 +395,12 @@ class ControllerService:
             raise LeaseLostError("租约已丢失，拒绝新请求")
         if self._state == "error":
             raise ServiceError("控制器处于 error 状态", code="controller_error")
+        if self._state == "startup_incomplete":
+            raise StartupIncompleteError("启动对账尚未完成")
         if self._state in BLOCKED_RELEASE_STATES:
             raise ReleaseInProgressError("正在释放，拒绝新请求")
 
-    def _raise_if_fatal_for_ensure(self) -> None:
+    def _raise_if_fatal_for_ensure(self, *, allow_startup: bool = False) -> None:
         if not self.settings.enabled:
             raise ServiceDisabledError("控制器未启用")
         if self._state == "owner_mismatch":
@@ -407,6 +409,8 @@ class ControllerService:
             raise LeaseLostError("租约已丢失，拒绝新请求")
         if self._state == "error":
             raise ServiceError("控制器处于 error 状态", code="controller_error")
+        if self._state == "startup_incomplete" and not allow_startup:
+            raise StartupIncompleteError("启动对账尚未完成")
 
     def _require_write(self) -> None:
         if not self.settings.enabled:
@@ -440,7 +444,9 @@ class ControllerService:
             raise ValueError("wait_s 必须是正整数")
 
         self._require_write()
-        self._raise_if_fatal_for_ensure()
+        # startup_incomplete 时仍允许进入 _ensure_startup 触发受控重试；
+        # 重试仍失败会由 _ensure_startup 抛 StartupIncompleteError。
+        self._raise_if_fatal_for_ensure(allow_startup=True)
         await self._ensure_startup()
         self._raise_if_fatal_for_ensure()
         # draining 阶段 release 仍在等待 ensure_waiters 归零；此时新增 waiter
@@ -675,6 +681,8 @@ class ControllerService:
             raise LeaseLostError("租约已丢失，拒绝新的加载")
         if self._state == "error":
             raise ServiceError("控制器处于 error 状态", code="controller_error")
+        if self._state == "startup_incomplete":
+            raise StartupIncompleteError("启动对账尚未完成")
         if check_renew and self._renew_failed:
             raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
         if self._lease is None or self._now() >= self._lease_expiry():
@@ -838,6 +846,7 @@ class ControllerService:
             "owner_mismatch",
             "lease_lost",
             "error",
+            "startup_incomplete",
             *BLOCKED_RELEASE_STATES,
         ):
             return False
@@ -1033,7 +1042,12 @@ class ControllerService:
         if phase in ("start", "heartbeat"):
             if self._state == "owner_mismatch":
                 raise OwnerMismatchError("5562 owner 不匹配，拒绝新动作")
-            if self._state in ("lease_lost", "error", "disabled"):
+            if self._state in (
+                "lease_lost",
+                "error",
+                "disabled",
+                "startup_incomplete",
+            ):
                 self._raise_if_blocked()
             if not runtime.loaded or runtime.stop_pending:
                 raise EngineNotLoadedError("引擎未加载或正在停止，请重新 ensure")
@@ -1089,6 +1103,7 @@ class ControllerService:
             "owner_mismatch",
             "lease_lost",
             "error",
+            "startup_incomplete",
             *BLOCKED_RELEASE_STATES,
         ):
             return
@@ -1133,6 +1148,8 @@ class ControllerService:
         self._require_write()
         if self._state == "owner_mismatch":
             raise OwnerMismatchError("5562 owner 不匹配，拒绝 release")
+        if self._state == "startup_incomplete":
+            raise StartupIncompleteError("启动对账尚未完成，拒绝 release")
         if self.settings.takeover and not self._startup_done:
             raise ServiceError(
                 "启动对账尚未完成", code="startup_required"
@@ -1564,6 +1581,7 @@ class ControllerService:
             "gpu_free": self._last_gpu_free,
             "release_retry_at": _iso(self._release_retry_at),
             "startup_retry_at": _iso(self._startup_retry_at),
+            "startup_pending": self._state == "startup_incomplete",
         }
 
     def health_snapshot(self) -> dict:
@@ -1587,6 +1605,7 @@ class ControllerService:
                 "v6": self.activity.active_count("v6"),
             },
             "gpu_free": self._last_gpu_free,
+            "startup_pending": self._state == "startup_incomplete",
         }
 
     def operation_status(self, operation_id: str) -> dict | None:
@@ -1672,6 +1691,7 @@ class ControllerService:
         if self._state not in (
             "owner_mismatch",
             "lease_lost",
+            "startup_incomplete",
             *BLOCKED_RELEASE_STATES,
         ):
             await self._sweep_engine_deadlines(now)
@@ -1788,7 +1808,12 @@ class ControllerService:
             return
         if not self._startup_done:
             return
-        if self._state in ("error", "lease_lost", *BLOCKED_RELEASE_STATES):
+        if self._state in (
+            "error",
+            "lease_lost",
+            "startup_incomplete",
+            *BLOCKED_RELEASE_STATES,
+        ):
             return
         if self._owner_recheck_at is not None and now < self._owner_recheck_at:
             return
@@ -1893,7 +1918,13 @@ class ControllerService:
             return
         self._lease_lost_retry_at = None
         self._lease_lost_backoff_s = self._release_retry_base_s
-        self._state = "idle"
+        if not self._startup_done:
+            # 启动阶段租约显式丢失：清理完成后仍是 startup 未完成，不能
+            # 直接当作健康 idle；由 startup backoff 重新对账。
+            self._state = "startup_incomplete"
+            self._schedule_startup_retry()
+        else:
+            self._state = "idle"
         self._last_error = "lease_lost"
 
     async def _retry_lease_lost_gpu(self, now: datetime) -> None:
@@ -2052,6 +2083,7 @@ class ControllerService:
                         f"拒绝 TAKEOVER: {exc.reason}"
                     ) from exc
                 except _TakeoverRetry as exc:
+                    self._state = "startup_incomplete"
                     self._last_error = f"takeover_refused: {exc.reason}"
                     self._schedule_startup_retry()
                     self._persist_state()
@@ -2074,8 +2106,23 @@ class ControllerService:
             if stored_lease is not None and self.settings.write_operations_available:
                 try:
                     renewed = await self._lease_client.renew(stored_lease)
-                except LeaseError:
+                except LeaseError as exc:
+                    if _is_explicit_lost(exc):
+                        # explicit lost：清内存租约并走受控 lose/cleanup，
+                        # 不得把旧租约直接当作健康 unleased 完成。
+                        await self._lose_lease("lease_lost")
+                        if self._state == "idle":
+                            self._state = "startup_incomplete"
+                            self._last_error = "lease_lost"
+                            self._schedule_startup_retry()
+                        self._persist_state()
+                        return self.snapshot()
+                    # 网络/暂时失败：保留存储租约，不 stop 未持租约引擎，
+                    # startup 保持未完成并按 backoff 重试。
+                    self._state = "startup_incomplete"
                     self._last_error = "stored_lease_renew_failed"
+                    self._schedule_startup_retry()
+                    return self.snapshot()
                 else:
                     self._adopt_lease(renewed)
                     adopted = True
@@ -2086,7 +2133,7 @@ class ControllerService:
                 except Exception:  # noqa: BLE001 - 无法确认引擎状态
                     # adopted 分支的 docker.ps 瞬时失败同样按 startup backoff
                     # 重试；不得进入永久 error，也不置 startup_done。
-                    self._state = "idle"
+                    self._state = "startup_incomplete"
                     self._last_error = "reconcile_failed"
                     self._schedule_startup_retry()
                     self._persist_state()
@@ -2118,6 +2165,7 @@ class ControllerService:
                 ok = await self._startup_stop_unleased()
                 if not ok:
                     self._schedule_startup_retry()
+                    self._persist_state()
                     return self.snapshot()
 
             self._startup_retry_at = None
@@ -2162,7 +2210,7 @@ class ControllerService:
             self._last_error = "reconcile_failed"
             for runtime in self._engine_runtimes.values():
                 runtime.loaded = False
-            self._state = "idle"
+            self._state = "startup_incomplete"
             return False
 
         for engine, runtime in self._engine_runtimes.items():
@@ -2187,19 +2235,19 @@ class ControllerService:
         if failures:
             # stop 瞬时失败只记录引擎级 degraded，并按 startup backoff 重试；
             # 不进入会触发 watchdog 全域停止的 error，也不置 startup_done。
-            self._state = "idle"
+            self._state = "startup_incomplete"
             self._last_error = "startup_stop_failed"
             return False
         self._clear_cleanup()
         try:
             gpu_free = await self._engines.gpu_free_ok()
         except Exception:  # noqa: BLE001 - GPU 不可用不得当空闲
-            self._state = "idle"
+            self._state = "startup_incomplete"
             self._last_error = "startup_gpu_check_failed"
             return False
         self._last_gpu_free = bool(gpu_free)
         if not gpu_free:
-            self._state = "idle"
+            self._state = "startup_incomplete"
             self._last_error = "startup_gpu_busy"
             return False
         for runtime in self._engine_runtimes.values():

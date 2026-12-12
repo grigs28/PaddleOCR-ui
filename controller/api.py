@@ -66,12 +66,14 @@ _SNAPSHOT_FIELDS = (
     "last_error",
     "release_retry_at",
     "startup_retry_at",
+    "startup_pending",
 )
 
 # 免鉴权 /health 只暴露 owner/controller/engines 级摘要：不含 lease 身份、
 # operation、retry 时间或详细错误；详细字段仅鉴权 /status 返回。
 _HEALTH_FIELDS = (
     "state",
+    "startup_pending",
     "lease_held",
     "engines",
     "inflight",

@@ -26,10 +26,12 @@
 - 修复 draining 阶段 ensure 与 release drain 互相等待的死锁：draining 时 ensure 立即 409/503 且不新增 waiter；等待 stopping/releasing 的 ensure 取消时必须传播并减少计数
 - stop retry 在引擎 load/waiters/activity/stop_pending 时跳过，并改用 force=False 遵守 generation，避免强制 stop 刚启动的新引擎
 - release/force release 取消并等待所有 load_task 后再 `docker.ps` 对账与 stop，启动中的容器不会被遗漏
-- startup `docker.ps`/stop 瞬时失败不再永久 error 或触发 watchdog 全域 stop，按 startup backoff 重试成功；adopted stored-lease 分支的 `docker.ps` 失败同样回 idle 并退避重试，不再永久 error
+- startup `docker.ps`/stop 瞬时失败不再进入永久 error；域状态显式为 `startup_incomplete` 并按 startup backoff 重试。adopted stored-lease `docker.ps` 失败同样保持 pending 并退避恢复
+- stored lease 续租失败区分暂时失败与 explicit lost：暂时失败保留存储租约、保持 startup pending 且不 stop 未持租约引擎；explicit lost 清内存租约并走受控 lose/cleanup（停受管引擎、GPU 校验），不直接当作健康 unleased 完成
+- `startup_incomplete` 贯穿 ensure/release/health/status：ensure 触发受控 startup 重试，release 拒绝，`/health` 与 `/status` 返回 `startup_pending=true`；watchdog `BAD_STATES` 覆盖该状态，真实接管下 fail-safe 停受管容器，DRY_RUN 只记录
 
 ### 测试
-- 控制器 324 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避与 retry/ensure 并发、drain 死锁与取消计数、release 前/中途 owner 失配、load 未完成 force release、startup/adopted `docker.ps` 与 stop 瞬时失败恢复、lease_lost 受控恢复、owner_mismatch 恢复/取消 retry、recovery_until 与 shutdown/aclose 派生任务清理
+- 控制器 328 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避与 retry/ensure 并发、drain 死锁与取消计数、release 前/中途 owner 失配、load 未完成 force release、startup/adopted `docker.ps` 与 stop 瞬时失败恢复、stored lease 暂时失败 pending 与 explicit lost 受控清理、startup_pending health/status 与 watchdog/DRY_RUN fail-safe、lease_lost 受控恢复、owner_mismatch 恢复/取消 retry、recovery_until 与 shutdown/aclose 派生任务清理
 
 ## [1.5.8] - 2026-12-12
 
