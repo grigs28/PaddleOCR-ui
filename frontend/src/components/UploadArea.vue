@@ -1,7 +1,8 @@
 <template>
-  <div>
+  <div class="ocr-upload">
     <el-upload
       ref="uploadRef"
+      class="ocr-uploader"
       drag
       multiple
       :auto-upload="false"
@@ -9,108 +10,378 @@
       :on-change="handleFiles"
       accept=".pdf,.jpg,.jpeg,.png,.bmp,.tiff,.tif,.webp,.doc,.docx,.odt,.rtf,.xls,.xlsx,.ods,.csv,.ppt,.pptx,.odp,.txt,.html,.htm,.dwg,.dxf"
     >
-      <el-icon style="font-size: 40px; color: #c0c4cc;"><UploadFilled /></el-icon>
-      <div>拖拽文件到此处，或 <em>点击上传</em></div>
-      <template #tip>
-        <div style="color: #909399; font-size: 12px; margin-top: 4px;">
-          支持 PDF、图片、Office 文档、CAD 等 24 种格式，单文件最大 1GB，支持多文件
-        </div>
-      </template>
+      <div class="ocr-dropzone">
+        <el-icon class="ocr-dropzone-icon"><UploadFilled /></el-icon>
+        <span class="ocr-dropzone-title">拖拽文件到此处，或点击上传</span>
+        <span class="ocr-dropzone-hint">PDF / 图片 / Office / CAD，单文件 ≤ 1GB</span>
+      </div>
     </el-upload>
-    <!-- 输出格式选择 -->
-    <div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
-      <span style="font-size: 12px; color: #909399;">输出格式：</span>
-      <el-checkbox-group :model-value="uploadStore.outputFormats" size="small">
+
+    <div v-if="uploadStore.hasMixedCadPdf" class="ocr-hint is-error">
+      不能同时上传 DWG 和 PDF 文件
+    </div>
+
+    <!-- 输出格式 -->
+    <section class="ocr-upload-section">
+      <div class="ocr-section-head">
+        <span>输出格式</span>
+        <span v-if="uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0" class="ocr-section-note">DWG 默认仅转 PDF</span>
+      </div>
+      <el-checkbox-group :model-value="uploadStore.outputFormats" size="small" class="ocr-format-group">
         <el-checkbox v-for="fmt in uploadStore.availableFormats" :key="fmt.value"
           :label="fmt.value"
           :model-value="uploadStore.outputFormats.includes(fmt.value)"
           :disabled="fmt.value !== 'dwg' && uploadStore.outputFormats.includes('dwg')"
           @change="uploadStore.toggleFormat(fmt.value)">{{ fmt.label }}</el-checkbox>
       </el-checkbox-group>
-      <span v-if="uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0"
-        style="font-size: 12px; color: #909399;">DWG 默认仅转换为 PDF</span>
-      <span v-if="uploadStore.hasCadFiles && uploadStore.outputFormats.length > 0 && !uploadStore.outputFormats.includes('dwg')"
-        style="font-size: 12px; color: #e6a23c;">将对转换后的 PDF 进行 OCR 文字识别</span>
-      <span v-if="!uploadStore.hasCadFiles && uploadStore.outputFormats.includes('dwg') && !uploadStore.hasPdfFiles"
-        style="font-size: 12px; color: #e6a23c;">DWG 仅对 PDF 文件生效，且与其他格式互斥</span>
+      <p v-if="uploadStore.hasCadFiles && uploadStore.outputFormats.length > 0 && !uploadStore.outputFormats.includes('dwg')"
+        class="ocr-hint is-warning">将对转换后的 PDF 进行 OCR 文字识别</p>
+      <p v-if="!uploadStore.hasCadFiles && uploadStore.outputFormats.includes('dwg') && !uploadStore.hasPdfFiles"
+        class="ocr-hint is-warning">DWG 仅对 PDF 文件生效，且与其他格式互斥</p>
       <!-- DWG PDF 模式选择：单页/合并 互斥 -->
-      <template v-if="uploadStore.hasCadFiles">
+      <div v-if="uploadStore.hasCadFiles" class="ocr-inline-options">
         <el-checkbox v-model="uploadStore.singlePagePdf" size="small"
           :disabled="uploadStore.outputFormats.includes('dwg')"
-          @change="uploadStore.singlePagePdf && (uploadStore.mergePdf = false)"
-          style="margin-left: 12px;">单页 PDF</el-checkbox>
+          @change="uploadStore.singlePagePdf && (uploadStore.mergePdf = false)">单页 PDF</el-checkbox>
         <el-checkbox v-model="uploadStore.mergePdf" size="small"
           :disabled="uploadStore.outputFormats.includes('dwg')"
           @change="uploadStore.mergePdf && (uploadStore.singlePagePdf = false)">合并 PDF</el-checkbox>
-      </template>
-      <!-- 高精度模式（右对齐）：CAD 图纸 / 密集小字表格 提升分辨率 -->
-      <el-tooltip
-        content="适用于 AutoCAD 图纸、密集小字表格等场景，VLM 输入分辨率提升至 ~10MP，识别更清晰但耗时增加约 50%。普通文档无需开启。"
-        placement="top">
-        <div style="margin-left: auto; display: flex; align-items: center; gap: 6px;">
-          <span style="font-size: 12px; color: #909399;">高精度</span>
-          <el-switch v-model="uploadStore.highPrecision" size="small" />
-        </div>
-      </el-tooltip>
-      <!-- 强制 OCR：绕过本项目 exactdoc 直转，DOCX 改由引擎结果生成 -->
-      <el-tooltip
-        content="跳过 PDF 原生文本直转，使用所选识别引擎生成结果；耗时可能增加，DOCX 不再由 exactdoc 保留原版式。"
-        placement="top">
-        <div style="display: flex; align-items: center; gap: 6px;">
-          <span style="font-size: 12px; color: #909399;">强制 OCR</span>
-          <el-switch v-model="uploadStore.forceOcr" size="small" />
-        </div>
-      </el-tooltip>
-      <!-- 引擎选择（最右） -->
-      <div style="display: flex; align-items: center; gap: 6px;">
-        <span style="font-size: 12px; color: #909399;">引擎</span>
-        <el-select v-model="uploadStore.engine" size="small" style="width: 150px;">
+      </div>
+    </section>
+
+    <!-- 识别设置 -->
+    <section class="ocr-upload-section">
+      <div class="ocr-section-head">
+        <span>识别设置</span>
+      </div>
+      <label class="ocr-field">
+        <span class="ocr-field-label">引擎</span>
+        <el-select v-model="uploadStore.engine" size="small" class="ocr-engine-select">
           <el-option label="PaddleOCR-VL 1.8" value="vl16" />
           <el-option label="PP-OCRv6" value="ppocrv6" />
           <el-option label="MinerU" value="mineru" />
         </el-select>
+      </label>
+      <el-tooltip
+        content="适用于 AutoCAD 图纸、密集小字表格等场景，VLM 输入分辨率提升至 ~10MP，识别更清晰但耗时增加约 50%。仅 PaddleOCR-VL 引擎生效。"
+        placement="top">
+        <div class="ocr-switch-row">
+          <div class="ocr-switch-text">
+            <span class="ocr-switch-title">高精度</span>
+            <span class="ocr-switch-desc">仅 VL 引擎 · CAD / 密集小字</span>
+          </div>
+          <el-switch v-model="uploadStore.highPrecision" size="small" />
+        </div>
+      </el-tooltip>
+      <el-tooltip :content="forceOcrTip" placement="top">
+        <div class="ocr-switch-row" :class="{ 'is-disabled': !uploadStore.hasPdfFiles }">
+          <div class="ocr-switch-text">
+            <span class="ocr-switch-title">强制 OCR</span>
+            <span class="ocr-switch-desc">{{ forceOcrDesc }}</span>
+          </div>
+          <el-switch v-model="uploadStore.forceOcr" size="small" :disabled="!uploadStore.hasPdfFiles" />
+        </div>
+      </el-tooltip>
+    </section>
+
+    <!-- 提交与文件列表 -->
+    <section v-if="uploadStore.files.length" class="ocr-upload-section">
+      <div class="ocr-upload-actions">
+        <el-button type="primary" size="small" class="ocr-submit-button"
+          @click="uploadStore.startUpload()"
+          :loading="uploadStore.uploading"
+          :disabled="uploadStore.pendingFiles.length === 0 || (!uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0) || uploadStore.hasMixedCadPdf">
+          开始转换 ({{ uploadStore.pendingFiles.length }})
+        </el-button>
+        <el-button size="small" @click="uploadStore.clearCompleted()">清除已完成</el-button>
       </div>
-    </div>
-    <div v-if="uploadStore.hasMixedCadPdf" style="margin-top: 4px; color: #f56c6c; font-size: 12px;">
-      不能同时上传 DWG 和 PDF 文件
-    </div>
-    <!-- 操作按钮（文件列表上方） -->
-    <div v-if="uploadStore.files.length" style="margin-top: 10px; display: flex; gap: 8px; align-items: center;">
-      <el-button type="primary" size="small" @click="uploadStore.startUpload()"
-        :loading="uploadStore.uploading"
-        :disabled="uploadStore.pendingFiles.length === 0 || (!uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0) || uploadStore.hasMixedCadPdf">
-        开始转换 ({{ uploadStore.pendingFiles.length }})
-      </el-button>
-      <el-button size="small" @click="uploadStore.clearCompleted()">清除已完成</el-button>
-      <span style="font-size: 12px; color: #909399; margin-left: auto;">共 {{ uploadStore.files.length }} 个文件</span>
-    </div>
-    <!-- 文件列表（可滚动） -->
-    <div v-if="uploadStore.files.length" style="margin-top: 8px; max-height: 200px; overflow-y: auto;">
-      <div v-for="f in uploadStore.files" :key="f.id"
-        style="display: flex; align-items: center; justify-content: space-between; padding: 4px 0; font-size: 13px;">
-        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%;">
-          {{ f.name }} ({{ formatSize(f.size) }})
-        </span>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <el-tag v-if="f.status === 'uploading'" type="warning" size="small">上传中</el-tag>
-          <el-tag v-else-if="f.status === 'done'" type="success" size="small">已提交</el-tag>
-          <el-tag v-else-if="f.status === 'error'" type="danger" size="small">{{ f.errorMsg }}</el-tag>
-          <el-button v-if="f.status === 'pending' || f.status === 'error'" text type="danger" size="small"
-            @click="uploadStore.removeFile(f.id)">移除</el-button>
+      <div class="ocr-file-meta">共 {{ uploadStore.files.length }} 个文件</div>
+      <div class="ocr-file-list">
+        <div v-for="f in uploadStore.files" :key="f.id" class="ocr-file-item">
+          <div class="ocr-file-main">
+            <span class="ocr-file-name" :title="f.name">{{ f.name }}</span>
+            <span class="ocr-file-size">{{ formatSize(f.size) }}</span>
+          </div>
+          <span v-if="f.status !== 'pending'" class="ocr-file-state" :class="`is-${f.status}`" :title="f.errorMsg || ''">
+            {{ fileStateText(f) }}
+          </span>
+          <button v-if="f.status === 'pending' || f.status === 'error'" type="button"
+            class="ocr-file-remove" @click="uploadStore.removeFile(f.id)">移除</button>
         </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { UploadFilled } from '@element-plus/icons-vue'
 import { useUploadStore } from '../stores/upload'
 import { formatSize } from '../utils/format'
 
 const uploadStore = useUploadStore()
 
+const forceOcrTip = computed(() => uploadStore.hasPdfFiles
+  ? '跳过 PDF 原生文本直转，使用所选识别引擎生成结果；耗时可能增加，DOCX 不再由 exactdoc 保留原版式。'
+  : '强制 OCR 只影响 PDF 原生文本直转；当前没有 PDF 文件，添加 PDF 后可用。')
+const forceOcrDesc = computed(() => uploadStore.hasPdfFiles
+  ? '跳过 PDF 原生文本直转'
+  : '仅影响 PDF 原生文本直转 · 当前无 PDF')
+
 const handleFiles = (uploadFile) => {
   uploadStore.addFiles([uploadFile.raw])
 }
+
+const fileStateText = (f) => {
+  if (f.status === 'uploading') return '上传中'
+  if (f.status === 'done') return '已提交'
+  if (f.status === 'error') return f.errorMsg || '上传失败'
+  return ''
+}
 </script>
+
+<style scoped>
+.ocr-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+}
+
+.ocr-uploader :deep(.el-upload) { width: 100%; }
+
+.ocr-uploader :deep(.el-upload-dragger) {
+  padding: 14px 10px;
+  border: 1px dashed #b9c7c8;
+  border-radius: var(--ocr-radius-control);
+  background: var(--ocr-panel-sub);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.ocr-uploader :deep(.el-upload-dragger:hover) {
+  border-color: var(--ocr-accent);
+  background: #e8f3f2;
+}
+
+.ocr-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.ocr-dropzone-icon {
+  margin-bottom: 2px;
+  color: var(--ocr-accent);
+  font-size: 26px;
+}
+
+.ocr-dropzone-title {
+  color: var(--ocr-text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ocr-dropzone-hint {
+  color: var(--ocr-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.ocr-upload-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ocr-border);
+}
+
+.ocr-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--ocr-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ocr-section-note {
+  color: var(--ocr-muted);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.ocr-hint {
+  color: var(--ocr-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ocr-hint.is-warning { color: var(--ocr-warning); }
+.ocr-hint.is-error { color: var(--ocr-danger); }
+
+.ocr-format-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.ocr-format-group :deep(.el-checkbox) {
+  height: 24px;
+  margin-right: 0;
+}
+
+.ocr-format-group :deep(.el-checkbox__label) {
+  padding-left: 5px;
+  font-size: 12px;
+}
+
+.ocr-inline-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.ocr-inline-options :deep(.el-checkbox) {
+  height: 22px;
+  margin-right: 0;
+}
+
+.ocr-inline-options :deep(.el-checkbox__label) {
+  padding-left: 5px;
+  font-size: 11.5px;
+}
+
+.ocr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ocr-field-label {
+  color: var(--ocr-muted);
+  font-size: 11.5px;
+}
+
+.ocr-engine-select { width: 100%; }
+
+.ocr-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.ocr-switch-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ocr-switch-title {
+  color: var(--ocr-text);
+  font-size: 12.5px;
+}
+
+.ocr-switch-desc {
+  overflow: hidden;
+  color: var(--ocr-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ocr-switch-row.is-disabled .ocr-switch-title,
+.ocr-switch-row.is-disabled .ocr-switch-desc { color: #9aa7b4; }
+
+.ocr-upload-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ocr-upload-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.ocr-submit-button { flex: 1 1 auto; }
+
+.ocr-file-meta {
+  color: var(--ocr-muted);
+  font-family: var(--ocr-font-mono);
+  font-size: 10.5px;
+}
+
+.ocr-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.ocr-file-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--ocr-border);
+  border-radius: var(--ocr-radius-item);
+  background: #fbfcfd;
+}
+
+.ocr-file-main {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ocr-file-name {
+  overflow: hidden;
+  color: var(--ocr-text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ocr-file-size {
+  color: var(--ocr-muted);
+  font-family: var(--ocr-font-mono);
+  font-size: 10px;
+}
+
+.ocr-file-state {
+  flex: 0 0 auto;
+  max-width: 108px;
+  overflow: hidden;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ocr-file-state.is-uploading { color: var(--ocr-warning); background: #fbf3df; }
+.ocr-file-state.is-done { color: var(--ocr-success); background: #e7f4ef; }
+.ocr-file-state.is-error { color: var(--ocr-danger); background: #fbecec; }
+
+.ocr-file-remove {
+  flex: 0 0 auto;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ocr-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ocr-file-remove:hover {
+  background: #fbecec;
+  color: var(--ocr-danger);
+}
+</style>
