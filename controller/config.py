@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,25 +31,51 @@ class ControllerSettings(BaseSettings):
 
     control_listen: str = "127.0.0.1:7870"
     domain: str = "PADDLEOCR"
-    gpu: int = 0
+    gpu: int = Field(default=0, ge=0)
 
-    lease_ttl_s: int = 3600
-    lease_wait_total_s: int = 9000
-    lease_wait_chunk_s: int = 600
-    renew_at_ratio: float = 0.33
+    lease_ttl_s: int = Field(default=3600, gt=0)
+    lease_wait_total_s: int = Field(default=9000, gt=0)
+    lease_wait_chunk_s: int = Field(default=600, gt=0)
+    renew_at_ratio: float = Field(default=0.33, gt=0, lt=1)
 
-    idle_grace_s: int = 5
-    activity_stale_s: int = 14400
-    recovery_grace_s: int = 60
+    # idle/warmup/drain 允许显式设为 0；负值一律拒绝。
+    idle_grace_s: int = Field(default=5, ge=0)
+    # 0 或负值会让所有活动立即 stale，可能误清长任务，必须 > 0。
+    activity_stale_s: int = Field(default=14400, gt=0)
+    # 恢复静默期保护重启后的长请求，0 会关闭该保护，必须 > 0。
+    recovery_grace_s: int = Field(default=60, gt=0)
 
-    vl_start_timeout_s: int = 900
-    v6_start_timeout_s: int = 300
-    gpu_free_mb_threshold: int = 1024
-    warmup_hold_s: int = 300
-    shutdown_drain_timeout_s: int = 10800
+    vl_start_timeout_s: int = Field(default=900, gt=0)
+    v6_start_timeout_s: int = Field(default=300, gt=0)
+    gpu_free_mb_threshold: int = Field(default=1024, ge=0)
+    warmup_hold_s: int = Field(default=300, ge=0)
+    shutdown_drain_timeout_s: int = Field(default=10800, ge=0)
 
     # 受控文件路径；内容（token）绝不进入配置模板、日志、状态或响应。
     controller_token_file: Path | None = None
+
+    @field_validator("controller_token_file", mode="before")
+    @classmethod
+    def _normalize_controller_token_file(cls, value):
+        """None/空串/纯空白统一视为未配置，避免 fail-open。"""
+
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        if isinstance(value, Path):
+            # Path("") 等价于 Path(".")，同样不是有效的 token 文件。
+            return value if str(value).strip() not in ("", ".") else None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_wait_budget(self) -> "ControllerSettings":
+        if self.lease_wait_chunk_s > self.lease_wait_total_s:
+            raise ValueError(
+                "lease_wait_chunk_s 不能大于 lease_wait_total_s"
+            )
+        return self
 
     @classmethod
     def from_env(cls) -> ControllerSettings:

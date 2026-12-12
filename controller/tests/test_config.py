@@ -106,6 +106,108 @@ class TripleGateTest(unittest.TestCase):
         self.assertFalse(settings.write_operations_available)
 
 
+class TokenFileNormalizationTest(unittest.TestCase):
+    """空串/纯空白 token 路径必须归一为未配置，避免 fail-open。"""
+
+    def _settings(self, token_value: str):
+        env = {
+            "PADDLEOCR_CTRL_ENABLED": "1",
+            "PADDLEOCR_CTRL_DRY_RUN": "0",
+            "PADDLEOCR_CTRL_TAKEOVER": "1",
+            "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": token_value,
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            return ControllerSettings.from_env()
+
+    def test_empty_and_whitespace_token_paths_are_unset(self):
+        for value in ("", "   ", "\t", "\n", " \t\n "):
+            with self.subTest(value=repr(value)):
+                settings = self._settings(value)
+
+                self.assertIsNone(settings.controller_token_file)
+                self.assertFalse(settings.control_token_configured)
+                # 三重闸门本身仍成立，但写操作必须因缺 token 路径而不可用。
+                self.assertTrue(settings.real_actions_allowed)
+                self.assertFalse(settings.write_operations_available)
+
+    def test_valid_token_path_is_trimmed_and_kept(self):
+        settings = self._settings("  /run/paddleocr/controller.token  ")
+
+        self.assertEqual(
+            settings.controller_token_file,
+            Path("/run/paddleocr/controller.token"),
+        )
+        self.assertTrue(settings.control_token_configured)
+        self.assertTrue(settings.write_operations_available)
+
+
+class NumericBoundsTest(unittest.TestCase):
+    """时长/比例必须有安全边界，防止误清活动或越界续租。"""
+
+    def _settings(self, **overrides):
+        env = {
+            f"PADDLEOCR_CTRL_{name.upper()}": str(value)
+            for name, value in overrides.items()
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            return ControllerSettings.from_env()
+
+    def test_negative_and_zero_unsafe_durations_are_rejected(self):
+        invalid_values = {
+            "lease_ttl_s": ("0", "-1"),
+            "lease_wait_total_s": ("0", "-1"),
+            "lease_wait_chunk_s": ("0", "-1"),
+            # 0 或负值会让所有活动立即 stale，长任务可能被误清。
+            "activity_stale_s": ("0", "-1"),
+            "recovery_grace_s": ("0", "-1"),
+            "vl_start_timeout_s": ("0", "-1"),
+            "v6_start_timeout_s": ("0", "-1"),
+            "idle_grace_s": ("-1",),
+            "warmup_hold_s": ("-1",),
+            "shutdown_drain_timeout_s": ("-1",),
+            "gpu_free_mb_threshold": ("-1",),
+            "gpu": ("-1",),
+        }
+        for field, values in invalid_values.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        self._settings(**{field: value})
+
+    def test_zero_is_allowed_for_explicit_non_draining_controls(self):
+        settings = self._settings(
+            idle_grace_s="0",
+            warmup_hold_s="0",
+            shutdown_drain_timeout_s="0",
+        )
+
+        self.assertEqual(settings.idle_grace_s, 0)
+        self.assertEqual(settings.warmup_hold_s, 0)
+        self.assertEqual(settings.shutdown_drain_timeout_s, 0)
+
+    def test_renew_at_ratio_must_be_strictly_between_zero_and_one(self):
+        for value in ("0", "0.0", "1", "1.0", "-0.1", "1.5", "2"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._settings(renew_at_ratio=value)
+
+        for value in ("0.01", "0.33", "0.99"):
+            with self.subTest(value=value):
+                settings = self._settings(renew_at_ratio=value)
+                self.assertEqual(settings.renew_at_ratio, float(value))
+
+    def test_wait_chunk_cannot_exceed_total(self):
+        with self.assertRaises(ValueError):
+            self._settings(lease_wait_chunk_s="601", lease_wait_total_s="600")
+
+        settings = self._settings(
+            lease_wait_chunk_s="600",
+            lease_wait_total_s="600",
+        )
+        self.assertEqual(settings.lease_wait_chunk_s, 600)
+        self.assertEqual(settings.lease_wait_total_s, 600)
+
+
 class IndependentEnvTest(unittest.TestCase):
     """配置只认 PADDLEOCR_CTRL_ 前缀，不读取 UI 的 .env。"""
 
