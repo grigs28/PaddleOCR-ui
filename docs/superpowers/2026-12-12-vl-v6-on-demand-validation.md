@@ -128,7 +128,18 @@ ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.8 paddleocr-ui:latest && cd /opt/we
 - 先调整测试为 `(DEFAULT_FAILURE_THRESHOLD - 1) * DEFAULT_INTERVAL_S > 60`：在阈值仍为 13 时红灯，`AssertionError: 60 not greater than 60`，证明 13 次检查只有 12 个 5 秒间隔。
 - 新增回归测试锁定 `consecutive_control_plane_checks(attempts=13)` 只 sleep 12 次、总窗口 60 秒。
 - 默认阈值改为 **14 次检查 = 13 × 5 = 65 秒**；只改阈值，stop 语义、recovery lock、DRY_RUN 只记录与 stop 前 `owner_verified=true` 门禁不变。env example、旧设计文档、本验证文档与 CHANGELOG 同步。
-- 71 生产 `controller.env` 仍为 13，需由控制器部署流程改为 14；本任务未部署生产。
+- 71 生产 `controller.env` 已同步为 **14** 并重启 controller/watchdog；控制器 **346/346**，`owner_verified=true`、`startup_pending=false`、lease=null、GPU used 983MiB，watchdog `controller status OK`。
+- 71 回滚备份：`/opt/paddleocr-controller-backup-1.5.11` 与 `/etc/paddleocr/controller.env.pre-1.5.12`，未执行回滚。
+
+### 08 最终发布
+
+- `GET /api/version` → `1.5.12 / PaddleOCR-VL-1.8-0.9B`；`GET /health` → ok，Docker health 等待至 healthy。
+- 生产容器后端 **73 通过、4 个源码位置检查按设计跳过**，`/app/.env.example` 存在，capabilities 仍为 true。
+- 08 回滚镜像：`paddleocr-ui:1.5.11`；回滚命令：
+
+```bash
+ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.11 paddleocr-ui:latest && cd /opt/webapp/PaddleOCR-ui/docker && docker compose up -d --force-recreate paddleocr-ui'
+```
 
 ### Docker 构建上下文
 
@@ -142,3 +153,8 @@ ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.8 paddleocr-ui:latest && cd /opt/we
 ### 测试（本地绿）
 
 - 控制器 **346/346**、后端 **72 passed + 1 skipped（46 subtests）**、前端 **113/113**；`npm run build` 成功（仅既有 chunk 体积告警）。
+
+### 最终审查结论
+
+- 最终全计划审查发现 1 个 Important（watchdog 阈值实际约 60 秒）及若干文档/构建上下文问题；集中修复后 scoped 复审 **SPEC ✅ / QUALITY Approved**，无未决 Critical/Important。
+- 其余 deferred Minor 作为已说明限制记录：stop retry 清理、ensure 等 release 的 wait_s、startup backoff 入口、owner_mismatch 显式 lease lost、tick/timer 重建、初值/dead code、warmup 清理、health inflight 滞后、watchdog 不可读不动作与显式 env 阈值覆盖。后续补丁可继续处理，不在本计划隐藏。
