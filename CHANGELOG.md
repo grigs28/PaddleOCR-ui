@@ -4,6 +4,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.5] - 2026-12-12
+
+### 新增
+- 选中任务时立即使用队列元数据填充原文件预览，识别结果改为独立端点加载，慢结果不再阻塞 PDF/图片预览
+- 任务详情支持 `include_results=false` 轻量响应；新增 `GET /api/v1/tasks/{id}/result`，认证与归属过滤和旧详情一致
+- PDF.js 启用 `disableAutoFetch` / `disableStream` 按需加载，同时保留 cMap、standard fonts、wasm 与中文/JPX 渲染
+
+### 修复
+- 结果加载失败只显示独立错误，不清空已可用的原文件；新选择/清空会中止旧的元数据与结果请求，迟到响应不能串任务
+- MarkdownPreview 记录用户主动选择的页签，结果晚到不再重置；仅切换任务或引擎时恢复默认页签
+- 结果文件读取移入 `asyncio.to_thread`，避免大文件同步读取和 JSON 解析阻塞单 worker 事件循环
+
+### 测试
+- 前端 65 项、后端 18 项全部通过，生产构建成功；覆盖结果先到/元数据后到、A→B abort、结果失败保留原文件、重挂载恢复、轻量详情不读结果文件、结果端点权限与 FileResponse Range 206
+
 ## [1.5.4] - 2026-12-12
 
 ### 文档

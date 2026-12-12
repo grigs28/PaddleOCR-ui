@@ -63,6 +63,7 @@ import {
   pageOverlayBlocks,
   scaledPageSize,
 } from '../utils/pdfGeometry.js'
+import { createPdfDocumentOptions } from '../utils/pdfDocumentOptions.js'
 
 // Vite 会把 worker 作为资源输出；必须与 pdfjs-dist 同版本
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl
@@ -339,13 +340,10 @@ async function loadDocument() {
 
   let task
   try {
-    task = getDocument({
+    task = getDocument(createPdfDocumentOptions({
       url: props.src,
-      cMapUrl: `${PDFJS_ASSET_BASE}cmaps/`,
-      cMapPacked: true,
-      standardFontDataUrl: `${PDFJS_ASSET_BASE}standard_fonts/`,
-      wasmUrl: `${PDFJS_ASSET_BASE}wasm/`,
-    })
+      assetBase: PDFJS_ASSET_BASE,
+    }))
   } catch {
     loading.value = false
     error.value = 'PDF 加载失败'

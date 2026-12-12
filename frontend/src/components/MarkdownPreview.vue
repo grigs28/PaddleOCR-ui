@@ -3,15 +3,15 @@
     <div v-if="taskId" class="markdown-toolbar">
       <el-button-group>
         <el-button v-if="showBlocksTab" :type="viewMode === 'blocks' ? 'primary' : ''"
-          size="small" @click="viewMode = 'blocks'">块视图</el-button>
+          size="small" @click="selectView('blocks')">块视图</el-button>
         <el-button v-if="showVisualTab" :type="viewMode === 'visual' ? 'primary' : ''"
-          size="small" @click="viewMode = 'visual'">可视化</el-button>
+          size="small" @click="selectView('visual')">可视化</el-button>
         <el-button :type="viewMode === 'md' ? 'primary' : ''"
-          size="small" @click="viewMode = 'md'">Markdown</el-button>
+          size="small" @click="selectView('md')">Markdown</el-button>
         <el-button :type="viewMode === 'text' ? 'primary' : ''"
-          size="small" @click="viewMode = 'text'">纯文本</el-button>
+          size="small" @click="selectView('text')">纯文本</el-button>
         <el-button :type="viewMode === 'json' ? 'primary' : ''"
-          size="small" @click="viewMode = 'json'">JSON</el-button>
+          size="small" @click="selectView('json')">JSON</el-button>
       </el-button-group>
       <el-button size="small" @click="copyResult">复制</el-button>
     </div>
@@ -67,6 +67,10 @@ import MarkdownIt from 'markdown-it'
 import PPOCRPreview from './PPOCRPreview.vue'
 import ResultJsonView from './ResultJsonView.vue'
 import { clampPageNumber, findPageByNumber, pageCountOf } from '../utils/resultView.js'
+import {
+  createPreviewViewState,
+  reducePreviewViewState,
+} from '../utils/previewTabs.js'
 import { sanitizeHtml } from '../utils/sanitizeHtml.js'
 
 const props = defineProps({
@@ -87,7 +91,8 @@ const emit = defineEmits(['page-change', 'block-select'])
 
 const md = new MarkdownIt({ html: true, linkify: true, breaks: true }).enable('table')
 
-const viewMode = ref('md')
+const viewState = ref(createPreviewViewState())
+const viewMode = computed(() => viewState.value.mode)
 const visualZoom = ref(100)
 const blocksBodyRef = ref(null)
 const jsonViewRef = ref(null)
@@ -117,10 +122,15 @@ const currentPageBlocks = computed(() => {
   }))
 })
 
-function defaultViewMode() {
-  if (showVisualTab.value) return 'visual'
-  if (showBlocksTab.value) return 'blocks'
-  return 'md'
+function tabAvailability() {
+  return { showVisual: showVisualTab.value, showBlocks: showBlocksTab.value }
+}
+
+function selectView(mode) {
+  viewState.value = reducePreviewViewState(viewState.value, {
+    ...tabAvailability(),
+    selectedMode: mode,
+  })
 }
 
 function registerBlockRef(key, element) {
@@ -159,13 +169,28 @@ watch(
   },
 )
 
-// 切换任务或结果形态变化时重算默认视图；同任务后台刷新不打断当前页签。
-// 只看“是否已有页数据”，避免刷新时页数变化把用户页签重置。
+// 只有任务或引擎变化才重置用户主动选择的页签
+watch(
+  () => [props.taskId, props.engine],
+  () => {
+    visualZoom.value = 100
+    viewState.value = reducePreviewViewState(viewState.value, {
+      ...tabAvailability(),
+      identityChanged: true,
+    })
+  },
+)
+
+// 结果晚到 / 页数据形态变化：用户主动选过页签就保持，未选择时进入默认块视图。
+// 切换任务时 identity watch 先执行，这里再按新任务可用视图补一次默认。
 watch(
   () => [props.taskId, props.engine, props.mode, props.pages.length > 0],
   () => {
     visualZoom.value = 100
-    viewMode.value = defaultViewMode()
+    viewState.value = reducePreviewViewState(viewState.value, {
+      ...tabAvailability(),
+      displayChanged: true,
+    })
   },
   { immediate: true },
 )

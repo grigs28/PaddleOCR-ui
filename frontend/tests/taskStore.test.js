@@ -6,14 +6,37 @@ import { createPinia, setActivePinia } from 'pinia'
 
 import { useTaskStore } from '../src/stores/task.js'
 
-function responseFor(taskId, overrides = {}) {
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+// 详情端点是 /tasks/{id}，结果端点是 /tasks/{id}/result，列表是 /tasks
+function parseTaskUrl(url) {
+  if (url === '/api/v1/tasks') return { id: null, kind: 'list' }
+  const match = /^\/api\/v1\/tasks\/([^/?]+)(\/result)?$/.exec(url)
+  if (!match) return null
+  return { id: match[1], kind: match[2] ? 'result' : 'meta' }
+}
+
+function metaResponseFor(taskId, taskOverrides = {}, dataOverrides = {}) {
   return {
     data: {
       task: {
         id: taskId,
         input_filename: `source-${taskId}.pdf`,
         status: 'completed',
+        engine: 'vl16',
+        ...taskOverrides,
       },
+      result: '',
+      result_json: '',
+      ppocr_data: null,
+      ...dataOverrides,
+    },
+  }
+}
+
+function resultResponseFor(taskId, overrides = {}) {
+  return {
+    data: {
       result: `result-${taskId}`,
       result_json: `json-${taskId}`,
       ppocr_data: { taskId },
@@ -22,17 +45,30 @@ function responseFor(taskId, overrides = {}) {
   }
 }
 
-// 返回可手动 resolve/reject 的 axios.get mock，按 URL 记录 deferred
+// 可手动 resolve/reject 的 axios.get mock；按 "{taskId}:{meta|result}" 记录 deferred
 function mockDeferredGet(t) {
   const pending = new Map()
-  t.mock.method(axios, 'get', (url) => new Promise((resolve, reject) => {
-    pending.set(url, { resolve, reject })
-  }))
-  return pending
+  const calls = []
+  t.mock.method(axios, 'get', (url, config = {}) => {
+    const parsed = parseTaskUrl(url)
+    calls.push({ url, config, parsed })
+    return new Promise((resolve, reject) => {
+      if (!parsed) {
+        reject(new Error(`unexpected url: ${url}`))
+        return
+      }
+      pending.set(`${parsed.id}:${parsed.kind}`, { resolve, reject })
+    })
+  })
+  return { pending, calls }
 }
 
 function mockGetByUrl(t, handler) {
-  t.mock.method(axios, 'get', (url) => handler(url))
+  t.mock.method(axios, 'get', (url, config = {}) => handler(parseTaskUrl(url), config, url))
+}
+
+function defaultHandler() {
+  return async ({ id, kind }) => (kind === 'result' ? resultResponseFor(id) : metaResponseFor(id))
 }
 
 function freshStore() {
@@ -42,16 +78,18 @@ function freshStore() {
 
 test('快速切换 A→B：迟到的 A 响应不得覆盖 B 的结果与预览', async (t) => {
   const store = freshStore()
-  const pending = mockDeferredGet(t)
+  const { pending } = mockDeferredGet(t)
 
   const first = store.selectTask('A')
   const second = store.selectTask('B')
 
-  pending.get('/api/v1/tasks/B').resolve(responseFor('B'))
+  pending.get('B:meta').resolve(metaResponseFor('B'))
+  pending.get('B:result').resolve(resultResponseFor('B'))
   await second
 
   // A 的响应迟到，必须被丢弃
-  pending.get('/api/v1/tasks/A').resolve(responseFor('A'))
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  pending.get('A:result').resolve(resultResponseFor('A'))
   await first
 
   assert.equal(store.selectedTaskId, 'B')
@@ -61,11 +99,12 @@ test('快速切换 A→B：迟到的 A 响应不得覆盖 B 的结果与预览',
   assert.deepEqual(store.selectedPpocrData, { taskId: 'B' })
   assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/B/preview', type: 'pdf' })
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, false)
 })
 
-test('selectionLoading 只跟随最新请求，旧请求结束不改变它', async (t) => {
+test('selectionLoading 只跟随元数据请求，结果请求不改变它', async (t) => {
   const store = freshStore()
-  const pending = mockDeferredGet(t)
+  const { pending } = mockDeferredGet(t)
 
   const first = store.selectTask('A')
   assert.equal(store.selectionLoading, true)
@@ -73,37 +112,48 @@ test('selectionLoading 只跟随最新请求，旧请求结束不改变它', asy
   const second = store.selectTask('B')
   assert.equal(store.selectionLoading, true)
 
-  pending.get('/api/v1/tasks/B').resolve(responseFor('B'))
-  await second
+  // 结果先返回，但元数据仍在途：selectionLoading 必须保持 true
+  pending.get('B:result').resolve(resultResponseFor('B'))
+  await flush()
+  assert.equal(store.resultLoading, false)
+  assert.equal(store.selectionLoading, true)
+
+  pending.get('B:meta').resolve(metaResponseFor('B'))
+  await flush()
   assert.equal(store.selectionLoading, false)
 
   // 旧请求 A 此时才结束，不应把最近一次选择标记为 loading
-  pending.get('/api/v1/tasks/A').resolve(responseFor('A'))
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  pending.get('A:result').resolve(resultResponseFor('A'))
   await first
   assert.equal(store.selectionLoading, false)
+  await second
 })
 
 test('旧请求晚于新请求失败时，不得清空新选中结果', async (t) => {
   const store = freshStore()
-  const pending = mockDeferredGet(t)
+  const { pending } = mockDeferredGet(t)
 
   const first = store.selectTask('A')
   const second = store.selectTask('B')
 
-  pending.get('/api/v1/tasks/B').resolve(responseFor('B'))
+  pending.get('B:meta').resolve(metaResponseFor('B'))
+  pending.get('B:result').resolve(resultResponseFor('B'))
   await second
-  pending.get('/api/v1/tasks/A').reject(new Error('stale failure'))
+  pending.get('A:meta').reject(new Error('stale failure'))
+  pending.get('A:result').reject(new Error('stale failure'))
   await first
 
   assert.equal(store.selectedTaskId, 'B')
   assert.equal(store.selectedResult, 'result-B')
   assert.equal(store.selectedResultJson, 'json-B')
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultError, '')
 })
 
 test('selectTask(null) 清空全部结果、页码与活动块', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
 
   await store.selectTask('A')
   store.setCurrentPage(2, 'pdf')
@@ -122,11 +172,13 @@ test('selectTask(null) 清空全部结果、页码与活动块', async (t) => {
   assert.equal(store.activeBlockKey, null)
   assert.equal(store.syncSource, null)
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, false)
+  assert.equal(store.resultError, '')
 })
 
 test('removeTask 只清理当前选中任务的全部联动状态', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
 
   await store.selectTask('A')
   store.setCurrentPage(3, 'text')
@@ -151,7 +203,7 @@ test('removeTask 只清理当前选中任务的全部联动状态', async (t) =>
 
 test('clearTasks 清空任务列表与全部选中联动状态', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
 
   await store.selectTask('A')
   store.addActiveTask({ id: 'A', status: 'completed', created_at: '2026-01-01T00:00:00Z' })
@@ -172,26 +224,33 @@ test('clearTasks 清空任务列表与全部选中联动状态', async (t) => {
   assert.equal(store.syncSource, null)
 })
 
-test('clearSelectedTask 使在途请求无法再写状态', async (t) => {
+test('clearSelectedTask 中止在途请求且迟到响应无法再写状态', async (t) => {
   const store = freshStore()
-  const pending = mockDeferredGet(t)
+  const { pending, calls } = mockDeferredGet(t)
 
   const inFlight = store.selectTask('A')
   store.clearSelectedTask()
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, false)
+  // 元数据与结果两个请求都必须被 abort
+  const taskCalls = calls.filter((call) => call.parsed?.id === 'A')
+  assert.equal(taskCalls.length, 2)
+  assert.ok(taskCalls.every((call) => call.config.signal?.aborted))
 
-  pending.get('/api/v1/tasks/A').resolve(responseFor('A'))
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  pending.get('A:result').resolve(resultResponseFor('A'))
   await inFlight
 
   assert.equal(store.selectedTaskId, null)
   assert.equal(store.selectedResult, '')
   assert.equal(store.selectedResultJson, '')
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, false)
 })
 
 test('setCurrentPage 非法值不改变状态', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
   await store.selectTask('A')
   store.setCurrentPage(2, 'pdf')
   store.setActiveBlock('2:1:0', 'text')
@@ -206,7 +265,7 @@ test('setCurrentPage 非法值不改变状态', async (t) => {
 
 test('setCurrentPage 合法翻页清除旧活动块并记录 source', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
   await store.selectTask('A')
   store.setActiveBlock('1:0:0', 'text')
 
@@ -219,7 +278,7 @@ test('setCurrentPage 合法翻页清除旧活动块并记录 source', async (t) 
 
 test('setCurrentPage 同页重复上报保留活动块，仅更新 source', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A'))
+  mockGetByUrl(t, defaultHandler())
   await store.selectTask('A')
   store.setCurrentPage(2, 'pdf')
   store.setActiveBlock('2:1:0', 'text')
@@ -257,7 +316,7 @@ test('setPdfScale 只接受正数', () => {
 
 test('setPdfPageSize 只接受有效尺寸，切换任务时清空', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async (url) => responseFor(url.split('/').pop()))
+  mockGetByUrl(t, defaultHandler())
 
   store.setPdfPageSize({ width: 595.3, height: 841.9 })
   assert.deepEqual(store.pdfPageSize, { width: 595.3, height: 841.9 })
@@ -274,8 +333,10 @@ test('setPdfPageSize 只接受有效尺寸，切换任务时清空', async (t) =
 
 test('请求失败时清空旧结果并结束 loading，不残留串数据', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async (url) => {
-    if (url.endsWith('/A')) return responseFor('A')
+  mockGetByUrl(t, async ({ id, kind }) => {
+    if (id === 'A') {
+      return kind === 'result' ? resultResponseFor('A') : metaResponseFor('A')
+    }
     throw new Error('network down')
   })
 
@@ -295,11 +356,12 @@ test('请求失败时清空旧结果并结束 loading，不残留串数据', asy
   assert.equal(store.currentPage, 1)
   assert.equal(store.activeBlockKey, null)
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, false)
 })
 
 test('新选择会重置页码、活动块与同步来源', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async (url) => responseFor(url.split('/').pop()))
+  mockGetByUrl(t, defaultHandler())
 
   await store.selectTask('A')
   store.setCurrentPage(4, 'pdf')
@@ -316,37 +378,49 @@ test('新选择会重置页码、活动块与同步来源', async (t) => {
 
 test('同任务完成刷新保留阅读视图，且刷新期间不闪空', async (t) => {
   const store = freshStore()
-  let refreshResolve = null
-  let callCount = 0
-  t.mock.method(axios, 'get', () => {
-    callCount += 1
-    if (callCount === 1) return Promise.resolve(responseFor('A'))
-    return new Promise((resolve) => { refreshResolve = resolve })
+  let phase = 1
+  let refresh = null
+  mockGetByUrl(t, ({ id, kind }) => {
+    if (phase === 1) {
+      return kind === 'result' ? resultResponseFor(id) : metaResponseFor(id)
+    }
+    return new Promise((resolve, reject) => {
+      refresh = refresh || {}
+      refresh[kind] = { resolve, reject }
+    })
   })
 
   await store.selectTask('A')
   store.setCurrentPage(3, 'pdf')
   store.setActiveBlock('3:1:0', 'text')
 
-  const refresh = store.selectTask('A', { preserveView: true })
-  // 刷新在途时保留旧结果和阅读视图，避免结果区闪烁
+  phase = 2
+  const pendingRefresh = store.selectTask('A', { preserveView: true })
+  // 刷新在途时保留旧结果和阅读视图，避免结果区闪烁；selectionLoading 只表示元数据
   assert.equal(store.selectedTask.id, 'A')
   assert.equal(store.selectedResult, 'result-A')
   assert.equal(store.currentPage, 3)
   assert.equal(store.activeBlockKey, '3:1:0')
   assert.equal(store.selectionLoading, false)
+  assert.equal(store.resultLoading, true)
 
-  refreshResolve(responseFor('A', { result: 'result-A-fresh' }))
-  await refresh
+  refresh.meta.resolve(metaResponseFor('A'))
+  refresh.result.resolve(resultResponseFor('A', { result: 'result-A-fresh' }))
+  await pendingRefresh
 
   assert.equal(store.selectedResult, 'result-A-fresh')
   assert.equal(store.currentPage, 3)
   assert.equal(store.activeBlockKey, '3:1:0')
+  assert.equal(store.resultLoading, false)
 })
 
 test('updateTaskProgress 完成同任务时保留页码与活动块', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async () => responseFor('A', { result: 'result-A-fresh' }))
+  mockGetByUrl(t, async ({ id, kind }) => (
+    kind === 'result'
+      ? resultResponseFor(id, { result: 'result-A-fresh' })
+      : metaResponseFor(id)
+  ))
 
   await store.selectTask('A')
   store.addActiveTask({ id: 'A', status: 'processing', created_at: '2026-01-01T00:00:00Z' })
@@ -354,7 +428,7 @@ test('updateTaskProgress 完成同任务时保留页码与活动块', async (t) 
   store.setActiveBlock('5:2:0', 'text')
 
   store.updateTaskProgress('A', { status: 'completed', processing_time: 12 })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
 
   assert.equal(store.selectedTask.status, 'completed')
   assert.equal(store.selectedResult, 'result-A-fresh')
@@ -364,7 +438,7 @@ test('updateTaskProgress 完成同任务时保留页码与活动块', async (t) 
 
 test('preserveView 只对同一任务生效，切换新任务仍重置阅读视图', async (t) => {
   const store = freshStore()
-  mockGetByUrl(t, async (url) => responseFor(url.split('/').pop()))
+  mockGetByUrl(t, defaultHandler())
 
   await store.selectTask('A')
   store.setCurrentPage(4, 'pdf')
@@ -376,4 +450,238 @@ test('preserveView 只对同一任务生效，切换新任务仍重置阅读视�
   assert.equal(store.currentPage, 1)
   assert.equal(store.activeBlockKey, null)
   assert.equal(store.syncSource, null)
+})
+
+test('重结果未返回时，activeTasks 元数据与原文件预览已就绪', async (t) => {
+  const store = freshStore()
+  const { pending } = mockDeferredGet(t)
+  store.activeTasks = [{
+    id: 'A',
+    input_filename: 'source-A.pdf',
+    status: 'completed',
+    engine: 'vl16',
+    created_at: '2026-01-01T00:00:00Z',
+  }]
+
+  const pendingSelection = store.selectTask('A')
+  // selectTask 尚未 await，重结果也未 resolve，但预览已可渲染
+  assert.equal(store.selectedTask.id, 'A')
+  assert.equal(store.selectedTask.input_filename, 'source-A.pdf')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+  assert.equal(store.selectedResult, '')
+  assert.equal(store.selectionLoading, true)
+  assert.equal(store.resultLoading, true)
+
+  store.setCurrentPage(3, 'pdf')
+  store.setActiveBlock('3:1:0', 'text')
+
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  await flush()
+  assert.equal(store.selectionLoading, false)
+  assert.equal(store.selectedResult, '')
+  assert.equal(store.currentPage, 3)
+  assert.equal(store.activeBlockKey, '3:1:0')
+
+  pending.get('A:result').resolve(resultResponseFor('A'))
+  await pendingSelection
+
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.selectedResultJson, 'json-A')
+  assert.deepEqual(store.selectedPpocrData, { taskId: 'A' })
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+  // 结果到达不得改动阅读状态
+  assert.equal(store.currentPage, 3)
+  assert.equal(store.activeBlockKey, '3:1:0')
+})
+
+test('结果先到、元数据后到：轻量响应只写 task，不覆盖结果', async (t) => {
+  const store = freshStore()
+  const { pending } = mockDeferredGet(t)
+
+  const pendingSelection = store.selectTask('A')
+
+  pending.get('A:result').resolve(resultResponseFor('A'))
+  await flush()
+  assert.equal(store.resultLoading, false)
+  assert.equal(store.selectionLoading, true)
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.selectedResultJson, 'json-A')
+  assert.deepEqual(store.selectedPpocrData, { taskId: 'A' })
+
+  // 轻量响应即使携带 result 字段也必须被忽略，只写 task
+  pending.get('A:meta').resolve(metaResponseFor(
+    'A',
+    { status: 'completed' },
+    { result: 'meta-leak', result_json: 'meta-json-leak', ppocr_data: { leak: true } },
+  ))
+  await pendingSelection
+
+  assert.equal(store.selectedTask.id, 'A')
+  assert.equal(store.selectedTask.status, 'completed')
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.selectedResultJson, 'json-A')
+  assert.deepEqual(store.selectedPpocrData, { taskId: 'A' })
+})
+
+test('结果响应只写结果字段，不改 task、预览与阅读状态', async (t) => {
+  const store = freshStore()
+  const { pending } = mockDeferredGet(t)
+  store.activeTasks = [{
+    id: 'A',
+    input_filename: 'source-A.pdf',
+    status: 'processing',
+    engine: 'vl16',
+    created_at: '2026-01-01T00:00:00Z',
+  }]
+  const pendingSelection = store.selectTask('A')
+  pending.get('A:meta').resolve(metaResponseFor('A', { status: 'completed' }))
+  await flush()
+
+  store.setCurrentPage(2, 'pdf')
+  store.setActiveBlock('2:0:0', 'text')
+
+  // 结果响应夹带 task 字段也必须被忽略
+  pending.get('A:result').resolve({
+    data: {
+      task: { id: 'A', input_filename: 'other.docx', status: 'failed' },
+      result: 'result-A',
+      result_json: 'json-A',
+      ppocr_data: { taskId: 'A' },
+    },
+  })
+  await pendingSelection
+
+  assert.equal(store.selectedTask.status, 'completed')
+  assert.equal(store.selectedTask.input_filename, 'source-A.pdf')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+  assert.equal(store.currentPage, 2)
+  assert.equal(store.activeBlockKey, '2:0:0')
+  assert.equal(store.resultError, '')
+})
+
+test('结果失败只标记结果错误，不清原文件且保留阅读状态', async (t) => {
+  const store = freshStore()
+  const { pending } = mockDeferredGet(t)
+  store.activeTasks = [{
+    id: 'A',
+    input_filename: 'source-A.pdf',
+    status: 'completed',
+    engine: 'vl16',
+    created_at: '2026-01-01T00:00:00Z',
+  }]
+  const pendingSelection = store.selectTask('A')
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  await flush()
+
+  store.setCurrentPage(2, 'pdf')
+  store.setActiveBlock('2:0:0', 'pdf')
+  pending.get('A:result').reject(new Error('result 500'))
+  await pendingSelection
+
+  assert.equal(store.selectedTask.id, 'A')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+  assert.equal(store.selectedResult, '')
+  assert.equal(store.resultError, '结果加载失败')
+  assert.equal(store.resultLoading, false)
+  assert.equal(store.currentPage, 2)
+  assert.equal(store.activeBlockKey, '2:0:0')
+})
+
+test('A→B 快速切换会 abort A 的两个在途请求，且迟到的 A 不覆盖 B', async (t) => {
+  const store = freshStore()
+  const { pending, calls } = mockDeferredGet(t)
+
+  const first = store.selectTask('A')
+  const second = store.selectTask('B')
+
+  const aCalls = calls.filter((call) => call.parsed?.id === 'A')
+  assert.equal(aCalls.length, 2)
+  assert.ok(aCalls.every((call) => call.config.signal?.aborted), 'A 的请求必须被 abort')
+  const bCalls = calls.filter((call) => call.parsed?.id === 'B')
+  assert.equal(bCalls.length, 2)
+  assert.ok(bCalls.every((call) => !call.config.signal?.aborted), 'B 的请求不得被误取消')
+
+  pending.get('B:meta').resolve(metaResponseFor('B'))
+  pending.get('B:result').resolve(resultResponseFor('B'))
+  await second
+
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  pending.get('A:result').resolve(resultResponseFor('A'))
+  await first
+
+  assert.equal(store.selectedTaskId, 'B')
+  assert.equal(store.selectedTask.id, 'B')
+  assert.equal(store.selectedResult, 'result-B')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/B/preview', type: 'pdf' })
+})
+
+test('工作区重挂载 restoreFromApi 恢复未完成结果并保留阅读状态', async (t) => {
+  const store = freshStore()
+  // 模拟工作区卸载后仍保留的选中态：元数据与预览在，结果为空
+  store.selectedTaskId = 'A'
+  store.selectedTask = {
+    id: 'A',
+    input_filename: 'source-A.pdf',
+    status: 'completed',
+    engine: 'vl16',
+  }
+  store.selectedPreview = { url: '/api/v1/files/A/preview', type: 'pdf' }
+  store.currentPage = 4
+  store.activeBlockKey = '4:0:0'
+
+  const kinds = []
+  mockGetByUrl(t, async ({ id, kind }) => {
+    kinds.push(kind)
+    if (kind === 'list') {
+      return {
+        data: {
+          tasks: [{
+            id: 'A',
+            input_filename: 'source-A.pdf',
+            status: 'completed',
+            engine: 'vl16',
+            created_at: '2026-01-01T00:00:00Z',
+          }],
+        },
+      }
+    }
+    if (kind === 'result') return resultResponseFor('A')
+    return metaResponseFor('A')
+  })
+
+  await store.restoreFromApi()
+
+  assert.deepEqual(kinds, ['list', 'result'])
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.selectedResultJson, 'json-A')
+  assert.deepEqual(store.selectedPpocrData, { taskId: 'A' })
+  assert.equal(store.currentPage, 4)
+  assert.equal(store.activeBlockKey, '4:0:0')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+})
+
+test('restoreFromApi 在无选中任务时选中第一个任务', async (t) => {
+  const store = freshStore()
+  mockGetByUrl(t, async ({ id, kind }) => {
+    if (kind === 'list') {
+      return {
+        data: {
+          tasks: [{
+            id: 'A',
+            input_filename: 'source-A.pdf',
+            status: 'completed',
+            engine: 'vl16',
+            created_at: '2026-01-01T00:00:00Z',
+          }],
+        },
+      }
+    }
+    return kind === 'result' ? resultResponseFor(id) : metaResponseFor(id)
+  })
+
+  await store.restoreFromApi()
+
+  assert.equal(store.selectedTaskId, 'A')
+  assert.equal(store.selectedResult, 'result-A')
+  assert.equal(store.selectedTask.id, 'A')
 })

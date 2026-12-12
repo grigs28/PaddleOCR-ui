@@ -63,6 +63,8 @@
           <span v-if="engineLabel" class="ocr-engine-chip">{{ engineLabel }}</span>
           <span v-if="taskStore.selectionLoading" class="ocr-pane-note">加载中…</span>
           <span v-else-if="taskStore.selectedTaskId && !taskStore.selectedTask" class="ocr-pane-note is-error">加载失败</span>
+          <span v-else-if="taskStore.resultLoading" class="ocr-pane-note">结果加载中…</span>
+          <span v-else-if="taskStore.resultError" class="ocr-pane-note is-error">{{ taskStore.resultError }}</span>
         </div>
       </header>
       <div class="ocr-pane-body ocr-result-body">

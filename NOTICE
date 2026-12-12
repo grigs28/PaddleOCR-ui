@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.4
+PaddleOCR Web UI v1.5.5
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,8 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-12  v1.5.5 任务详情支持轻量元数据响应与独立结果端点；工作台优先显示
+           原文件，PDF 改为按需加载；结果失败不清空原文件。
 2026-12-12  vl16 引擎升级为 PaddleOCR-VL 1.8；新增 vl18 别名；OCR 请求 503/504
            退避重试；PDF 实际页数与总超时上限；71 部署 vLLM 两进程并确认
            max_num_input_imgs=null；08 生产切换到 PaddleOCR-VL 1.8。

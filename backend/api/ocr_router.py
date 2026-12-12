@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 from fastapi import APIRouter, Request, UploadFile, File, Form, HTTPException
@@ -206,11 +207,85 @@ async def list_tasks(request: Request, page: int = 1, size: int = 20):
         }
 
 
-@router.get("/tasks/{task_id}")
-async def get_task(task_id: int, request: Request):
-    """获取任务详情"""
-    user_id, is_admin = await _get_user_id_and_priority(request)
-    is_admin = is_admin == 2
+def _serialize_task(task: Task) -> dict:
+    """把 ORM 任务转成普通 dict，避免 ORM 对象离开 session 后继续使用。"""
+    return {
+        "id": task.id,
+        "status": task.status,
+        "task_type": task.task_type,
+        "input_filename": task.input_filename,
+        "input_file_size": task.input_file_size,
+        "output_formats": task.output_formats,
+        "engine": task.engine,
+        "progress": task.progress,
+        "page_current": task.page_current,
+        "page_total": task.page_total,
+        "error_message": task.error_message,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "started_at": task.started_at.isoformat() if task.started_at else None,
+        "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+        "processing_time": task.processing_time,
+    }
+
+
+def _read_task_results(result_path: str, engine: str, status: str) -> dict:
+    """同步读取结果文件；只接收普通值，由 ``asyncio.to_thread`` 调用。
+
+    不跨线程传递 AsyncSession/ORM 对象。磁盘读取和 JSON 解析在 worker 线程完成；
+    返回的 ``result_json`` 仍是字符串，HTTP 层序列化成本仍在事件循环上。
+    """
+    result_text = ""
+    result_json_text = ""
+    if status == "completed" and result_path:
+        md_path = os.path.join(result_path, "result.md")
+        if os.path.exists(md_path):
+            with open(md_path, "r", encoding="utf-8") as f:
+                result_text = f.read()
+        # 原始 JSON（优先级：原始响应 > 结构化数据 > ExportService 导出）
+        raw_json = os.path.join(result_path, "result.raw.json")
+        json_path = os.path.join(result_path, "result.json")
+        # 1) OCR 服务原始响应
+        if os.path.exists(raw_json):
+            target = raw_json
+        else:
+            # 2) MinerU：vlm/ 子目录下的原始 content_list.json
+            target = None
+            for root, _dirs, files in os.walk(result_path):
+                for f in files:
+                    if f.endswith("_content_list.json"):
+                        target = os.path.join(root, f)
+                        break
+                if target:
+                    break
+            # 3) 降级：ExportService 导出的 result.json
+            if not target:
+                target = json_path
+        if os.path.exists(target):
+            with open(target, "r", encoding="utf-8") as f:
+                result_json_text = f.read()
+
+    # PP-OCRv6 坐标数据（供前端可视化文字层渲染）
+    ppocr_data = None
+    if engine == "ppocrv6" and status == "completed" and result_path:
+        json_path = os.path.join(result_path, "ppocrv6_data.json")
+        if os.path.exists(json_path):
+            with open(json_path, "r", encoding="utf-8") as f:
+                ppocr_data = json.loads(f.read())
+
+    return {
+        "result": result_text,
+        "result_json": result_json_text,
+        "ppocr_data": ppocr_data,
+    }
+
+
+async def _get_task_info(task_id: int, request: Request) -> dict:
+    """查询当前用户可访问的任务，并返回普通 dict/字符串快照。
+
+    详情、轻量详情和独立结果端点共用同一查询与归属过滤，避免权限分叉。
+    """
+    user_id, priority = await _get_user_id_and_priority(request)
+    is_admin = priority == 2
     async with async_session() as session:
         query = select(Task).where(Task.id == task_id)
         if not is_admin:
@@ -220,67 +295,44 @@ async def get_task(task_id: int, request: Request):
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
 
-        # 读取结果
-        result_text = ""
-        result_json_text = ""
-        if task.status == "completed" and task.result_path:
-            md_path = os.path.join(task.result_path, "result.md")
-            if os.path.exists(md_path):
-                with open(md_path, "r", encoding="utf-8") as f:
-                    result_text = f.read()
-            # 原始 JSON（优先级：原始响应 > 结构化数据 > ExportService 导出）
-            raw_json = os.path.join(task.result_path, "result.raw.json")
-            json_path = os.path.join(task.result_path, "result.json")
-            # 1) OCR 服务原始响应
-            if os.path.exists(raw_json):
-                target = raw_json
-            else:
-                # 2) MinerU：vlm/ 子目录下的原始 content_list.json
-                target = None
-                for root, _dirs, files in os.walk(task.result_path):
-                    for f in files:
-                        if f.endswith("_content_list.json"):
-                            target = os.path.join(root, f)
-                            break
-                    if target:
-                        break
-                # 3) 降级：ExportService 导出的 result.json
-                if not target:
-                    target = json_path
-            if os.path.exists(target):
-                with open(target, "r", encoding="utf-8") as f:
-                    result_json_text = f.read()
-
-        # PP-OCRv6 坐标数据（供前端可视化文字层渲染）
-        ppocr_data = None
-        if task.engine == "ppocrv6" and task.status == "completed" and task.result_path:
-            json_path = os.path.join(task.result_path, "ppocrv6_data.json")
-            if os.path.exists(json_path):
-                with open(json_path, "r", encoding="utf-8") as f:
-                    ppocr_data = json.loads(f.read())
-
+        # 在 session 内完成 ORM 访问，线程里只传普通值
         return {
-            "task": {
-                "id": task.id,
-                "status": task.status,
-                "task_type": task.task_type,
-                "input_filename": task.input_filename,
-                "input_file_size": task.input_file_size,
-                "output_formats": task.output_formats,
-                "engine": task.engine,
-                "progress": task.progress,
-                "page_current": task.page_current,
-                "page_total": task.page_total,
-                "error_message": task.error_message,
-                "created_at": task.created_at.isoformat() if task.created_at else None,
-                "started_at": task.started_at.isoformat() if task.started_at else None,
-                "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-                "processing_time": task.processing_time,
-            },
-            "result": result_text,
-            "result_json": result_json_text,   # JSON 格式识别结果
-            "ppocr_data": ppocr_data,         # PP-OCRv6 可视化坐标数据（仅 ppocrv6 引擎有值）
+            "task": _serialize_task(task),
+            "result_path": task.result_path or "",
+            "engine": task.engine or "",
+            "status": task.status or "",
         }
+
+
+async def _load_task_results(task_info: dict) -> dict:
+    return await asyncio.to_thread(
+        _read_task_results,
+        task_info["result_path"],
+        task_info["engine"],
+        task_info["status"],
+    )
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(task_id: int, request: Request, include_results: bool = True):
+    """获取任务详情。
+
+    默认 ``include_results=true`` 保持旧响应不变；前端可传 false 只取元数据，
+    避免阻塞原文件预览。
+    """
+    task_info = await _get_task_info(task_id, request)
+    if include_results:
+        results = await _load_task_results(task_info)
+    else:
+        results = {"result": "", "result_json": "", "ppocr_data": None}
+    return {"task": task_info["task"], **results}
+
+
+@router.get("/tasks/{task_id}/result")
+async def get_task_result(task_id: int, request: Request):
+    """独立读取任务识别结果，认证与归属过滤与旧详情完全一致。"""
+    task_info = await _get_task_info(task_id, request)
+    return await _load_task_results(task_info)
 
 
 @router.delete("/tasks/{task_id}")
