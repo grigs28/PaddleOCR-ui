@@ -21,6 +21,7 @@ from controller.service import (
     EngineNotLoadedError,
     LeaseLostError,
     OwnerMismatchError,
+    ReleaseInProgressError,
     ServiceError,
 )
 from controller.tests.test_service import (
@@ -519,6 +520,302 @@ class StartupRecoveryTest(EngineRuntimeTestBase):
         with self.assertRaises(OwnerMismatchError):
             service.touch("vl", "new", "start")
         self.assertEqual(service.touch("vl", "hold", "end")["phase"], "end")
+
+
+class OwnerRecheckTest(EngineRuntimeTestBase):
+    async def test_periodic_probe_exception_enters_mismatch_then_recovers(self):
+        mode = {"value": "ok"}
+
+        async def probe():
+            if mode["value"] == "raise":
+                raise RuntimeError("probe down")
+            if mode["value"] == "mismatch":
+                return {
+                    "lifecycle_owner": "aster",
+                    "lease_management": True,
+                    "container_management": True,
+                }
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(probe=probe)
+        await service.startup_reconcile()
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "hold", "start")
+        stop_calls = list(self.engines.stop_calls)
+        release_calls = list(self.lease.release_calls)
+
+        mode["value"] = "raise"
+        self.clock.advance(31.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertEqual(self.engines.stop_calls, stop_calls)
+        self.assertEqual(self.lease.release_calls, release_calls)
+        self.assertIsNone(snapshot["release_retry_at"])
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+        mode["value"] = "ok"
+        self.clock.advance(31.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertNotEqual(snapshot["state"], "owner_mismatch")
+        self.assertIsNone(snapshot["last_error"])
+        self.assertEqual(snapshot["engines"]["vl"]["state"], "ready")
+
+        service.touch("vl", "hold", "end")
+        await self.settle()
+        self.assertIsNotNone(service._engine("vl").idle_timer)
+
+    async def test_owner_mismatch_cancels_existing_release_retry(self):
+        mode = {"value": "ok"}
+
+        async def probe():
+            if mode["value"] == "raise":
+                raise RuntimeError("probe down")
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(probe=probe)
+        await service.startup_reconcile()
+        await service.ensure("vl", "r1", 30)
+        self.engines.gpu_result = False
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+        self.assertIsNotNone(service.snapshot()["release_retry_at"])
+
+        mode["value"] = "raise"
+        self.clock.advance(31.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertIsNone(snapshot["release_retry_at"])
+        self.assertEqual(self.lease.release_calls, [])
+
+    async def test_periodic_probe_non_dict_is_fail_closed(self):
+        mode = {"value": "ok"}
+
+        async def probe():
+            if mode["value"] == "bad":
+                return "not-a-dict"
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(probe=probe)
+        await service.startup_reconcile()
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "hold", "start")
+
+        mode["value"] = "bad"
+        self.clock.advance(31.0)
+        await service.tick(self.clock.now)
+        self.assertEqual(service.snapshot()["state"], "owner_mismatch")
+        self.assertEqual(self.engines.stop_calls, [])
+        self.assertEqual(self.lease.release_calls, [])
+
+    async def test_release_verifies_owner_before_stopping_engines(self):
+        mode = {"value": "ok"}
+
+        async def probe():
+            if mode["value"] == "mismatch":
+                return {
+                    "lifecycle_owner": "aster",
+                    "lease_management": True,
+                    "container_management": True,
+                }
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(probe=probe)
+        await service.startup_reconcile()
+        await service.ensure("vl", "r1", 30)
+        self.engines.stop_calls.clear()
+        self.lease.release_calls.clear()
+
+        mode["value"] = "mismatch"
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+
+        snapshot = service.snapshot()
+        self.assertEqual(self.engines.stop_calls, [])
+        self.assertEqual(self.lease.release_calls, [])
+        self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertIsNone(snapshot["release_retry_at"])
+        operation = service.operation_status(operation_id)
+        self.assertEqual(operation["status"], "failed")
+        self.assertEqual(operation["error"], "owner_mismatch")
+
+    async def test_release_midway_mismatch_does_not_release_or_retry(self):
+        results = ["ok", "ok", "mismatch"]
+
+        async def probe():
+            value = results.pop(0) if results else "ok"
+            if value == "mismatch":
+                return {
+                    "lifecycle_owner": "aster",
+                    "lease_management": True,
+                    "container_management": True,
+                }
+            return {
+                "lifecycle_owner": "paddleocr-controller",
+                "lease_management": False,
+                "container_management": False,
+            }
+
+        service = self.make_service(probe=probe)
+        await service.startup_reconcile()
+        await service.ensure("vl", "r1", 30)
+        self.engines.stop_calls.clear()
+        self.lease.release_calls.clear()
+
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+
+        snapshot = service.snapshot()
+        # 停止前复核通过、停止后 release 前复核失配：不再 release/retry。
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+        self.assertEqual(self.lease.release_calls, [])
+        self.assertEqual(snapshot["state"], "owner_mismatch")
+        self.assertIsNone(snapshot["release_retry_at"])
+        operation = service.operation_status(operation_id)
+        self.assertEqual(operation["status"], "failed")
+        self.assertEqual(operation["error"], "owner_mismatch")
+
+
+class DrainRaceTest(EngineRuntimeTestBase):
+    async def test_ensure_during_draining_fails_fast_without_new_waiter(self):
+        from controller.service import ReleaseInProgressError
+
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        operation_id = service.request_release()
+        self.assertEqual(service.snapshot()["state"], "draining")
+
+        with self.assertRaises(ReleaseInProgressError):
+            await service.ensure("v6", "r2", 30)
+        self.assertEqual(service.snapshot()["ensure_waiters"], 0)
+
+        await service.wait_operation(operation_id)
+        self.assertEqual(service.snapshot()["state"], "idle")
+
+    async def test_cancelled_ensure_waiting_for_stopping_release_exits(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        self.engines.stop_gate = asyncio.Event()
+        operation_id = service.request_release()
+        await self.settle()
+        self.assertEqual(service.snapshot()["state"], "stopping")
+
+        waiter = asyncio.create_task(service.ensure("vl", "r2", 30))
+        await self.settle()
+        self.assertEqual(service.snapshot()["ensure_waiters"], 1)
+
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual(service.snapshot()["ensure_waiters"], 0)
+
+        self.engines.stop_gate.set()
+        await service.wait_operation(operation_id)
+        self.assertEqual(service.snapshot()["state"], "idle")
+
+
+class StopRetryConcurrencyTest(EngineRuntimeTestBase):
+    async def test_stop_retry_skips_engine_being_ensured(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "req-1", "start")
+        service.touch("vl", "req-1", "end")
+        await self.settle()
+
+        self.engines.stop_queue = [
+            EngineStopError({"vl": RuntimeError("stop failed")})
+        ]
+        await self.trigger_idle_deadline()
+        self.assertEqual(service.snapshot()["engines"]["vl"]["state"], "degraded")
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+
+        # 失败 stop 未更新容器状态；置为 exited 以确保 ensure 走真实 start。
+        for container in self.engines.containers["vl"]:
+            self.agent.states[container] = "exited"
+        # ensure 正在加载时 stop retry 到期：不得强制 stop 新引擎。
+        self.engines.start_gate = asyncio.Event()
+        waiter = asyncio.create_task(service.ensure("vl", "r2", 30))
+        await self.settle()
+        self.assertGreaterEqual(service.snapshot()["ensure_waiters"], 1)
+
+        self.clock.advance(5.0)
+        await service.tick(self.clock.now)
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+
+        self.engines.start_gate.set()
+        snapshot = await waiter
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+        # 加载完成后 stop retry 已清除；未到新的 5 秒空闲 deadline 前不得 stop。
+        self.clock.advance(0.5)
+        await service.tick(self.clock.now)
+        self.assertEqual(self.engines.stop_calls, ["vl"])
+        self.assertTrue(service.snapshot()["engines"]["vl"]["loaded"])
+
+    async def test_force_release_cancels_and_awaits_load_in_progress(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        self.engines.start_gate = asyncio.Event()
+        self.engines.start_gate_before_state = False
+        waiter = asyncio.create_task(service.ensure("v6", "r2", 30))
+        await self.settle()
+        self.assertIn("v6", self.engines.start_calls)
+        self.assertTrue(service._engine("v6").load_task is not None)
+
+        operation_id = service.request_release(force=True)
+        with self.assertRaises(ReleaseInProgressError):
+            await waiter
+        await service.wait_operation(operation_id)
+
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertIsNone(snapshot["lease"])
+        self.assertIn("v6", self.engines.stop_calls)
+        self.assertIsNone(service._engine("v6").load_task)
+        self.assertFalse(snapshot["engines"]["v6"]["loaded"])
+
+
+class StartupTransientTest(EngineRuntimeTestBase):
+    async def test_startup_docker_ps_failure_backs_off_then_recovers(self):
+        self.agent.error = RuntimeError("docker.ps down")
+        service = self.make_service()
+
+        snapshot = await service.startup_reconcile()
+        self.assertFalse(service._startup_done)
+        self.assertNotEqual(snapshot["state"], "error")
+        self.assertEqual(snapshot["last_error"], "reconcile_failed")
+        self.assertIsNotNone(snapshot["startup_retry_at"])
+
+        with self.assertRaises(ServiceError) as ctx:
+            await service.ensure("vl", "r1", 30)
+        self.assertEqual(ctx.exception.code, "startup_incomplete")
+
+        self.agent.error = None
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        self.assertTrue(service._startup_done)
+        self.assertEqual(service.snapshot()["state"], "idle")
+
+        snapshot = await service.ensure("vl", "r2", 30)
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
 
 
 class LifecycleCleanupTest(EngineRuntimeTestBase):

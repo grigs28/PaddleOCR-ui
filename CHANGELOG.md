@@ -20,8 +20,16 @@
 - v6 全局启用勾选与任务创建路由校验属于后续 1.5.10，不在本版本
 - 既有安全/权限/租约语义、DRY_RUN 三重闸门、watchdog 只 stop 受管容器且不 acquire/release 均保持不变
 
+### 修复
+- owner_mismatch 恢复：周期探针恢复有效后按 lease/loaded 清理 state、重建每引擎 idle timer 并持久化；探针异常/非 dict 一律 fail-closed 进入 mismatch，且取消既有 release retry
+- release 在停止引擎前与 `lease_client.release` 前强制复核 owner；owner 类错误不安排 release retry，进入 mismatch 时取消既有 retry 且不 stop/release
+- 修复 draining 阶段 ensure 与 release drain 互相等待的死锁：draining 时 ensure 立即 409/503 且不新增 waiter；等待 stopping/releasing 的 ensure 取消时必须传播并减少计数
+- stop retry 在引擎 load/waiters/activity/stop_pending 时跳过，并改用 force=False 遵守 generation，避免强制 stop 刚启动的新引擎
+- release/force release 取消并等待所有 load_task 后再 `docker.ps` 对账与 stop，启动中的容器不会被遗漏
+- startup `docker.ps`/stop 瞬时失败不再永久 error 或触发 watchdog 全域 stop，按 startup backoff 重试成功
+
 ### 测试
-- 控制器 313 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避、startup GPU/探针重试、lease_lost 受控恢复、owner_mismatch、recovery_until 与 shutdown/aclose 派生任务清理
+- 控制器 323 项、后端 44 项、前端 106 项全部通过，前端生产构建成功；新增覆盖严格 5 秒、ready hold、warmup_until、双向独立回收、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、引擎故障隔离、stop 退避与 retry/ensure 并发、drain 死锁与取消计数、release 前/中途 owner 失配、load 未完成 force release、startup `docker.ps`/stop 瞬时失败恢复、lease_lost 受控恢复、owner_mismatch 恢复/取消 retry、recovery_until 与 shutdown/aclose 派生任务清理
 
 ## [1.5.8] - 2026-12-12
 

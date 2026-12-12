@@ -235,13 +235,14 @@ class FakeEngineManager:
         self.stop_queue: list[object] = []
         self.start_gate: asyncio.Event | None = None
         self.stop_gate: asyncio.Event | None = None
+        self.start_gate_before_state = True
         self.start_advance_s = 0
         self.health_value = True
         self.gpu_result: object = True
 
     async def start(self, engine: str) -> bool:
         self.start_calls.append(engine)
-        if self.start_gate is not None:
+        if self.start_gate is not None and self.start_gate_before_state:
             await self.start_gate.wait()
         if self.start_queue:
             item = self.start_queue.pop(0)
@@ -251,6 +252,9 @@ class FakeEngineManager:
             self.clock.advance(self.start_advance_s)
         for container in self.containers[engine]:
             self.agent.states[container] = "running"
+        if self.start_gate is not None and not self.start_gate_before_state:
+            # 模拟容器已启动但 start 仍等待 health：release 必须取消/等待。
+            await self.start_gate.wait()
         self.events.append(("start", engine))
         return True
 
@@ -1635,11 +1639,15 @@ class StartupReconcileTest(ServiceTestBase):
         service = self.make_service()
         snapshot = await service.startup_reconcile()
         self.assertEqual(self.engines.stop_calls, ["v6", "vl"])
-        self.assertEqual(snapshot["state"], "error")
+        # stop 瞬时失败不是永久 error，也不置 startup_done/watchdog 全域停。
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertFalse(service._startup_done)
+        self.assertEqual(snapshot["last_error"], "startup_stop_failed")
+        self.assertIsNotNone(snapshot["startup_retry_at"])
         self.assertEqual(self.agent.states["vl-a"], "exited")
         self.assertEqual(self.agent.states["v6-a"], "running")
 
-    async def test_startup_stop_retry_success_stays_error(self):
+    async def test_startup_stop_retry_recovers_without_domain_error(self):
         self.agent.states = {
             "vl-a": "running",
             "vl-b": "running",
@@ -1650,13 +1658,16 @@ class StartupReconcileTest(ServiceTestBase):
         ]
         service = self.make_service()
         snapshot = await service.startup_reconcile()
-        self.assertEqual(snapshot["state"], "error")
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertNotEqual(snapshot["state"], "error")
         self.assertEqual(snapshot["last_error"], "startup_stop_failed")
+        self.assertFalse(service._startup_done)
 
         await self.tick_at(self.clock.now + timedelta(seconds=1))
         snapshot = service.snapshot()
-        self.assertEqual(snapshot["state"], "error")
-        self.assertEqual(snapshot["last_error"], "startup_stop_failed")
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertIsNone(snapshot["last_error"])
         self.assertEqual(self.engines.stop_calls, ["v6", "vl", "v6"])
         self.assertEqual(self.agent.states["v6-a"], "exited")
 

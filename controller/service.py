@@ -58,7 +58,7 @@ FATAL_ENGINE_STOP_ERRORS = frozenset({"stop_failed", "reconcile_failed"})
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_MAX_ACTIVITY_ENTRIES = 10000
 SAFE_OPERATION_ERROR_CODES = frozenset(
-    {"stop_failed", "gpu_busy", "reconcile_failed"}
+    {"stop_failed", "gpu_busy", "reconcile_failed", "owner_mismatch"}
 )
 DEFAULT_READY_HOLD_S = 5
 
@@ -443,6 +443,10 @@ class ControllerService:
         self._raise_if_fatal_for_ensure()
         await self._ensure_startup()
         self._raise_if_fatal_for_ensure()
+        # draining 阶段 release 仍在等待 ensure_waiters 归零；此时新增 waiter
+        # 会与 release 互相等待。必须在计数前立即拒绝，由网关稍后重试。
+        if self._state == "draining":
+            raise ReleaseInProgressError("正在释放，拒绝新的 ensure 等待者")
 
         targets = ENGINE_ORDER if engine == "both" else (engine,)
         self._ensure_waiters += 1
@@ -458,7 +462,11 @@ class ControllerService:
             deadline = self._now() + timedelta(seconds=wait_s)
             while True:
                 self._raise_if_fatal_for_ensure()
+                if self._state == "draining":
+                    raise ReleaseInProgressError("正在释放，拒绝新的 ensure")
                 if self._state in BLOCKED_RELEASE_STATES:
+                    # stopping/releasing 阶段 drain 已结束或跳过，等待是安全的；
+                    # 取消必须向上传播，finally 负责减少计数。
                     await self._await_active_release()
                     continue
                 now = self._now()
@@ -493,6 +501,8 @@ class ControllerService:
                 self._state = "loading"
             for target in targets:
                 self._raise_if_fatal_for_ensure()
+                if self._state == "draining":
+                    raise ReleaseInProgressError("正在释放，拒绝新的 ensure")
                 if self._state in BLOCKED_RELEASE_STATES:
                     await self._await_active_release()
                     self._raise_if_fatal_for_ensure()
@@ -539,10 +549,9 @@ class ControllerService:
     async def _await_active_release(self) -> None:
         operation = self._active_release
         if operation is not None and operation.task is not None:
-            try:
-                await asyncio.shield(operation.task)
-            except asyncio.CancelledError:
-                pass
+            # shield 只保护共享 release 任务；等待者自身的取消必须传播，
+            # 否则 finally 不会退出、ensure_waiters 不会被减少。
+            await asyncio.shield(operation.task)
         else:
             await self._sleep(self._poll_interval_s)
 
@@ -1196,9 +1205,26 @@ class ControllerService:
                         break
                     await self._sleep(self._drain_poll_interval_s)
 
+            # 停止引擎前强制复核 owner；失配时既不 stop 也不 release，且不
+            # 安排 release retry（owner 类错误 fail-closed 等待运维）。
+            await self._verify_owner_or_mismatch()
+
             self._state = "stopping"
             for engine in self._engine_runtimes:
                 self._cancel_idle_timer(engine)
+            # 取消并等待所有 load_task：启动中的引擎不能在被 release 遗漏后
+            # 继续变成新容器；取消后重新 docker.ps 对账再 stop。
+            load_tasks = [
+                runtime.load_task
+                for runtime in self._engine_runtimes.values()
+                if runtime.load_task is not None
+                and not runtime.load_task.done()
+            ]
+            for task in load_tasks:
+                self._release_cancelled_tasks.add(task)
+                task.cancel()
+            if load_tasks:
+                await asyncio.gather(*load_tasks, return_exceptions=True)
             # 等待已派发的引擎 stop 任务，避免 release 与最后的 stop 竞争。
             for runtime in self._engine_runtimes.values():
                 task = runtime.stop_task
@@ -1256,11 +1282,8 @@ class ControllerService:
                     operation, "gpu_busy", schedule_retry=True
                 )
                 raise ServiceError("整卡 GPU 未达标", code="gpu_busy")
-            if self._state == "owner_mismatch":
-                # owner 失配时绝不 release（避免与旧网关双管理）。
-                raise ServiceError(
-                    "5562 owner 不匹配，拒绝 release", code="owner_mismatch"
-                )
+            # release 前再次强制复核 owner：中途失配绝不 release。
+            await self._verify_owner_or_mismatch()
 
             if self._lease is not None:
                 await self._lease_client.release(self._lease)
@@ -1278,14 +1301,20 @@ class ControllerService:
         except Exception as exc:  # noqa: BLE001 - 保留租约，不写域 error
             error_code = self._stable_release_error_code(exc)
             # 稳定错误码写域级观测字段，但不把域 state 置为 error；引擎故障
-            # 只反映在各自 EngineRuntime.last_error。
-            self._last_error = error_code
+            # 只反映在各自 EngineRuntime.last_error。owner 失配保留其 fail-closed
+            # 细节，不覆盖为通用错误码。
+            if self._state != "owner_mismatch":
+                self._last_error = error_code
             operation.status = "failed"
             operation.error = error_code
             operation.finished_at = self._now().isoformat()
-            if self._release_retry_at is None:
-                # 任一失败都按退避重查；新 ensure/touch 会在未 stopping 时
-                # 取消该重试并复用租约。
+            if (
+                error_code != "owner_mismatch"
+                and self._state != "owner_mismatch"
+                and self._release_retry_at is None
+            ):
+                # 非 owner 失败按退避重查；owner_mismatch 必须 fail-closed
+                # 等待运维，且进入 mismatch 时已取消既有 retry。
                 self._schedule_release_retry()
             if self._state in BLOCKED_RELEASE_STATES or self._state not in (
                 "error",
@@ -1696,10 +1725,63 @@ class ControllerService:
             if runtime.loaded:
                 runtime.stop_retry_at = None
                 continue
+            # ensure/load/活动/已有 stop 进行时不得强制 stop：否则可能把刚
+            # 启动的新引擎杀掉。跳过本轮，交给 ensure 重新对账或稍后重试。
+            if (
+                runtime.stop_pending
+                or runtime.waiters > 0
+                or self.activity.active_count(engine) > 0
+                or (
+                    runtime.load_task is not None
+                    and not runtime.load_task.done()
+                )
+            ):
+                runtime.stop_retry_at = None
+                continue
             runtime.stop_retry_at = None
+            # force=False：遵守 generation 与 stop 锁内二次校验。
             await self._stop_engine_now(
-                engine, force=True, reason="stop_retry"
+                engine, force=False, reason="stop_retry"
             )
+
+    def _enter_owner_mismatch(self, detail: str = "owner_mismatch") -> None:
+        """进入 owner_mismatch：拒绝新动作、取消回收重试、不 stop/release。"""
+
+        self._state = "owner_mismatch"
+        self._last_error = detail
+        self._cancel_release_retry()
+        for engine in self._engine_runtimes:
+            self._cancel_idle_timer(engine)
+        self._persist_state()
+
+    async def _verify_owner_or_mismatch(self) -> None:
+        """运行期强制复核 owner；异常/非 dict/字段失配一律 fail-closed。"""
+
+        if not (
+            self.settings.takeover
+            and self.settings.write_operations_available
+        ):
+            return
+        if self._takeover_probe is None:
+            self._enter_owner_mismatch("owner_probe_failed")
+            raise OwnerMismatchError("owner 探针未配置")
+        try:
+            health = await self._takeover_probe()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 探针异常必须 fail-closed
+            self._enter_owner_mismatch("owner_probe_failed")
+            raise OwnerMismatchError("owner 探针失败") from None
+        if not isinstance(health, dict):
+            self._enter_owner_mismatch("owner_probe_failed")
+            raise OwnerMismatchError("owner 探针响应非法")
+        try:
+            self._validate_owner_fields(health)
+        except _OwnerFieldsMismatch as exc:
+            self._enter_owner_mismatch("owner_mismatch")
+            raise OwnerMismatchError(
+                f"5562 owner 不匹配: {exc.reason}"
+            ) from exc
 
     async def _maybe_owner_recheck(self, now: datetime) -> None:
         if not self.settings.takeover or not self.settings.write_operations_available:
@@ -1711,30 +1793,24 @@ class ControllerService:
         if self._owner_recheck_at is not None and now < self._owner_recheck_at:
             return
         self._owner_recheck_at = now + timedelta(seconds=self._owner_recheck_s)
-        if self._takeover_probe is None:
-            return
+        was_mismatch = self._state == "owner_mismatch"
         try:
-            health = await self._takeover_probe()
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - 周期探针瞬时失败不改变状态
-            self._last_error = "owner_probe_failed"
+            await self._verify_owner_or_mismatch()
+        except OwnerMismatchError:
             return
-        if not isinstance(health, dict):
-            self._last_error = "owner_probe_failed"
-            return
-        try:
-            self._validate_owner_fields(health)
-        except _OwnerFieldsMismatch:
-            self._state = "owner_mismatch"
-            self._last_error = "owner_mismatch"
-            for engine in self._engine_runtimes:
-                self._cancel_idle_timer(engine)
-            self._persist_state()
-            return
-        if self._state == "owner_mismatch":
+        if was_mismatch or self._state == "owner_mismatch":
+            # 恢复：按 lease/loaded 清理 state，重建每引擎 idle timer 并持久化。
             self._last_error = None
+            if self._lease is None:
+                self._state = "idle"
+            else:
+                self._state = "ready"
             self._refresh_domain_state()
+            for engine in self._engine_runtimes:
+                self._schedule_idle_timer_if_idle(engine, now)
+            self._persist_state()
+        elif self._last_error == "owner_probe_failed":
+            self._last_error = None
 
     async def _retry_error_cleanup(self) -> None:
         """error 下 stop 失败后，每个 tick 继续尝试清理受管引擎。
@@ -2042,6 +2118,7 @@ class ControllerService:
 
             self._startup_retry_at = None
             self._startup_backoff_s = self._startup_retry_base_s
+            self._last_error = None
             self._owner_recheck_at = self._now() + timedelta(
                 seconds=self._owner_recheck_s
             )
@@ -2071,22 +2148,18 @@ class ControllerService:
     async def _startup_stop_unleased(self) -> bool:
         """启动对账：停止未持租约的受管引擎。
 
-        Returns ``True`` 表示对账完成；``False`` 表示 GPA/启动对账暂不可用，
-        需要退避重试（不得变成永久 error）。
+        Returns ``True`` 表示对账完成；``False`` 表示 GPU/启动对账暂不可用，
+        需要退避重试（不得变成永久 error，也不能让 watchdog 全域 stop）。
         """
 
         try:
             states = await self._read_states()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - docker.ps 瞬时失败按 startup backoff 重试
             self._last_error = "reconcile_failed"
             for runtime in self._engine_runtimes.values():
                 runtime.loaded = False
-            if self.settings.takeover and self.settings.write_operations_available:
-                self._state = "error"
-                self._mark_cleanup_pending("startup", "reconcile_failed")
-            else:
-                self._state = "idle"
-            return True
+            self._state = "idle"
+            return False
 
         for engine, runtime in self._engine_runtimes.items():
             runtime.loaded = _engine_has_running(
@@ -2108,10 +2181,11 @@ class ControllerService:
                         "stop failed", code="stop_failed"
                     )
         if failures:
-            self._state = "error"
+            # stop 瞬时失败只记录引擎级 degraded，并按 startup backoff 重试；
+            # 不进入会触发 watchdog 全域停止的 error，也不置 startup_done。
+            self._state = "idle"
             self._last_error = "startup_stop_failed"
-            self._mark_cleanup_pending("startup", "startup_stop_failed")
-            return True
+            return False
         self._clear_cleanup()
         try:
             gpu_free = await self._engines.gpu_free_ok()

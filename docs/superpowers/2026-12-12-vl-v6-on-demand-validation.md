@@ -42,9 +42,18 @@
 - `/health` 使用 `health_snapshot()`：只返回 state/lease_held/engines/inflight/gpu；lease 身份、operation、retry 时间与引擎 `last_error` 仅在鉴权 `/status` 返回。watchdog 仍只认 `error/lease_lost`，不会因引擎级 degraded 或 owner_mismatch 停全部容器。
 - 配置新增 `OWNER_RECHECK_S`、`STOP_RETRY_BASE_S`、`RELEASE_RETRY_BASE_S`（env example 已同步），控制器 `__version__=0.2.0`。
 
+### 审查 Fix Round 1（2026-12-13）
+
+- owner_mismatch 恢复：有效健康后按 lease/loaded 清 state、重建每引擎 idle timer 并 persist；周期探针异常/非 dict 一律 fail-closed。
+- release 在停止前与 `lease_client.release` 前强制复核 owner；owner 类错误不排 release retry，进入 mismatch 取消既有 retry。
+- draining 阶段 ensure 立即 409/503 且不新增 waiter；等待 stopping/releasing 的 ensure 取消会传播 CancelledError 并在 finally 减少计数。
+- stop retry 在 load/waiters/activity/stop_pending 时跳过，并使用 force=False 遵守 generation。
+- release/force release 取消并等待全部 load_task 后再 `docker.ps` 对账，启动中容器不会被遗漏。
+- startup `docker.ps`/stop 瞬时失败改走 startup backoff 重试，不进入永久 error，watchdog 不会全域 stop。
+
 ### 测试（本地绿）
 
-- `python -m unittest discover -s controller/tests -t .`：**313/313**（基线 280 + 新增 33），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针重试、lease_lost 受控恢复、owner_mismatch、recovery_until、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
+- `python -m unittest discover -s controller/tests -t .`：**323/323**（基线 280 + 新增 43），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 
