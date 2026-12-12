@@ -25,10 +25,18 @@ export const useTaskStore = defineStore('task', {
   state: () => ({
     activeTasks: [],     // 所有任务（含已完成，不清空）
     selectedTaskId: null,
+    selectedTask: null,       // 当前选中任务的完整数据
     selectedResult: '',
     selectedResultJson: '',
     selectedPpocrData: null,  // PP-OCRv6 可视化坐标数据
     selectedPreview: null,  // { url, type: 'pdf'|'image' }
+    selectionLoading: false,
+    // 三窗格共享联动状态
+    currentPage: 1,
+    activeBlockKey: null,
+    syncSource: null,     // 'pdf' | 'text' | null，标记最近一次联动来源
+    pdfScale: 1,
+    _selectionSeq: 0,     // 单调递增的选择请求序号，只有最新请求可写状态
   }),
   getters: {
     sortedTasks: (state) => sortTasks(state.activeTasks),
@@ -42,22 +50,45 @@ export const useTaskStore = defineStore('task', {
       this.activeTasks.push(task)
       this.activeTasks = sortTasks(this.activeTasks)
     },
+    // 单一清理动作：清空选中任务及其全部联动状态，不处理请求序号
+    _resetSelection() {
+      this.selectedTaskId = null
+      this.selectedTask = null
+      this.selectedResult = ''
+      this.selectedResultJson = ''
+      this.selectedPpocrData = null
+      this.selectedPreview = null
+      this.currentPage = 1
+      this.activeBlockKey = null
+      this.syncSource = null
+    },
+    // 外部主动清空：同时作废所有在途请求
+    clearSelectedTask() {
+      this._selectionSeq += 1
+      this.selectionLoading = false
+      this._resetSelection()
+    },
     async selectTask(taskId) {
-      this.selectedTaskId = taskId
+      // 每次选择先递增序号并清空旧状态，避免切换期间继续显示上一个任务的结果
+      const requestId = ++this._selectionSeq
+      this._resetSelection()
+      this.selectedTaskId = taskId || null
       if (!taskId) {
-        this.selectedResult = ''
-        this.selectedPreview = null
-        this.selectedPpocrData = null
+        this.selectionLoading = false
         return
       }
+      this.selectionLoading = true
       try {
         const { data } = await axios.get(`/api/v1/tasks/${taskId}`)
+        // 只有最新请求且选中任务未变时才允许写入
+        if (requestId !== this._selectionSeq || this.selectedTaskId !== taskId) return
+        const task = data.task || data
+        this.selectedTask = task
         this.selectedPpocrData = data.ppocr_data || null
         this.selectedResult = data.result || ''
         this.selectedResultJson = data.result_json || ''
         // 构建原文件预览 URL
-        const task = data.task || data
-        if (task.input_filename) {
+        if (task && task.input_filename) {
           const ext = task.input_filename.split('.').pop().toLowerCase()
           if (['pdf'].includes(ext)) {
             this.selectedPreview = { url: `/api/v1/files/${taskId}/preview`, type: 'pdf' }
@@ -66,9 +97,31 @@ export const useTaskStore = defineStore('task', {
           }
         }
       } catch {
+        // 陈旧请求的失败不得清空当前最新选中的结果
+        if (requestId !== this._selectionSeq || this.selectedTaskId !== taskId) return
+        this.selectedTask = null
         this.selectedResult = ''
+        this.selectedResultJson = ''
+        this.selectedPpocrData = null
         this.selectedPreview = null
+      } finally {
+        // 只有最新请求可以结束 loading，避免旧请求提前把新请求标记为完成
+        if (requestId === this._selectionSeq) this.selectionLoading = false
       }
+    },
+    setCurrentPage(pageNumber, source = null) {
+      if (!Number.isInteger(pageNumber) || pageNumber < 1) return
+      this.currentPage = pageNumber
+      this.activeBlockKey = null
+      this.syncSource = source ?? null
+    },
+    setActiveBlock(key, source = null) {
+      this.activeBlockKey = key ?? null
+      this.syncSource = source ?? null
+    },
+    setPdfScale(scale) {
+      if (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0) return
+      this.pdfScale = scale
     },
     updateTaskProgress(taskId, data) {
       const task = this.activeTasks.find(t => t.id === taskId)
@@ -88,9 +141,7 @@ export const useTaskStore = defineStore('task', {
         if (data.status === 'cancelled') {
           this.activeTasks = this.activeTasks.filter(t => t.id !== taskId)
           if (this.selectedTaskId === taskId) {
-            this.selectedTaskId = null
-            this.selectedResult = ''
-            this.selectedPreview = null
+            this.clearSelectedTask()
           }
           return
         }
@@ -101,16 +152,12 @@ export const useTaskStore = defineStore('task', {
     removeTask(taskId) {
       this.activeTasks = this.activeTasks.filter(t => t.id !== taskId)
       if (this.selectedTaskId === taskId) {
-        this.selectedTaskId = null
-        this.selectedResult = ''
-        this.selectedPreview = null
+        this.clearSelectedTask()
       }
     },
     clearTasks() {
       this.activeTasks = []
-      this.selectedTaskId = null
-      this.selectedResult = ''
-      this.selectedPreview = null
+      this.clearSelectedTask()
     },
     async restoreFromApi() {
       await this.fetchActive()
