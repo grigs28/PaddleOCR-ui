@@ -48,7 +48,6 @@ IDLE_RELEASABLE_STATES = frozenset(
     {"idle", "ready", "serving", "acquiring", "loading"}
 )
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 DEFAULT_MAX_ACTIVITY_ENTRIES = 10000
 SAFE_OPERATION_ERROR_CODES = frozenset(
     {"stop_failed", "gpu_busy", "reconcile_failed"}
@@ -229,6 +228,8 @@ class ControllerService:
         # 只记录被 release 主动取消的加载任务；用弱引用避免无界增长。
         self._release_cancelled_tasks: weakref.WeakSet = weakref.WeakSet()
         self._cleanup_pending = False
+        self._cleanup_origin: str | None = None
+        self._cleanup_error_code: str | None = None
 
     # ------------------------------------------------------------------ clock
     def _now(self) -> datetime:
@@ -495,6 +496,31 @@ class ControllerService:
             self._state = "error"
             self._last_error = "engine_load_failed"
             raise ServiceError("引擎未就绪", code="engine_load_failed")
+        try:
+            # 长启动期间 lease 可能已丢失/到期或进入释放，必须在加入 loaded
+            # 前再次校验并停止刚启动的引擎。
+            self._raise_if_load_not_allowed()
+        except Exception:
+            stop_failed = False
+            try:
+                await self._engines.stop(engine)
+            except Exception:  # noqa: BLE001 - 保留残留清理任务
+                stop_failed = True
+            if stop_failed:
+                self._state = "error"
+                self._last_error = "engine_started_without_lease"
+                self._mark_cleanup_pending(
+                    "load", "engine_started_without_lease"
+                )
+            elif self._state not in (
+                "lease_lost",
+                "error",
+                *BLOCKED_RELEASE_STATES,
+            ):
+                self._state = "error"
+                self._last_error = "engine_started_without_lease"
+            self._persist_state()
+            raise
         self._loaded.add(engine)
 
     async def _read_states(self) -> dict[str, str]:
@@ -651,12 +677,12 @@ class ControllerService:
                         continue
                 self._loaded.discard(engine)
             if failures:
-                self._cleanup_pending = True
+                self._mark_cleanup_pending("release", "stop_failed")
                 names = ", ".join(sorted(failures))
                 raise ServiceError(
                     f"引擎停止失败: {names}", code="stop_failed"
                 )
-            self._cleanup_pending = False
+            self._clear_cleanup()
 
             self._state = "releasing"
             gpu_free = await self._engines.gpu_free_ok()
@@ -679,6 +705,8 @@ class ControllerService:
             raise
         except Exception as exc:  # noqa: BLE001 - 保留租约并进入 error
             error_code = self._stable_release_error_code(exc)
+            if error_code in ("stop_failed", "reconcile_failed"):
+                self._mark_cleanup_pending("release", error_code)
             self._state = "error"
             self._last_error = error_code
             operation.status = "failed"
@@ -694,6 +722,16 @@ class ControllerService:
         if isinstance(code, str) and code in SAFE_OPERATION_ERROR_CODES:
             return code
         return "release_failed"
+
+    def _mark_cleanup_pending(self, origin: str, code: str) -> None:
+        self._cleanup_pending = True
+        self._cleanup_origin = origin
+        self._cleanup_error_code = code
+
+    def _clear_cleanup(self) -> None:
+        self._cleanup_pending = False
+        self._cleanup_origin = None
+        self._cleanup_error_code = None
 
     def _cancel_waiters_and_activity(self) -> None:
         now = self._now()
@@ -849,13 +887,24 @@ class ControllerService:
         return self.snapshot()
 
     async def _retry_error_cleanup(self) -> None:
-        """error 下 stop 失败后，每个 tick 继续尝试清理受管引擎。"""
+        """error 下 stop 失败后，每个 tick 继续尝试清理受管引擎。
+
+        保留清理来源与原始稳定错误码：只有真正租约丢失（origin=lease_lost）
+        且清理完成才进入 lease_lost；release/startup 清理成功仍保持 error。
+        """
 
         if not self.settings.write_operations_available:
             return
+        origin = self._cleanup_origin
+        code = self._cleanup_error_code or "cleanup_failed"
         try:
             states = await self._read_states()
         except Exception:  # noqa: BLE001 - 保持 pending，下个 tick 再试
+            if origin == "lease_lost":
+                self._last_error = "lease_lost_reconcile_failed"
+            else:
+                self._last_error = code
+            self._persist_state()
             return
         failures: dict[str, Exception] = {}
         for engine in reversed(ENGINE_ORDER):
@@ -869,13 +918,20 @@ class ControllerService:
                     continue
                 self._loaded.discard(engine)
         if failures:
-            self._last_error = "lease_lost_stop_failed"
+            if origin == "lease_lost":
+                self._last_error = "lease_lost_stop_failed"
+            else:
+                self._last_error = code
             self._persist_state()
             return
-        self._cleanup_pending = False
-        if self._lease is None:
+
+        self._clear_cleanup()
+        if origin == "lease_lost" and self._lease is None:
             self._state = "lease_lost"
             self._last_error = "lease_lost"
+        else:
+            self._state = "error"
+            self._last_error = code
         self._persist_state()
 
     def _can_idle_release(self, now: datetime) -> bool:
@@ -991,16 +1047,17 @@ class ControllerService:
 
         if failures or reconcile_failed:
             self._state = "error"
-            self._cleanup_pending = True
             if reconcile_failed:
                 self._last_error = "lease_lost_reconcile_failed"
             else:
                 self._last_error = "lease_lost_stop_failed"
+            self._mark_cleanup_pending("lease_lost", self._last_error)
             self._persist_state()
             return
-        self._cleanup_pending = False
-        if was_error:
-            self._state = "error"
+        # 真正的租约丢失且清理完成才进入 lease_lost；首次与重试成功一致。
+        self._clear_cleanup()
+        self._state = "lease_lost"
+        self._last_error = "lease_lost"
         self._persist_state()
 
     # ------------------------------------------------------------- reconcile
@@ -1072,6 +1129,7 @@ class ControllerService:
             self._last_error = "reconcile_failed"
             if self.settings.takeover and self.settings.write_operations_available:
                 self._state = "error"
+                self._mark_cleanup_pending("startup", "reconcile_failed")
             else:
                 self._loaded.clear()
                 self._state = "idle"
@@ -1097,10 +1155,10 @@ class ControllerService:
                 self._loaded.discard(engine)
         if failures:
             self._state = "error"
-            self._cleanup_pending = True
             self._last_error = "startup_stop_failed"
+            self._mark_cleanup_pending("startup", "startup_stop_failed")
             return
-        self._cleanup_pending = False
+        self._clear_cleanup()
         try:
             gpu_free = await self._engines.gpu_free_ok()
         except Exception:  # noqa: BLE001 - GPU 不可用不得当空闲
