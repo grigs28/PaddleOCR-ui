@@ -111,8 +111,11 @@ export const useTaskStore = defineStore('task', {
     },
     setCurrentPage(pageNumber, source = null) {
       if (!Number.isInteger(pageNumber) || pageNumber < 1) return
-      this.currentPage = pageNumber
-      this.activeBlockKey = null
+      // 同页重复上报只更新同步来源，避免误清当前块高亮
+      if (pageNumber !== this.currentPage) {
+        this.currentPage = pageNumber
+        this.activeBlockKey = null
+      }
       this.syncSource = source ?? null
     },
     setActiveBlock(key, source = null) {

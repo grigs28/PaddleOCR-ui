@@ -217,6 +217,20 @@ test('setCurrentPage 合法翻页清除旧活动块并记录 source', async (t) 
   assert.equal(store.syncSource, 'pdf')
 })
 
+test('setCurrentPage 同页重复上报保留活动块，仅更新 source', async (t) => {
+  const store = freshStore()
+  mockGetByUrl(t, async () => responseFor('A'))
+  await store.selectTask('A')
+  store.setCurrentPage(2, 'pdf')
+  store.setActiveBlock('2:1:0', 'text')
+
+  store.setCurrentPage(2, 'pdf')
+
+  assert.equal(store.currentPage, 2)
+  assert.equal(store.activeBlockKey, '2:1:0')
+  assert.equal(store.syncSource, 'pdf')
+})
+
 test('setActiveBlock 记录 key 与 source', () => {
   const store = freshStore()
 
