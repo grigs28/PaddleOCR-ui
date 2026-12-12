@@ -33,8 +33,9 @@ Copyright (c) 2026 grigs28
 变更记录：
 
 2026-12-12  v1.5.8 MinerU content_list 开放块视图与 PDF 0–1000 坐标双向联动；
-           表格保留 table_body，图片/图表不伪造 URL；VL/PP 坐标语义、
-           外部 OCR API、权限与下载契约不变，未新增依赖。
+           表格按 caption/table_body/footnote 完整保留，图片/图表保留
+           caption+content 且不伪造 URL；混合缺失 page_idx 时整篇回退
+           legacy，不静默丢块；外部 OCR API、权限与下载契约不变。
 2026-12-12  v1.5.7 legacy 长 Markdown 按顶层块原始行区间分块，首帧只渲染第一段、
            后续逐帧追加并复用整篇 references；复制/下载、VL/PP 联动和外部
            OCR 契约不变，未新增依赖。

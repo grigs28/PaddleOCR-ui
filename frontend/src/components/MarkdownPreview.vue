@@ -36,7 +36,7 @@
       <div v-else class="markdown-empty">暂无可视化文字层</div>
     </div>
 
-    <!-- VL 块视图：只渲染当前页块 -->
+    <!-- VL/MinerU 块视图：只渲染当前页块 -->
     <div v-else-if="viewMode === 'blocks'" ref="blocksBodyRef" class="markdown-body-area markdown-blocks">
       <div v-if="!currentPageData" class="markdown-empty">暂无可用的分页结果</div>
       <div v-else-if="currentPageBlocks.length === 0" class="markdown-empty">本页没有可显示的块</div>

@@ -186,6 +186,33 @@ test('MinerU：缺少 page_idx 时返回 legacy 模式', () => {
   assert.deepEqual(result.pages, [])
 })
 
+test('MinerU：部分块缺 page_idx 时整篇 legacy，不静默丢块且保留 raw', () => {
+  const mixed = [
+    { type: 'text', text: '有页码', page_idx: 0, bbox: [0, 0, 500, 100] },
+    { type: 'text', text: '缺页码', bbox: [0, 100, 500, 200] },
+    { type: 'text', text: '非法页码', page_idx: '1', bbox: [0, 200, 500, 300] },
+  ]
+
+  const result = normalizeOcrResult({ engine: 'mineru', resultJson: mixed })
+
+  assert.equal(result.mode, 'legacy')
+  assert.equal(result.error, null)
+  assert.deepEqual(result.pages, [])
+  assert.equal(result.raw, mixed)
+
+  // 数组中的非对象项同样不能让其他块进入 blocks，否则会静默丢块
+  const withNull = [...mixed, null]
+  const nullResult = normalizeOcrResult({ engine: 'mineru', resultJson: withNull })
+  assert.equal(nullResult.mode, 'legacy')
+  assert.deepEqual(nullResult.pages, [])
+  assert.equal(nullResult.raw, withNull)
+
+  // 空数组也保持 legacy，而非生成 0 页 blocks
+  const emptyResult = normalizeOcrResult({ engine: 'mineru', resultJson: [] })
+  assert.equal(emptyResult.mode, 'legacy')
+  assert.deepEqual(emptyResult.pages, [])
+})
+
 test('MinerU：每页标记 mineru-1000 坐标空间，跳页/空页仍保留', () => {
   const result = normalizeOcrResult({
     engine: 'mineru',
@@ -227,6 +254,7 @@ test('MinerU：内容适配保留 table_body/list_items，图片图表用内容�
         type: 'table',
         table_body: tableBody,
         table_caption: ['表 1'],
+        table_footnote: ['注：表注'],
         img_path: 'images/table.jpg',
         page_idx: 0,
         bbox: [10, 300, 500, 500],
@@ -272,13 +300,21 @@ test('MinerU：内容适配保留 table_body/list_items，图片图表用内容�
   assert.equal(byLabel('footer')[0].content, '页脚')
   assert.equal(byLabel('page_number')[0].content, '12')
   assert.equal(byLabel('list')[0].content, '第一项\n\n第二项')
-  assert.equal(byLabel('table')[0].content, tableBody)
   assert.equal(blocks.find((block) => block.label === 'table').raw.img_path, 'images/table.jpg')
   assert.equal(byLabel('equation')[0].content, '$$x = 1$$')
 
+  // 表格：caption 在前、table_body 居中、footnote 在后，三者都不丢失
+  const tableContent = byLabel('table')[0].content
+  assert.equal(tableContent.includes(tableBody), true)
+  assert.equal(tableContent.startsWith('表 1'), true)
+  assert.ok(tableContent.indexOf('表 1') < tableContent.indexOf('<table>'))
+  assert.ok(tableContent.indexOf('<table>') < tableContent.indexOf('注：表注'))
+
+  // 图片/图表：content 存在时也不丢 caption
   const [described, captioned] = byLabel('image')
-  assert.equal(described.content, '图片描述')
+  assert.equal(described.content, '图 2\n\n图片描述')
   assert.equal(captioned.content, '仅有图注')
+  assert.equal(byLabel('chart')[0].content.startsWith('图 1 节能方法'), true)
   assert.equal(byLabel('chart')[0].content.includes('| 改造后 | 低 |'), true)
 
   // 内容适配不把 img_path 伪造成图片 URL

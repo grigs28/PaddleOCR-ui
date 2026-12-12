@@ -168,8 +168,12 @@ function isValidPageIndex(value) {
   return Number.isInteger(value) && value >= 0
 }
 
-function joinTextParts(values) {
-  if (!Array.isArray(values)) return ''
+function joinTextParts(...groups) {
+  const values = []
+  for (const group of groups) {
+    if (Array.isArray(group)) values.push(...group)
+    else if (group != null) values.push(group)
+  }
   return values
     .map((value) => toContent(value))
     .filter((value) => value !== '')
@@ -177,17 +181,19 @@ function joinTextParts(values) {
 }
 
 /**
- * MinerU 块内容适配：表格保留 table_body HTML，列表取 list_items，
- * 图片/图表优先 content，其次 caption；绝不把 img_path 拼成伪造图片 URL。
+ * MinerU 块内容适配，尽量保留原始内容：
+ * - table：caption 在前、table_body 居中、footnote 在后；
+ * - list：list_items；
+ * - image/chart：caption、content、footnote 都保留。
+ * 绝不把 img_path 拼成伪造图片 URL。
  */
 function mineruBlockContent(item) {
   if (!item || typeof item !== 'object') return ''
   const type = toContent(item.type).toLowerCase()
 
   if (type === 'table') {
-    const body = toContent(item.table_body)
-    if (body) return body
-    return joinTextParts(item.table_caption) || toContent(item.text)
+    const body = toContent(item.table_body) || toContent(item.text)
+    return joinTextParts(item.table_caption, body, item.table_footnote)
   }
 
   if (type === 'list') {
@@ -195,10 +201,9 @@ function mineruBlockContent(item) {
   }
 
   if (type === 'image' || type === 'chart') {
-    const content = toContent(item.content)
-    if (content) return content
     const captions = type === 'image' ? item.image_caption : item.chart_caption
-    return joinTextParts(captions) || toContent(item.text)
+    const footnotes = type === 'image' ? item.image_footnote : item.chart_footnote
+    return joinTextParts(captions, item.content, footnotes) || toContent(item.text)
   }
 
   return toContent(item.text)
@@ -213,10 +218,12 @@ function normalizeMineru(input) {
     return { pages: [], mode: 'legacy', raw: parsed.value, error: '缺少 content_list' }
   }
 
-  const hasPageIdx = items.some(
+  // 只有所有条目都有合法 page_idx 才进入块视图；混合缺失时整篇 legacy，
+  // 避免按页分组时把缺页码的块静默丢弃。
+  const hasAllPageIdx = items.length > 0 && items.every(
     (item) => item && typeof item === 'object' && isValidPageIndex(item.page_idx),
   )
-  if (!hasPageIdx) {
+  if (!hasAllPageIdx) {
     return { pages: [], mode: 'legacy', raw: parsed.value, error: null }
   }
 
