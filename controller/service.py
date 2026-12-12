@@ -2084,8 +2084,12 @@ class ControllerService:
                 try:
                     states = await self._read_states()
                 except Exception:  # noqa: BLE001 - 无法确认引擎状态
-                    self._state = "error"
+                    # adopted 分支的 docker.ps 瞬时失败同样按 startup backoff
+                    # 重试；不得进入永久 error，也不置 startup_done。
+                    self._state = "idle"
                     self._last_error = "reconcile_failed"
+                    self._schedule_startup_retry()
+                    self._persist_state()
                     return self.snapshot()
                 for engine, runtime in self._engine_runtimes.items():
                     runtime.loaded = False

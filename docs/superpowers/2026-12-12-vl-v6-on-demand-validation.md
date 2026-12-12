@@ -50,10 +50,11 @@
 - stop retry 在 load/waiters/activity/stop_pending 时跳过，并使用 force=False 遵守 generation。
 - release/force release 取消并等待全部 load_task 后再 `docker.ps` 对账，启动中容器不会被遗漏。
 - startup `docker.ps`/stop 瞬时失败改走 startup backoff 重试，不进入永久 error，watchdog 不会全域 stop。
+- Fix Round 2：adopted stored-lease 分支 `docker.ps` 失败也回 idle + `_schedule_startup_retry()`，不置 startup_done；新增退避恢复测试。
 
 ### 测试（本地绿）
 
-- `python -m unittest discover -s controller/tests -t .`：**323/323**（基线 280 + 新增 43），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
+- `python -m unittest discover -s controller/tests -t .`：**324/324**（基线 280 + 新增 44），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与取消 release retry、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段、watchdog 不全域停。
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 

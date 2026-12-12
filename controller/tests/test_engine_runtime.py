@@ -16,7 +16,8 @@ import unittest
 from datetime import timedelta
 
 from controller.engines import EngineStartTimeout, EngineStopError
-from controller.lease import LeaseError
+from controller.lease import LeaseError, LeaseInfo
+from controller.state import StateStore
 from controller.service import (
     EngineNotLoadedError,
     LeaseLostError,
@@ -816,6 +817,57 @@ class StartupTransientTest(EngineRuntimeTestBase):
 
         snapshot = await service.ensure("vl", "r2", 30)
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+
+class AdoptedLeaseRecoveryTest(EngineRuntimeTestBase):
+    async def test_adopted_lease_docker_ps_failure_backs_off_then_recovers(self):
+        store = StateStore(self.tmp_path / "state.json")
+        store.save(
+            {
+                "lease_id": "lease-adopted",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseInfo(
+                lease_id="lease-adopted",
+                epoch=7,
+                server_id="srv-71",
+                gpus=[0],
+                workers=1,
+                expires_at=self.clock.timestamp() + 3600,
+            )
+        ]
+        self.agent.error = RuntimeError("docker.ps down")
+        service = self.make_service(state_store=store)
+
+        snapshot = await service.startup_reconcile()
+        self.assertFalse(service._startup_done)
+        self.assertNotEqual(snapshot["state"], "error")
+        self.assertEqual(snapshot["state"], "idle")
+        self.assertEqual(snapshot["last_error"], "reconcile_failed")
+        self.assertIsNotNone(snapshot["startup_retry_at"])
+        self.assertIsNotNone(snapshot["lease"])
+
+        with self.assertRaises(ServiceError) as ctx:
+            await service.ensure("vl", "r1", 30)
+        self.assertEqual(ctx.exception.code, "startup_incomplete")
+
+        self.agent.error = None
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+        self.assertIsNone(snapshot["startup_retry_at"])
 
 
 class LifecycleCleanupTest(EngineRuntimeTestBase):
