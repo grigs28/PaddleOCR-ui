@@ -82,7 +82,7 @@ bash start.sh
 - `POST /api/v1/files/{id}/preview/ensure`（ready 200、转换中 202、不支持 409）、`GET .../preview/status`、`GET .../original`；原 `GET .../preview` 对 Office 仅在 ready 时返回缓存 PDF，未 ready 返回 409 且绝不同步转换。
 - 每 task 单飞、全局转换并发 1；用户 ensure 优先于后台预热；只允许 completed 任务，`priority=1`（API 任务）不预热。
 - 独立超时 `office_preview_timeout`（默认 180 秒，已加入管理面板白名单）；转换在结果目录内独立临时目录完成，校验非空与 `%PDF` 头后 `os.replace` 原子发布，失败/取消会 kill 并等待 LibreOffice 子进程、清理 profile。
-- Office 直转完成后后台预热，不延迟任务完成；MinerU / PP-OCRv6 的 Office 临时 PDF 删除前保存到结果目录。结果 ZIP 与批量下载排除 `.preview`。
+- Office 直转完成后后台预热，不延迟任务完成；MinerU / PP-OCRv6 的 DOC/DOCX 转换 PDF 删除前发布到 `.preview/preview.pdf`（仅此格式，不向结果目录或 ZIP 新增文件）。结果 ZIP 与批量下载排除 `.preview`。
 - 状态只存进程内，不新增数据库字段；进程重启后已有缓存仍为 ready，无缓存可由用户 ensure 重新生成。
 
 ### 三引擎路由

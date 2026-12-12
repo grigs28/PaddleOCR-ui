@@ -672,7 +672,7 @@ test('工作区重挂载 restoreFromApi 恢复未完成结果并保留阅读状�
 
   await store.restoreFromApi()
 
-  assert.deepEqual(kinds, ['list', 'result'])
+  assert.deepEqual(kinds, ['list', 'meta', 'result'])
   assert.equal(store.selectedResult, 'result-A')
   assert.equal(store.selectedResultJson, 'json-A')
   assert.deepEqual(store.selectedPpocrData, { taskId: 'A' })
@@ -810,6 +810,7 @@ test('office running 时有界轮询，ready 后停止并复用 PDF 预览 URL',
   const store = freshStore()
   const timers = mockOfficeTimers(t)
   mockGetByUrl(t, officeGetHandler({
+    tasks: [{ id: 'A', input_filename: 'report.docx', status: 'completed', engine: 'vl16' }],
     statusSequence: [{ status: 'running' }, { status: 'ready' }],
   }))
   mockOfficePost(t, async () => ({ data: { status: 'running' } }))
@@ -990,4 +991,84 @@ test('未完成 DOCX 不 ensure，提示任务完成后可预览', async (t) => 
   assert.equal(store.officePreview.status, 'idle')
   assert.equal(store.officePreview.error, 'task_not_completed')
   assert.equal(posts.length, 0, '未完成任务不得调用 ensure')
+})
+
+test('restoreFromApi 刷新 processing DOCX 元数据并在完成后 ensure', async (t) => {
+  const store = freshStore()
+  mockOfficeTimers(t)
+  store.selectedTaskId = 'A'
+  store.selectedTask = {
+    id: 'A', input_filename: 'report.docx', status: 'processing', engine: 'vl16',
+  }
+  store.selectedPreview = { url: '/api/v1/files/A/preview', type: 'office' }
+  store.officePreview = { taskId: 'A', status: 'idle', error: 'task_not_completed' }
+  store.currentPage = 4
+  store.activeBlockKey = '4:0:0'
+  const kinds = []
+  mockGetByUrl(t, async (parsed) => {
+    kinds.push(parsed.kind)
+    if (parsed.kind === 'list') {
+      return {
+        data: {
+          tasks: [{
+            id: 'A', input_filename: 'report.docx', status: 'completed',
+            engine: 'vl16', created_at: '2026-01-01T00:00:00Z',
+          }],
+        },
+      }
+    }
+    if (parsed.kind === 'result') return resultResponseFor('A')
+    return metaResponseFor('A', { input_filename: 'report.docx', status: 'completed' })
+  })
+  const posts = mockOfficePost(t, async () => ({ data: { status: 'running' } }))
+
+  await store.restoreFromApi()
+  await flushMicro()
+
+  assert.ok(kinds.includes('meta'), '恢复必须刷新元数据')
+  assert.equal(store.selectedTask.status, 'completed')
+  assert.equal(posts.length, 1, '刷新为 completed 后必须 ensure')
+  assert.equal(store.officePreview.status, 'running')
+  assert.equal(store.currentPage, 4, '刷新元数据不得重置阅读状态')
+  assert.equal(store.activeBlockKey, '4:0:0')
+})
+
+test('ensure 未 resolve 时卸载再恢复，响应 running 后正常轮询到 ready', async (t) => {
+  const store = freshStore()
+  const timers = mockOfficeTimers(t)
+  mockGetByUrl(t, officeGetHandler({
+    tasks: [{ id: 'A', input_filename: 'report.docx', status: 'completed', engine: 'vl16' }],
+    statusSequence: [{ status: 'running' }, { status: 'ready' }],
+  }))
+  let resolveEnsure = null
+  const posts = mockOfficePost(t, () => new Promise((resolve) => { resolveEnsure = resolve }))
+  store.activeTasks = [
+    { id: 'A', input_filename: 'report.docx', status: 'completed', engine: 'vl16' },
+  ]
+
+  await store.selectTask('A')
+  await flushMicro()
+  assert.equal(posts.length, 1)
+  assert.ok(resolveEnsure, 'ensure 应处于在途状态')
+
+  // 卸载：暂停轮询；随后工作区恢复（元数据刷新）
+  store.stopOfficePolling()
+  await store.restoreFromApi()
+  await flushMicro()
+  assert.equal(posts.length, 1, '在途 ensure 不得重复发起')
+
+  // 在途 ensure 此刻才返回 running：恢复后的状态必须能重新排轮询
+  resolveEnsure({ data: { status: 'running' } })
+  await flushMicro()
+  assert.equal(store._officePollTimer != null, true, '恢复后必须重新安排轮询')
+
+  timers.shift()()
+  await flushMicro()
+  assert.equal(store.officePreview.status, 'running')
+  assert.equal(timers.length, 1, 'running 需继续轮询')
+
+  timers.shift()()
+  await flushMicro()
+  assert.equal(store.officePreview.status, 'ready')
+  assert.equal(store._officePollTimer, null, 'ready 后停止轮询')
 })

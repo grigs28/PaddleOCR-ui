@@ -16,7 +16,9 @@ from backend.models.task import Task
 from backend.services.ocr_client import ocr_client
 from backend.services.pdf_docx import generate_docx, should_use_pdf_docx_direct
 from backend.services.progress_estimator import progress_estimator
-from backend.services.preview_service import PreviewRequest, preview_service
+from backend.services.preview_service import (
+    PREVIEW_DIRNAME, PREVIEW_FILENAME, PreviewRequest, preview_service,
+)
 from backend.services.doc_converter import (
     is_libreoffice_available, convert_to_pdf, is_legacy_office,
     extract_docx_text, extract_xlsx_text,
@@ -46,6 +48,36 @@ async def _count_pdf_pages(path: str) -> int:
 def _preview_supported(filename: str) -> bool:
     """预览服务只管理 DOC/DOCX。"""
     return get_file_extension(filename) in ("doc", "docx")
+
+
+def _preserve_office_preview(
+    result_dir: str, filename: str, work_path: str, original_path: str
+) -> str | None:
+    """把 DOC/DOCX 转换出的临时 PDF 发布到 `.preview/preview.pdf`。
+
+    仅 DOC/DOCX 生效，避免其他 Office 格式向结果目录/ZIP 新增文件；
+    先复制到同目录临时文件再 ``os.replace``，避免半成品被当作 ready。
+    """
+    if not _preview_supported(filename):
+        return None
+    if work_path == original_path or not os.path.exists(work_path):
+        return None
+
+    preview_dir = os.path.join(result_dir, PREVIEW_DIRNAME)
+    target = os.path.join(preview_dir, PREVIEW_FILENAME)
+    tmp_path = f"{target}.tmp"
+    try:
+        os.makedirs(preview_dir, exist_ok=True)
+        shutil.copy2(work_path, tmp_path)
+        os.replace(tmp_path, target)
+        return target
+    except OSError as e:
+        logger.warning(f"保存 Office 预览缓存失败 {filename}: {e}")
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return None
 
 
 class TaskEngine:
@@ -837,17 +869,8 @@ class TaskEngine:
             source_dest = os.path.join(result_dir, f"source_{filename}")
             shutil.copy2(file_path, source_dest)
 
-            # Office 转换的临时 PDF 在删除前保存到结果目录，供原文件预览复用
-            if (
-                is_doc_file(filename)
-                and work_path != file_path
-                and os.path.exists(work_path)
-            ):
-                base_name = os.path.splitext(filename)[0]
-                try:
-                    shutil.copy2(work_path, os.path.join(result_dir, f"{base_name}.pdf"))
-                except OSError as e:
-                    logger.warning(f"任务 {task_id} 保存预览 PDF 失败: {e}")
+            # DOC/DOCX 转换的临时 PDF 删除前发布为预览缓存（不影响 ZIP 内容）
+            _preserve_office_preview(result_dir, filename, work_path, file_path)
 
             # 清理转换产生的临时 PDF（非源文件）
             if work_path != file_path and os.path.exists(work_path):

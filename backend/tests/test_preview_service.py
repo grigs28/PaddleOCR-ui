@@ -12,10 +12,12 @@
 """
 
 import asyncio
+import io
 import os
 import tempfile
 import types
 import unittest
+import zipfile
 from unittest import mock
 
 from fastapi import FastAPI, HTTPException
@@ -25,6 +27,7 @@ from fastapi.testclient import TestClient
 import backend.api.file_router as file_router
 import backend.services.doc_converter as doc_converter
 import backend.services.preview_service as preview_module
+import backend.services.task_engine as task_engine
 from backend.services.preview_service import (
     PREVIEW_DIRNAME,
     PREVIEW_FILENAME,
@@ -358,6 +361,12 @@ class _FakeScalarResult:
     def scalar_one_or_none(self):
         return self._task
 
+    def scalars(self):
+        return self
+
+    def all(self):
+        return [self._task] if self._task is not None else []
+
 
 class _FakeSession:
     def __init__(self, task, captured=None):
@@ -559,6 +568,94 @@ class PreviewApiTest(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(partial.status_code, 206)
         self.assertEqual(partial.content, VALID_PDF[:4])
+
+
+class EngineOfficePreviewTest(unittest.IsolatedAsyncioTestCase):
+    """MinerU/PP 引擎任务只允许 DOC/DOCX 发布预览缓存，不污染结果下载。"""
+
+    def _prepare(self, tmp, filename="report.docx"):
+        result_dir = os.path.join(tmp, "results", "21")
+        os.makedirs(result_dir, exist_ok=True)
+        work_pdf = os.path.join(tmp, "uploads", f"{filename}.pdf")
+        write_pdf(work_pdf)
+        original = os.path.join(tmp, "uploads", filename)
+        os.makedirs(os.path.dirname(original), exist_ok=True)
+        with open(original, "wb") as f:
+            f.write(b"office source")
+        with open(os.path.join(result_dir, "result.md"), "w", encoding="utf-8") as f:
+            f.write("# result")
+        with open(os.path.join(result_dir, f"source_{filename}"), "wb") as f:
+            f.write(b"office source")
+        return result_dir, work_pdf, original
+
+    async def test_docx_preview_pdf_is_published_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_dir, work_pdf, original = self._prepare(tmp)
+            target = task_engine._preserve_office_preview(
+                result_dir, "report.docx", work_pdf, original
+            )
+            self.assertEqual(
+                target, os.path.join(result_dir, PREVIEW_DIRNAME, PREVIEW_FILENAME)
+            )
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), VALID_PDF)
+
+            request = PreviewRequest(
+                task_id=21,
+                input_filename="report.docx",
+                input_file_path=original,
+                result_path=result_dir,
+                task_status="completed",
+                task_priority=0,
+            )
+            service = PreviewService()
+            with mock.patch.object(
+                preview_module, "convert_to_pdf",
+                side_effect=AssertionError("已发布的 DOCX 缓存不得重复转换"),
+            ):
+                ready = await service.ensure(request)
+            self.assertEqual(ready.status, "ready")
+            self.assertEqual(ready.path, target)
+
+    async def test_non_docx_office_formats_are_not_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_dir, work_pdf, original = self._prepare(tmp, "sheet.xlsx")
+            target = task_engine._preserve_office_preview(
+                result_dir, "sheet.xlsx", work_pdf, original
+            )
+            self.assertIsNone(target, "XLSX 等其他格式不得新增预览 PDF")
+            self.assertFalse(os.path.exists(os.path.join(result_dir, PREVIEW_DIRNAME)))
+
+    def test_single_and_batch_zip_keep_existing_entries_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_dir, work_pdf, original = self._prepare(tmp)
+            task_engine._preserve_office_preview(
+                result_dir, "report.docx", work_pdf, original
+            )
+            task = make_task(result_path=result_dir, input_path=original)
+            app = FastAPI()
+            app.include_router(file_router.router)
+            with mock.patch.object(
+                file_router, "_get_user_id_and_role",
+                new=mock.AsyncMock(return_value=(11, False)),
+            ), mock.patch.object(
+                file_router, "async_session", lambda: _FakeSession(task)
+            ):
+                client = TestClient(app)
+                single = client.get(f"/api/v1/files/{task.id}/download?format=zip")
+                batch = client.post(
+                    "/api/v1/files/batch-download",
+                    json={"file_ids": [task.id], "format": "md"},
+                )
+
+        for response in (single, batch):
+            self.assertEqual(response.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+                names = sorted(zf.namelist())
+            self.assertEqual(
+                names, ["report/result.md", "report/source_report.docx"],
+                "预览缓存不得进入单文件或批量下载 ZIP",
+            )
 
 
 class ZipExclusionTest(unittest.TestCase):

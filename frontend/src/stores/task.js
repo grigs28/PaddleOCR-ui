@@ -147,6 +147,8 @@ export const useTaskStore = defineStore('task', {
     // 只在 idle（含卸载后 running 无轮询）时自动 ensure；failed 需用户手动重试
     _maybeEnsureOffice(taskId) {
       if (taskId == null) return
+      // 工作区已卸载：不发起新 ensure，也不恢复轮询；由 restoreFromApi 解除暂停
+      if (this._officePollPaused) return
       const task = this._officeTaskSnapshot(taskId)
       if (!this._isOfficeFilename(task?.input_filename)) return
       if (task.status !== 'completed') {
@@ -171,7 +173,6 @@ export const useTaskStore = defineStore('task', {
       }
       if (this._officeInFlight === taskId) return
       this._officeInFlight = taskId
-      this._officePollPaused = false
       const requestId = ++this._officeRequestSeq
       this._stopOfficePoll()
       this._setOfficeState(taskId, 'running')
@@ -444,18 +445,31 @@ export const useTaskStore = defineStore('task', {
         await this.selectTask(this.activeTasks[0].id)
         return
       }
-      // 已有在途请求时不要重复发起；卸载期间未完成的请求仍会写回状态
-      if (this.selectionLoading || this.resultLoading) return
+      // 已有在途请求时不要重复发起；解除卸载暂停并恢复预览状态
+      if (this.selectionLoading || this.resultLoading) {
+        this._officePollPaused = false
+        this._maybeEnsureOffice(this.selectedTaskId)
+        return
+      }
       // 元数据缺失时按新选择完整恢复
       if (!this.selectedTask) {
         await this.selectTask(this.selectedTaskId)
         return
       }
-      // 卸载期间停止的 Office 轮询在返回时恢复；ready/failed 不自动重试
-      this._maybeEnsureOffice(this.selectedTaskId)
-      // 工作区重新挂载但结果为空：只补结果，不重置页码/活动块
-      if (this.selectedResult || this.selectedResultJson || this.selectedPpocrData) return
-      await this.reloadSelectedResult()
+      // 卸载期间任务可能已 processing→completed：必须刷新元数据，
+      // 同时不触碰 currentPage/activeBlockKey 等阅读状态
+      const taskId = this.selectedTaskId
+      const requestId = this._selectionSeq
+      const signal = this._selectionController
+        ? this._selectionController.signal
+        : undefined
+      const pending = [this._loadTaskMeta(taskId, requestId, signal, true)]
+      const hasResult = this.selectedResult || this.selectedResultJson || this.selectedPpocrData
+      if (!hasResult) pending.push(this.reloadSelectedResult())
+      await Promise.allSettled(pending)
+      // 恢复状态所有权：解除卸载暂停，再按刷新后的 completed 状态 ensure/继续轮询
+      this._officePollPaused = false
+      this._maybeEnsureOffice(taskId)
     },
   },
 })
