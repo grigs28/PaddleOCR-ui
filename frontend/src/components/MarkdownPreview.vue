@@ -57,7 +57,7 @@ import { ElMessage } from 'element-plus'
 import MarkdownIt from 'markdown-it'
 import PPOCRPreview from './PPOCRPreview.vue'
 import ResultJsonView from './ResultJsonView.vue'
-import { clampPageNumber } from '../utils/resultView.js'
+import { clampPageNumber, findPageByNumber, pageCountOf } from '../utils/resultView.js'
 import { sanitizeHtml } from '../utils/sanitizeHtml.js'
 
 const props = defineProps({
@@ -87,14 +87,10 @@ const blockElements = new Map()
 const isMineru = computed(() => String(props.engine || '').toLowerCase() === 'mineru')
 const showBlocksTab = computed(() => !isMineru.value && props.mode === 'blocks' && props.pages.length > 0)
 const showVisualTab = computed(() => !isMineru.value && props.mode === 'lines' && props.pages.length > 0)
-const currentSafePage = computed(() => clampPageNumber(props.currentPage, props.pages.length))
-const currentPageData = computed(() => {
-  if (!props.pages.length) return null
-  const pageNumber = currentSafePage.value
-  return props.pages.find((page) => page && page.pageNumber === pageNumber)
-    || props.pages[pageNumber - 1]
-    || null
-})
+const pageTotal = computed(() => pageCountOf(props.pages))
+const currentSafePage = computed(() => clampPageNumber(props.currentPage, pageTotal.value))
+// 只按 pageNumber 找页；缺页/跳页时不回退到相邻数组元素
+const currentPageData = computed(() => findPageByNumber(props.pages, currentSafePage.value))
 
 const renderedHtml = computed(() => (props.result ? sanitizeHtml(md.render(props.result)) : ''))
 const plainText = computed(() => props.result || '')

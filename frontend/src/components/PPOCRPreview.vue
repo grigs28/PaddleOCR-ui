@@ -3,7 +3,7 @@
     <div v-if="pages.length" class="ppocr-toolbar">
       <button type="button" class="ppocr-nav" title="上一页" aria-label="上一页"
         :disabled="displayPage <= 1" @click="goPage(-1)">‹</button>
-      <span class="ppocr-page-count">{{ displayPage }} / {{ pages.length }} 页</span>
+      <span class="ppocr-page-count">{{ displayPage }} / {{ pageTotal }} 页</span>
       <button type="button" class="ppocr-nav" title="下一页" aria-label="下一页"
         :disabled="displayPage >= pages.length" @click="goPage(1)">›</button>
       <el-slider :model-value="zoom" :min="20" :max="200" style="width: 120px;" size="small"
@@ -31,7 +31,7 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { bboxToPercentRect } from '../utils/pdfGeometry.js'
-import { clampPageNumber } from '../utils/resultView.js'
+import { clampPageNumber, findPageByNumber, pageCountOf } from '../utils/resultView.js'
 
 const props = defineProps({
   pages: { type: Array, default: () => [] },
@@ -48,8 +48,10 @@ const emit = defineEmits(['page-change', 'zoom-change', 'block-select'])
 const stageRef = ref(null)
 const lineElements = new Map()
 
-const displayPage = computed(() => clampPageNumber(props.currentPage, props.pages.length))
-const currentPageData = computed(() => props.pages[displayPage.value - 1] || null)
+const pageTotal = computed(() => pageCountOf(props.pages))
+const displayPage = computed(() => clampPageNumber(props.currentPage, pageTotal.value))
+// 按 pageNumber 取页，缺页/跳页时不因数组下标错位
+const currentPageData = computed(() => findPageByNumber(props.pages, displayPage.value))
 
 function positiveNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
@@ -118,7 +120,7 @@ function selectLine(line) {
 }
 
 function goPage(delta) {
-  const next = clampPageNumber(displayPage.value + delta, props.pages.length)
+  const next = clampPageNumber(displayPage.value + delta, pageTotal.value)
   if (next !== displayPage.value) emit('page-change', next)
 }
 

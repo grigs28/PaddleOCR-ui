@@ -6,8 +6,12 @@ import { JSDOM } from 'jsdom'
 import { normalizeOcrResult } from '../src/utils/ocrResult.js'
 import {
   clampPageNumber,
+  createLegacyJsonCache,
+  findPageByNumber,
   formatResultJson,
+  pageCountOf,
   prefixBlockKeys,
+  projectJsonForDisplay,
   selectPageRaw,
 } from '../src/utils/resultView.js'
 import { sanitizeHtml } from '../src/utils/sanitizeHtml.js'
@@ -326,7 +330,11 @@ test('sanitizeHtml 移除脚本/事件/javascript URI，保留表格与 data 属
     '<img src="x" onerror="alert(2)">',
     '<a id="js" href="javascript:alert(3)" onclick="alert(4)">js</a>',
     '<a id="proto" href="//evil.example/x">proto</a>',
-    '<img id="data" src="data:image/png;base64,AAAA">',
+    '<img id="data" src="data:text/html;base64,AAAA">',
+    '<img id="png" src="data:image/png;base64,AAAA">',
+    '<a id="datalink" href="data:image/png;base64,AAAA">data link</a>',
+    '<a id="backslash" href="\\backslash.example/x">反斜杠</a>',
+    '<a id="backslash2" href="\\/\\/backslash2.example/x">反斜杠2</a>',
     '<a id="relative" href="/api/v1/files/1/download">相对</a>',
     '<a id="external" href="https://example.com/doc">外链</a>',
     '<a id="mail" href="mailto:a@example.com">邮件</a>',
@@ -338,8 +346,11 @@ test('sanitizeHtml 移除脚本/事件/javascript URI，保留表格与 data 属
   assert.doesNotMatch(clean, /<script/i)
   assert.doesNotMatch(clean, /onerror|onclick/i)
   assert.doesNotMatch(clean, /javascript:/i)
-  assert.doesNotMatch(clean, /data:image/i)
+  assert.doesNotMatch(clean, /data:text\/html/i)
   assert.doesNotMatch(clean, /href="\/\/evil\.example/i)
+  assert.doesNotMatch(clean, /href="data:image/i)
+  assert.doesNotMatch(clean, /href="[^"]*backslash/i)
+  assert.match(clean, /<img[^>]*src="data:image\/png;base64,AAAA"/)
   assert.match(clean, /<table[^>]*data-page="2"[^>]*data-block-key="2:7:0"/)
   assert.match(clean, /<td>单元格<\/td>/)
   assert.match(clean, /href="\/api\/v1\/files\/1\/download"/)
@@ -350,4 +361,95 @@ test('sanitizeHtml 移除脚本/事件/javascript URI，保留表格与 data 属
 
 test('sanitizeHtml 在无 DOM 时返回空串而不是未消毒内容', () => {
   assert.equal(sanitizeHtml('<script>alert(1)</script>', null), '')
+})
+
+test('legacy JSON 缓存只格式化一次，currentPage 变化不重复 stringify', () => {
+  let markerReads = 0
+  const raw = [{
+    type: 'text',
+    text: '缓存内容',
+    get marker() {
+      markerReads += 1
+      return 'MARKER'
+    },
+  }]
+  const cache = createLegacyJsonCache(1_000_000)
+
+  const first = cache.format(raw)
+  const second = cache.format(raw)
+
+  assert.equal(markerReads, 1)
+  assert.equal(first, second)
+  assert.match(first.text, /缓存内容/)
+  assert.match(first.text, /MARKER/)
+
+  const fresh = cache.format([{ type: 'text', text: '新内容' }])
+  assert.notEqual(fresh, first)
+  assert.match(fresh.text, /新内容/)
+})
+
+test('JSON 投影省略超长图片/base64 字段，保留文本坐标与结构', () => {
+  const longA = 'A'.repeat(12_001)
+  const longB = 'B'.repeat(12_001)
+  const longC = 'C'.repeat(12_001)
+  const longD = 'D'.repeat(12_001)
+  const raw = {
+    pageNumber: 1,
+    text: '正常文本',
+    bbox: [1, 2, 3, 4],
+    image: longA,
+    nested: { base64: longB, label: '嵌套文本' },
+    records: [{ png: longC, text: '行文本' }],
+    textLong: longD,
+    dataUri: `data:image/png;base64,${'E'.repeat(12_001)}`,
+  }
+  const pages = [{ pageNumber: 1, blocks: [], raw }]
+
+  const result = formatResultJson({ pages, currentPage: 1 })
+
+  assert.equal(result.mode, 'page')
+  assert.match(result.text, /正常文本/)
+  assert.match(result.text, /1,2,3,4|\[\n\s+1,/)
+  assert.match(result.text, /嵌套文本/)
+  assert.match(result.text, /行文本/)
+  assert.match(result.text, /已省略超长图片\/Base64字段/)
+  assert.match(result.text, /12001 字符/)
+  assert.doesNotMatch(result.text, /AAAAAAA/)
+  assert.doesNotMatch(result.text, /BBBBBBB/)
+  assert.doesNotMatch(result.text, /CCCCCCC/)
+  // 非图片字段的大文本不投影
+  assert.match(result.text, /DDDDDDD/)
+  // 投影不修改原始数据，下载仍可拿到完整 JSON
+  assert.equal(raw.image.length, 12_001)
+  assert.equal(raw.nested.base64.length, 12_001)
+
+  const projected = projectJsonForDisplay(raw)
+  assert.equal(projected.image.includes('已省略'), true)
+  assert.equal(projected.text, '正常文本')
+  assert.deepEqual(projected.bbox, [1, 2, 3, 4])
+})
+
+test('按 pageNumber 找页而不是数组下标，跳页/缺页不串页', () => {
+  const pages = [
+    { pageNumber: 1, blocks: [], raw: { marker: 'P1' } },
+    { pageNumber: 3, blocks: [], raw: { marker: 'P3' } },
+    { pageNumber: 5, blocks: [], raw: { marker: 'P5' } },
+  ]
+
+  assert.equal(pageCountOf(pages), 5)
+  assert.equal(findPageByNumber(pages, 1).pageNumber, 1)
+  assert.equal(findPageByNumber(pages, 3).pageNumber, 3)
+  assert.equal(findPageByNumber(pages, 5).pageNumber, 5)
+  assert.equal(findPageByNumber(pages, 2), null)
+  assert.equal(findPageByNumber(pages, 4), null)
+
+  const page3 = formatResultJson({ pages, currentPage: 3 })
+  assert.equal(page3.pageNumber, 3)
+  assert.match(page3.text, /P3/)
+  assert.doesNotMatch(page3.text, /P5/)
+
+  // 缺页时不得回退到相邻数组元素（旧下标逻辑会取到第 5 页）
+  const gap = formatResultJson({ pages, currentPage: 4 })
+  assert.equal(gap.mode, 'empty')
+  assert.equal(gap.text, '')
 })

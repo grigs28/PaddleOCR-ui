@@ -23,7 +23,11 @@
 
 <script setup>
 import { computed } from 'vue'
-import { formatResultJson, LEGACY_JSON_LIMIT } from '../utils/resultView.js'
+import {
+  createLegacyJsonCache,
+  formatPageJson,
+  LEGACY_JSON_LIMIT,
+} from '../utils/resultView.js'
 
 const props = defineProps({
   raw: { type: [String, Object, Array], default: null },
@@ -32,13 +36,15 @@ const props = defineProps({
   taskId: { type: Number, default: null },
 })
 
-// 只有本组件被 JSON 页签挂载时才创建格式化字符串，切走即销毁
-const display = computed(() => formatResultJson({
-  raw: props.raw,
-  pages: props.pages,
-  currentPage: props.currentPage,
-  limit: LEGACY_JSON_LIMIT,
-}))
+// legacy 无分页数据时整篇 stringify 只做一次；翻页不重新计算。
+// 有分页数据时只格式化当前页 raw，同样不随翻页重算整篇。
+const legacyCache = createLegacyJsonCache(LEGACY_JSON_LIMIT)
+const display = computed(() => {
+  if (props.pages.length > 0) {
+    return formatPageJson(props.pages, props.currentPage, LEGACY_JSON_LIMIT)
+  }
+  return legacyCache.format(props.raw)
+})
 
 const limitText = computed(() => LEGACY_JSON_LIMIT.toLocaleString('en-US'))
 
