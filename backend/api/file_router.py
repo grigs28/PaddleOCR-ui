@@ -142,6 +142,67 @@ async def preview_file(file_id: int, request: Request):
         return FileResponse(task.input_file_path, media_type=mime)
 
 
+# 工作台可读取的结果文件扩展名（structured_content.json / middle_json.json / result.md 等）
+_RESULT_LIST_EXTS = {".json", ".md", ".txt"}
+_RESULT_SERVE_EXTS = {
+    ".json", ".md", ".txt",
+    ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff",
+}
+
+
+async def _load_completed_task(file_id: int, request: Request) -> Task:
+    """按当前用户权限取已完成任务，并确认结果目录存在。"""
+    user_id, is_admin = await _get_user_id_and_role(request)
+    async with async_session() as session:
+        query = select(Task).where(Task.id == file_id)
+        if not is_admin:
+            query = query.where(Task.user_id == user_id)
+        task = (await session.execute(query)).scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    if task.status != "completed" or not task.result_path or not os.path.isdir(task.result_path):
+        raise HTTPException(status_code=404, detail="结果文件不存在")
+    return task
+
+
+@router.get("/{file_id}/assets")
+async def list_result_assets(file_id: int, request: Request):
+    """列出结果目录内的 json/md/txt，供工作台定位 structured_content.json。"""
+    task = await _load_completed_task(file_id, request)
+    base = os.path.realpath(task.result_path)
+    files = []
+    for root, _dirs, names in os.walk(base):
+        for name in names:
+            if os.path.splitext(name)[1].lower() in _RESULT_LIST_EXTS:
+                rel = os.path.relpath(os.path.join(root, name), base).replace(os.sep, "/")
+                files.append(rel)
+    return {"files": sorted(files)}
+
+
+@router.get("/{file_id}/asset")
+async def get_result_asset(file_id: int, request: Request, path: str = Query(...)):
+    """读取结果目录内的单个文件（Markdown/JSON/图片），限制在 result_path 内。"""
+    task = await _load_completed_task(file_id, request)
+    base = os.path.realpath(task.result_path)
+    target = os.path.realpath(os.path.join(base, path))
+    if target != base and not target.startswith(base + os.sep):
+        raise HTTPException(status_code=403, detail="禁止的路径")
+    if not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    ext = os.path.splitext(target)[1].lower()
+    if ext not in _RESULT_SERVE_EXTS:
+        raise HTTPException(status_code=400, detail="不支持的文件类型")
+    if ext == ".json":
+        media_type = "application/json"
+    elif ext == ".md":
+        media_type = "text/markdown"
+    elif ext == ".txt":
+        media_type = "text/plain"
+    else:
+        media_type = _get_mime_type(target)
+    return FileResponse(target, media_type=media_type)
+
+
 @router.get("/{file_id}/download")
 async def download_file(file_id: int, request: Request, format: str = Query("zip")):
     user_id, is_admin = await _get_user_id_and_role(request)
