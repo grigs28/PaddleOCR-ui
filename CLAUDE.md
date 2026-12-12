@@ -96,6 +96,7 @@ bash start.sh
 - 专用 API：`POST /api/v1/convert/markdown`（DOCX/DOC 同步；PDF 异步任务）、`POST /api/v1/convert/docx`（DOC/DOCX/ODT/RTF → DOCX）。
 - **图片型 PDF**（无文本层）：仍走「引擎 OCR → Markdown → `ExportService.md_to_docx`」。
 - exactdoc 失败/超时/超过 `pdf_docx_max_pages` 时自动回退 Markdown→DOCX；不影响任务完成。
+- `force_ocr`（任务级，默认 0）只跳过本项目 exactdoc 分流（前置 PDF→DOCX 与 VL/非 VL 后置 DOCX 生成），不改变外部 OCR 请求，也不影响 DOCX/DOC 的 Office 直转；MinerU 服务端内部行为不在保证范围内。
 - 配置：`PDF_DOCX_DIRECT_ENABLED` / `PDF_DOCX_REFINE_ROUNDS` / `PDF_DOCX_MAX_PAGES` / `PDF_DOCX_TIMEOUT` / `OFFICE_MARKDOWN_TIMEOUT`。
 - Office 同步转换 API 最多 2 并发；DOCX→Markdown 图片内联限制单张 20MB、总量 50MB。
 
@@ -117,7 +118,7 @@ bash start.sh
 ### 数据库与迁移
 
 - 模型：`users`、`tasks`、`api_keys`、`system_config`。
-- `tasks` 关键字段：`priority` 0/1/2、`deleted` 0=正常/1=用户软删/2=管理员硬删、`merge_pdf`、`high_precision`、`engine`、`processing_time`。
+- `tasks` 关键字段：`priority` 0/1/2、`deleted` 0=正常/1=用户软删/2=管理员硬删、`merge_pdf`、`high_precision`、`force_ocr`、`engine`、`processing_time`。
 - 启动时 `main.py::_auto_migrate()` 只对 `tasks` 表做增量补列（`ALTER TABLE`）；其他表结构变更不会自动迁移。`system_config` 表仅在 `init_db` 建表/插入默认值，运行时配置实际读 `.env`。
 - `database.py` 对 openGauss 的版本字符串做了 `_get_server_version_info` 补丁，不要移除。
 
@@ -154,7 +155,7 @@ bash start.sh
 
 | 路由 | 说明 |
 |------|------|
-| `POST/GET /api/v1/tasks` | 提交 / 列出任务（表单字段含 `engine`、`high_precision`、`merge_pdf`、`output_formats`） |
+| `POST/GET /api/v1/tasks` | 提交 / 列出任务（表单字段含 `engine`、`high_precision`、`force_ocr`、`merge_pdf`、`output_formats`） |
 | `GET/DELETE /api/v1/tasks/{id}` | 详情（含 `result`、`result_json`、`ppocr_data`）/ 取消 |
 | `GET /api/v1/files` | 文件管理分页列表 |
 | `GET /api/v1/files/{id}/preview` | 原文件预览（图片/PDF） |

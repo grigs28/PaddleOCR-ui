@@ -75,6 +75,7 @@ X-API-Key: ak_xxxxx
 | `engine` | string | 否 | OCR 引擎。`mineru`（MinerU，默认）/ `vl16`（PaddleOCR-VL-1.8，别名 `vl18`）/ `ppocrv6`（PP-OCRv6）。不传或为空时默认 `mineru`，**向下兼容**——前版本调用的任务将继续正常处理
 | `high_precision` | string | 否 | 高精度模式，默认 `"true"`（10MP VLM 分辨率）。仅 `vl16`/`vl18` 引擎生效，`ppocrv6`/`mineru` 忽略此参数 |
 | `merge_pdf` | string | 否 | DWG→PDF 多页合并，默认 `"false"` |
+| `force_ocr` | string | 否 | 强制 OCR，默认 `"false"`。仅 `"true"`（大小写不敏感）生效；跳过本项目 exactdoc 原生文本直转，详见 2.1.2 |
 
 **支持的文件类型：** pdf, jpg, jpeg, png, bmp, tiff, tif, webp, doc, docx, odt, rtf, xls, xlsx, ods, csv, ppt, pptx, odp, txt, html, htm, dwg, dxf
 
@@ -185,6 +186,39 @@ with open("report.pdf", "rb") as f:
 - 全量保留（含 layout.pdf 对照）→ `mineru`（默认，结果 ZIP 全量保留）
 - CAD 图纸评分表 / 设计说明 → `vl16`（需要表格结构化）
 - 合规核查 / 精确文字匹配（"阳角"不能错成"阻尼角"）→ `ppocrv6`（零幻觉）
+
+### 2.1.2 强制 OCR（`force_ocr`）
+
+`force_ocr` 默认 `"false"`，只有 `"true"`（大小写不敏感）才开启；旧调用不传该字段时行为完全不变。它**只影响本项目的 exactdoc 原生文本直转**，不改变发给外部 OCR 服务的请求协议或请求体（`ocr_client.py` / `mineru_client.py` 未改动）。
+
+开启后具体命中三处本项目内部路径：
+
+| 场景 | `force_ocr=false`（默认） | `force_ocr=true` |
+|------|---------------------------|------------------|
+| PDF、`output_formats` 集合恰为 `{"docx"}`（重复的 `docx` 视为同一格式） | 前置 `_process_pdf_docx` 用 exactdoc 直转，不调用 OCR | 跳过前置直转，调用所选引擎，再由本次引擎 Markdown 生成 DOCX |
+| VL 流程后置生成 `result.docx`（源文件为 PDF 且直转已开启） | 优先 exactdoc，失败/超限/图片型 PDF 回退 Markdown→DOCX | 固定 `ExportService.md_to_docx`，由本次引擎结果生成 |
+| MinerU / PP-OCRv6 流程后置生成 `result.docx`（源文件为 PDF 且直转已开启） | 同上，优先 exactdoc | 固定由本次引擎 Markdown 生成 |
+
+> 后置路径的 exactdoc 仅在源文件本身是 PDF 时启用；Office/CAD 源文件转换出的 PDF 本来就走 Markdown→DOCX。前置与后置 exactdoc 还受全局配置 `PDF_DOCX_DIRECT_ENABLED` 总开关控制，全局关闭时默认行为与 `force_ocr=true` 一样不走 exactdoc。
+
+不受影响的路径：
+
+- **DOCX/DOC 输入且 `output_formats` 仅为 `docx`/`markdown`**：仍走 Office 直转（LibreOffice/Pandoc），该路径本来就不使用 exactdoc，因此 `force_ocr` 不会把它改为 OCR。
+- 混合输出格式请求（如 `["markdown","docx"]`）：本来就走引擎，`force_ocr` 只额外禁用后置 exactdoc。
+- 图片型 PDF（无文本层）：exactdoc 本来就不可用，仍按引擎 OCR 处理。
+
+**MinerU 限制：** `force_ocr` 只保证跳过本项目的 exactdoc 直转，无法强制 MinerU 服务端忽略 PDF 自带文本层；MinerU 是否光栅化或优先抽取原生文本由服务端决定，不在本接口的保证范围内。VL 与 PP-OCRv6 同样只是「由本次引擎结果生成文档」，不承诺引擎内部行为。
+
+```bash
+# PDF 仅要 DOCX，但强制走引擎 OCR 而不是 exactdoc 直转
+curl -X POST \
+  -H "X-API-Key: ak_xxxxx" \
+  -F "file=@/path/to/document.pdf" \
+  -F "engine=vl16" \
+  -F "force_ocr=true" \
+  -F 'output_formats=["docx"]' \
+  http://192.168.0.8:5553/api/v1/tasks
+```
 
 ### 2.2 查询任务列表
 

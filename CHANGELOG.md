@@ -4,6 +4,15 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.3.13] - 2026-12-12
+
+### 文档
+- `docs/API.md` 明确 `force_ocr` 默认 `false`，只影响本项目 exactdoc 分流与 DOCX 来源；补充三处命中路径、不受影响的 Office 直转、以及 MinerU 服务端内部行为不在保证范围内
+- `CLAUDE.md` 补充 `force_ocr` 任务字段与 PDF→DOCX 路由语义
+
+### 变更
+- 仅文档与 API 契约澄清，无实现代码、数据库结构或外部 OCR 请求变化
+
 ## [1.3.12] - 2026-12-12
 
 ### 新增
