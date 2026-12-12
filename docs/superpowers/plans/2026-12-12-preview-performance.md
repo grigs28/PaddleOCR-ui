@@ -85,7 +85,7 @@
 - [ ] **Step 4：实现 API 和任务产物保留。** ensure/status/GET 使用同一权限；MinerU/PP 保存 Office 转换 PDF，Office 直转完成后后台预热，不延迟任务完成。
 - [ ] **Step 5：实现 Office 状态 UI。** 状态、ensure、有界轮询统一放 store，组件只渲染；工作区卸载停轮询，返回时 restore 能恢复，idle 自动重新 ensure。新增 `GET /api/v1/files/{id}/original` 供失败态下载原文件；ready 后复用 PdfViewer。
 - [ ] **Step 6：完整验证与独立审查。** 前端、后端、构建和真实 LibreOffice 样本测试通过。
-- [ ] **Step 7：发布 1.5.6。** 更新文档，提交 push，部署 08；对任务 13097 实测首次转换、190 页、缓存复用、206 和转换期间结果可读；记录回滚。
+- [ ] **Step 7：发布 1.5.6。** 更新文档，提交 push，部署 08；使用新上传的 DOCX 测试任务实测首次转换、缓存复用、206 和转换期间结果可读；原13097已被硬删除，不恢复、不伪造复验，记录新样本页数和回滚。
 
 ### Task 3：legacy 长 Markdown 分块首屏（1.5.7）
 

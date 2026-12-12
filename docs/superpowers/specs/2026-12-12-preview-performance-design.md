@@ -68,9 +68,10 @@
 
 新增独立 `backend/services/preview_service.py`，仅管理 DOC/DOCX：
 
-- 固定缓存为 `result_dir/preview.pdf`；同时兼容查找 VL 已保留的 `<源文件basename>.pdf`。
+- 固定缓存为 `result_dir/.preview/preview.pdf`，ZIP与批下载排除`.preview`；同时兼容查找 VL 已保留的 `<源文件basename>.pdf`。
 - MinerU/PP-OCRv6 的 Office 转换 PDF 在删除临时文件前保存到结果目录；Office 直转完成后后台预热缓存。
-- 每 task 单飞，全局转换并发 1；复用 `convert_to_pdf` 的独立 LibreOffice profile 和超时。
+- 每 task 单飞，全局转换并发 1；复用 `convert_to_pdf(timeout_seconds=...)` 的独立 LibreOffice profile；预览独立配置`office_preview_timeout=180`并加入在线配置白名单。
+- 服务提供start/shutdown并接入lifespan，跟踪派生任务；取消/超时必须kill子进程并清理profile和临时目录。priority=1不预热，ensure只允许completed，用户ensure优先于后台预热。
 - 输出到结果目录内独立临时目录，转换成功后 `os.replace` 原子发布；失败不留下可被误认为 ready 的 PDF。
 - 状态仅存进程内，不新增数据库字段；进程重启后缓存仍在，未完成任务可由用户重新 ensure。
 - 状态错误只暴露稳定错误码，不返回命令、路径或 LibreOffice stderr。
@@ -84,8 +85,8 @@
 
 ### 前端行为
 
-- DOC/DOCX 使用 `type:'office'` 预览状态；`FilePreview` 调 ensure 并轮询 status，任务切换时 abort 并停止轮询。
-- running 显示“首次生成可能需要几十秒，识别结果可先行查看”；failed 显示重试和下载原文件入口；ready 后才挂载 PDF.js。
+- DOC/DOCX 使用 `type:'office'` 预览状态；状态、ensure、有界轮询统一放store，`FilePreview`只渲染；工作区卸载停止轮询，返回时restore可恢复，idle自动重新ensure。
+- running 显示“首次生成可能需要几十秒，识别结果可先行查看”；failed 显示重试和下载原文件入口；新增`GET /api/v1/files/{id}/original`提供真实原文件；ready 后才挂载 PDF.js。
 - 不让 Office 状态请求阻塞右侧结果，也不把异步组件 30 秒超时误当文件转换超时。
 
 ### 验收
