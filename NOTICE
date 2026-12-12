@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.3.11
+PaddleOCR Web UI v1.3.12
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -37,3 +37,5 @@ Copyright (c) 2026 grigs28
            max_num_input_imgs=null；08 生产切换到 PaddleOCR-VL 1.8。
 2026-12-12  v1.3.11 新增强制 OCR 内部路由判定与 DOCX 生成开关；默认关闭，
            不改变外部 OCR 请求及既有 exactdoc 行为。
+2026-12-12  v1.3.12 开放强制 OCR 任务开关并持久化；覆盖前置及后置 DOCX
+           路径，外部 OCR 协议不变。
