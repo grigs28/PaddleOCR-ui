@@ -186,6 +186,7 @@ const taskFields = [
   { field: 'output_formats', desc: 'JSON 数组：markdown / json / txt / docx / dwg' },
   { field: 'engine', desc: 'mineru（默认）/ vl16（别名 vl18）/ ppocrv6' },
   { field: 'high_precision', desc: '仅 vl16/vl18 生效，默认 true' },
+  { field: 'force_ocr', desc: '仅 PDF：true 时跳过原生文本直转，默认 false；DOCX 改由本次引擎结果生成' },
   { field: 'merge_pdf', desc: 'DWG→PDF 多页合并，默认 false' },
 ]
 
