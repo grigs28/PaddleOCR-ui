@@ -19,6 +19,7 @@
 - Aster 已在 `/root/paddleocr-switch-20261212/` 准备 backup/staged/switch/rollback/verify/env.diff/SHA256SUMS/README；未应用、未重启 5562、未创建 takeover.ok。
 - 门禁实测：缺失 takeover.ok 时 `switch.sh exit=1`；还检查 token、控制器 dry_run=false/takeover=true/write_operations_available=true 和切换后 owner 三字段，失败自动回滚。
 - 外部 §19.7 与三引擎方案 §二十已记录包内容和脱敏 diff。只有我方引擎级回收与 DRY_RUN 验收完成并确定维护窗口后才执行 switch。
+- **2026-12-12 23:43 Aster 两阶段包完成**：`2026.12.12-2-two-stage`，prepare/activate/rollback，旧单阶段禁用；30 项 gate 单测 + 12 项脚本测试通过，证据见外部 §19.9。生产 5562 仍为 0.3.2，未重启、未创建 takeover.ok、未真实接管。
 
 ## 实施前审查修订
 
