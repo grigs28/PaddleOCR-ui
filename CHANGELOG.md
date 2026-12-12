@@ -4,6 +4,22 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.2] - 2026-12-12
+
+### 新增
+- PDF 与识别结果双向联动：PDF 点击块定位到右侧，右侧块点击跳转 PDF 并按 bbox 中心高亮；页码同步支持 Markdown/JSON
+- PP-OCRv6 使用受控页码与文字行高亮，当前页单独渲染并保留空页；不同任务的块 key 带任务 ID 防串色
+- JSON 按需显示当前页、legacy 截断与无 JSON 说明；大图/Base64 字段投影省略，完整 JSON 仍可下载
+
+### 安全
+- Markdown/块 HTML 使用 DOMPurify 消毒并限制 URI 协议，移除脚本、事件属性与 `javascript:`；保留正常表格和 DOCX `data:image/*` 内联图片
+
+### 修复
+- legacy JSON 不再翻页重复整篇格式化；PP-OCRv6 与 Markdown 均按 pageNumber 找页，避免缺页错位
+
+### 测试
+- 前端 50 项、浏览器 29 项断言通过，覆盖双向联动、data 图片、恶意 HTML、JSON 投影与页码边界
+
 ## [1.5.1] - 2026-12-12
 
 ### 新增

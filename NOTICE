@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.1
+PaddleOCR Web UI v1.5.2
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -19,9 +19,9 @@ Copyright (c) 2026 grigs28
    许可证：BSD-3-Clause / MIT / Apache 2.0
    用途：Web 框架、ASGI 服务器、数据库访问
 
-5. 前端：Vue 3 / Element Plus / Pinia / Vue Router / Vite / PDF.js 5.6.205
-   许可证：MIT（Vue/Element Plus/Pinia/Vue Router/Vite）；Apache License 2.0（PDF.js）
-   用途：管理界面与 PDF 单页渲染、坐标高亮
+5. 前端：Vue 3 / Element Plus / Pinia / Vue Router / Vite / PDF.js 5.6.205 / DOMPurify
+   许可证：MIT（Vue/Element Plus/Pinia/Vue Router/Vite、jsdom）；Apache License 2.0（PDF.js、DOMPurify）
+   用途：管理界面、PDF 单页渲染、坐标高亮及 Markdown HTML 消毒
 
 6. 文档处理：pypdf、ezdxf、python-docx、openpyxl、Pandoc、LibreOffice、exactdoc
    许可证：见各组件仓库
@@ -64,3 +64,5 @@ Copyright (c) 2026 grigs28
            保留现有权限、上传规则与外部 API，无新增前端依赖。
 2026-12-12  v1.5.1 中栏接入 PDF.js 单页查看与坐标热点，支持左栏折叠和
            中右等宽；补充 cMap/standard_fonts/wasm 及异常页资源限制。
+2026-12-12  v1.5.2 实现 PDF 与 Markdown/JSON 双向联动，新增 DOMPurify
+           HTML 消毒和 JSON 大图片字段投影；外部 API 不变。
