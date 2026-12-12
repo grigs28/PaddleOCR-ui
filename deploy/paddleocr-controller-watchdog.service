@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/paddleocr-controller
+Environment=PYTHONPATH=/opt/paddleocr-controller
 EnvironmentFile=/etc/paddleocr/controller.env
 ExecStart=/opt/paddleocr-controller/.venv/bin/python /opt/paddleocr-controller/deploy/paddleocr-controller-watchdog.py
 User=root

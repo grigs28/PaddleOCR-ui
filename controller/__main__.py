@@ -369,8 +369,11 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
             settings.takeover,
         )
 
+        # 通过 start_startup() 统一创建 startup_reconcile 任务，避免入口与
+        # 并发 ensure 各自启动一次对账。
+        startup_task = runtime.service.start_startup()
         try:
-            await runtime.service.startup_reconcile()
+            await startup_task
         except ServiceError as exc:
             # 状态机已进入 fail-closed 状态；继续提供 health 供运维观测。
             LOGGER.error("startup reconcile failed: %s", exc.code)

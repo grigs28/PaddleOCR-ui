@@ -227,10 +227,66 @@ class DeployFileTest(unittest.TestCase):
             "/opt/paddleocr-controller/deploy/paddleocr-controller-watchdog.py",
             service,
         )
+        self.assertIn("WorkingDirectory=/opt/paddleocr-controller", service)
+        self.assertRegex(
+            service,
+            r"(?m)^Environment=.*PYTHONPATH=/opt/paddleocr-controller",
+        )
+        self.assertIn(
+            "ReadWritePaths=/run/paddleocr-controller", service
+        )
         self.assertNotIn("docker compose", service)
         self.assertNotIn("PaddleOCR-ui", service)
         self.assertIn("OnUnitActiveSec=", timer)
         self.assertIn("Unit=paddleocr-controller-watchdog.service", timer)
+
+    def test_watchdog_imports_and_starts_from_unit_working_directory(self) -> None:
+        """按 unit 的 WorkingDirectory/PYTHONPATH 启动，而非仓库根目录。"""
+
+        service = _read(WATCHDOG_SERVICE)
+        working_dir = re.search(
+            r"(?m)^WorkingDirectory=(\S+)$", service
+        )
+        pythonpath = re.search(
+            r"(?m)^Environment=.*PYTHONPATH=(\S+)$", service
+        )
+        self.assertIsNotNone(working_dir)
+        self.assertIsNotNone(pythonpath)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            staging = Path(tmp_dir)
+            (staging / "deploy").mkdir()
+            os.symlink(
+                CONTROLLER_DIR, staging / "controller", target_is_directory=True
+            )
+            os.symlink(
+                WATCHDOG_PY, staging / "deploy" / WATCHDOG_PY.name
+            )
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("PADDLEOCR_CTRL_")
+            }
+            env["PYTHONPATH"] = str(staging)
+            env.pop("PYTHONHOME", None)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(staging / "deploy" / WATCHDOG_PY.name),
+                ],
+                cwd=staging,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+        # 无控制 token 时按安全策略退出 1；关键是 imports 成功。
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
+        self.assertNotIn("ImportError", result.stderr)
+        self.assertIn("controller token file", result.stderr)
 
 
 class EnabledRuntimeCredentialTest(unittest.TestCase):
@@ -348,14 +404,34 @@ class EnabledRuntimeCredentialTest(unittest.TestCase):
         first = RecoveryLock(path)
         second = RecoveryLock(path)
         self.assertTrue(first.try_hold())
+        self.assertTrue(first.try_hold())  # 同实例重入
         self.assertFalse(second.try_hold())
+        first.drop()  # 只减少重入计数，不得提前释放
+        self.assertFalse(second.try_hold())
+        self.assertTrue(first.held)
         first.drop()
+        self.assertFalse(first.held)
         self.assertTrue(second.try_hold())
         second.drop()
 
         from controller.__main__ import DEFAULT_LOCK_FILE, DEFAULT_RECOVERY_LOCK_FILE
 
         self.assertNotEqual(DEFAULT_LOCK_FILE, DEFAULT_RECOVERY_LOCK_FILE)
+
+    def test_recovery_lock_distinguishes_busy_from_unavailable(self) -> None:
+        path = self.tmp / "recovery.lock"
+        holder = RecoveryLock(path)
+        contender = RecoveryLock(path)
+        self.assertTrue(holder.try_hold())
+        self.assertFalse(contender.try_hold())
+        self.assertEqual(contender.last_error, "busy")
+        holder.drop()
+
+        blocker = self.tmp / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        unavailable = RecoveryLock(blocker / "recovery.lock")
+        self.assertFalse(unavailable.try_hold())
+        self.assertEqual(unavailable.last_error, "unavailable")
 
 
 def _load_watchdog_module():
@@ -416,6 +492,38 @@ class WatchdogSecurityTest(unittest.TestCase):
                 self.assertIsNone(
                     self.wd.parse_loopback_url(value, expected_path="/status")
                 )
+
+    def test_agent_base_url_is_normalized_without_double_path(self) -> None:
+        expected = (
+            "127.0.0.1",
+            5578,
+            "http://127.0.0.1:5578",
+        )
+        for value in (
+            "http://127.0.0.1:5578",
+            "http://127.0.0.1:5578/",
+            "http://127.0.0.1:5578/agent/exec",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.wd.parse_loopback_base_url(value), expected
+                )
+                self.assertEqual(
+                    self.wd.agent_exec_url(value),
+                    "http://127.0.0.1:5578/agent/exec",
+                )
+
+        for value in (
+            "http://0.0.0.0:5578",
+            "https://127.0.0.1:5578",
+            "http://localhost:5578",
+            "http://127.0.0.1:5578/other",
+            "http://127.0.0.1:5578/agent/exec?x=1",
+            "http://user@127.0.0.1:5578",
+            "http://127.0.0.1/agent/exec",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(self.wd.parse_loopback_base_url(value))
 
     def test_status_probe_refuses_untrusted_listener_before_sending_token(self) -> None:
         url = "http://127.0.0.1:7870/status"
@@ -499,7 +607,7 @@ class WatchdogSecurityTest(unittest.TestCase):
                 called.clear()
                 self.assertFalse(
                     self.wd.stop_managed_container(
-                        "http://127.0.0.1:5578/agent/exec",
+                        "http://127.0.0.1:5578",
                         "AGENT-TOKEN",
                         "vl-a",
                         listener_check=lambda host, port: identity,
@@ -517,13 +625,17 @@ class WatchdogSecurityTest(unittest.TestCase):
 
         self.assertTrue(
             self.wd.stop_managed_container(
-                "http://127.0.0.1:5578/agent/exec",
+                "http://127.0.0.1:5578",
                 "AGENT-TOKEN",
                 "vl-a",
                 listener_check=lambda host, port: {"uid": 0, "pid": 1},
                 open_request=opener,
             )
         )
+        self.assertEqual(
+            requests[0].full_url, "http://127.0.0.1:5578/agent/exec"
+        )
+        self.assertNotIn("//agent/exec", requests[0].full_url)
         self.assertEqual(
             _request_header(requests[0], "X-Agent-Token"), "AGENT-TOKEN"
         )
@@ -538,6 +650,110 @@ class WatchdogSecurityTest(unittest.TestCase):
                 None, None, 302, "Found", {}, "http://127.0.0.1:1/"
             )
         )
+
+    def test_default_open_uses_short_control_and_long_agent_timeouts(
+        self,
+    ) -> None:
+        recorded: list[tuple[str, float]] = []
+
+        def fake_default(request, timeout_s):
+            recorded.append((request.full_url, timeout_s))
+            if request.full_url.endswith("/status"):
+                return 200, json.dumps(
+                    {"controller": "paddleocr-controller", "state": "ready"}
+                ).encode()
+            return 200, b'{"ok": true}'
+
+        with mock.patch.object(self.wd, "_default_open", fake_default):
+            self.assertTrue(
+                self.wd.control_plane_ok(
+                    "http://127.0.0.1:7870/status",
+                    "SECRET-TOKEN",
+                    listener_check=lambda host, port: {"uid": 0, "pid": 1},
+                )
+            )
+            self.assertTrue(
+                self.wd.stop_managed_container(
+                    "http://127.0.0.1:5578",
+                    "AGENT-TOKEN",
+                    "vl-a",
+                    listener_check=lambda host, port: {"uid": 0, "pid": 1},
+                )
+            )
+
+        self.assertEqual(recorded[0][1], self.wd.CONTROL_TIMEOUT_S)
+        self.assertEqual(recorded[1][1], self.wd.AGENT_TIMEOUT_S)
+        self.assertGreaterEqual(self.wd.AGENT_TIMEOUT_S, 10)
+        self.assertLess(self.wd.CONTROL_TIMEOUT_S, self.wd.AGENT_TIMEOUT_S)
+
+    def test_main_uses_shared_agent_base_url_without_double_path(self) -> None:
+        control = self.tmp / "controller.token"
+        control.write_text("CONTROL-TOKEN\n", encoding="utf-8")
+        os.chmod(control, 0o600)
+        agent = self.tmp / "agent.token"
+        agent.write_text("AGENT-TOKEN\n", encoding="utf-8")
+        os.chmod(agent, 0o600)
+        urls: list[str] = []
+
+        def opener(request):
+            urls.append(request.full_url)
+            if request.full_url.endswith("/status"):
+                return 503, b"{}"
+            return 200, b'{"ok": true}'
+
+        rc = self.wd.main(
+            {
+                "PADDLEOCR_CTRL_ENABLED": "1",
+                "PADDLEOCR_CTRL_DRY_RUN": "0",
+                "PADDLEOCR_CTRL_TAKEOVER": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(control),
+                "PADDLEOCR_CTRL_AGENT_TOKEN_FILE": str(agent),
+                "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                    self.tmp / "recovery.lock"
+                ),
+                "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+                "PADDLEOCR_CTRL_VL_CONTAINERS": "vl-a",
+                "PADDLEOCR_CTRL_V6_CONTAINERS": "v6-a",
+            },
+            listener_check=lambda host, port: {"uid": 0, "pid": 1},
+            open_request=opener,
+        )
+
+        self.assertEqual(rc, 0)
+        agent_urls = [url for url in urls if url.endswith("/agent/exec")]
+        self.assertEqual(
+            agent_urls,
+            ["http://127.0.0.1:5578/agent/exec"] * 2,
+        )
+        self.assertFalse(any("//agent/exec" in url for url in urls))
+
+    def test_main_reports_unavailable_recovery_lock_not_busy(self) -> None:
+        control = self.tmp / "controller.token"
+        control.write_text("CONTROL-TOKEN\n", encoding="utf-8")
+        os.chmod(control, 0o600)
+        blocker = self.tmp / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+
+        rc = self.wd.main(
+            {
+                "PADDLEOCR_CTRL_ENABLED": "1",
+                "PADDLEOCR_CTRL_DRY_RUN": "0",
+                "PADDLEOCR_CTRL_TAKEOVER": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(control),
+                "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+                "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                    blocker / "recovery.lock"
+                ),
+            },
+            listener_check=lambda host, port: {"uid": 0, "pid": 1},
+            open_request=lambda request: (503, b"{}"),
+        )
+
+        self.assertEqual(rc, 1)
 
     def test_dry_run_logs_only_and_never_calls_agent(self) -> None:
         token = self.tmp / "controller.token"
@@ -648,6 +864,7 @@ class EntryPointTest(unittest.TestCase):
         self.assertIn("SIGTERM", source)
         self.assertIn("SIGINT", source)
         self.assertIn("startup_reconcile", source)
+        self.assertIn("start_startup", source)
         self.assertIn("tick", source)
         self.assertIn("shutdown", source)
         self.assertIn("aclose", source)

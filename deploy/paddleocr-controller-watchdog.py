@@ -42,9 +42,10 @@ DEFAULT_VL_CONTAINERS = ("paddle-vlm-server", "paddle-vl18")
 DEFAULT_V6_CONTAINERS = ("paddleocr-gpu",)
 BAD_STATES = frozenset({"error", "lease_lost"})
 CONTROLLER_NAME = "paddleocr-controller"
-HTTP_TIMEOUT_S = 3.0
+CONTROL_TIMEOUT_S = 3.0
 AGENT_TIMEOUT_S = 10.0
 MAX_BODY_BYTES = 64 * 1024
+AGENT_EXEC_PATH = "/agent/exec"
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -116,6 +117,45 @@ def parse_loopback_url(url: str, *, expected_path: str):
     if port is None or port < 1 or port > 65535:
         return None
     return parts.hostname, port
+
+
+def parse_loopback_base_url(url: str):
+    """接受 Agent base URL（可选尾斜杠或已带 ``/agent/exec``）。
+
+    返回 ``(host, port, normalized_base)``；只允许精确回环 host，内部统一
+    通过 :func:`agent_exec_url` 拼接一次路径，避免双 ``/agent/exec``。
+    """
+
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "http":
+            return None
+        if parts.hostname != "127.0.0.1":
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        if parts.query or parts.fragment:
+            return None
+        if parts.path not in ("", "/", AGENT_EXEC_PATH):
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None or port < 1 or port > 65535:
+        return None
+    base = f"http://127.0.0.1:{port}"
+    return parts.hostname, port, base
+
+
+def agent_exec_url(base_url: str) -> str | None:
+    """把 Agent base URL 规范化为唯一的 ``.../agent/exec``。"""
+
+    parsed = parse_loopback_base_url(base_url)
+    if parsed is None:
+        return None
+    return f"{parsed[2]}{AGENT_EXEC_PATH}"
 
 
 def real_actions_allowed(environ) -> bool:
@@ -228,10 +268,10 @@ def inspect_loopback_listener(host: str, port: int):
     return None
 
 
-def _default_open(request):
+def _default_open(request, timeout_s: float):
     """无重定向的 HTTP 请求，返回 ``(status, body)``。"""
 
-    with _OPENER.open(request, timeout=HTTP_TIMEOUT_S) as response:
+    with _OPENER.open(request, timeout=timeout_s) as response:
         return int(response.status), response.read(MAX_BODY_BYTES + 1)
 
 
@@ -265,7 +305,10 @@ def control_plane_ok(
     )
     opener = _default_open if open_request is None else open_request
     try:
-        status, raw = opener(request)
+        if open_request is None:
+            status, raw = opener(request, CONTROL_TIMEOUT_S)
+        else:
+            status, raw = opener(request)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         LOGGER.error("controller status failed: %s", type(exc).__name__)
         return False
@@ -322,16 +365,20 @@ def stop_managed_container(
 ) -> bool:
     """确认 Agent 监听进程后才发送 token 并停止单个受管容器。"""
 
-    target = parse_loopback_url(agent_url, expected_path="/agent/exec")
+    target = parse_loopback_base_url(agent_url)
     if target is None:
-        LOGGER.error("agent URL is not an exact loopback /agent/exec URL")
+        LOGGER.error("agent URL is not an exact loopback base URL")
         return False
-    host, port = target
+    host, port, _base = target
     identity = listener_check(host, port)
     if not trusted_identity(identity, expected_uid):
         LOGGER.error("refusing agent token: listener identity not expected root")
         return False
 
+    request_url = agent_exec_url(agent_url)
+    if request_url is None:
+        LOGGER.error("agent URL cannot be normalized to /agent/exec")
+        return False
     body = json.dumps(
         {"op": "docker.stop", "container": container}
     ).encode("utf-8")
@@ -339,11 +386,14 @@ def stop_managed_container(
     if agent_token:
         headers["X-Agent-Token"] = agent_token
     request = urllib.request.Request(
-        agent_url, data=body, headers=headers, method="POST"
+        request_url, data=body, headers=headers, method="POST"
     )
     opener = _default_open if open_request is None else open_request
     try:
-        status, raw = opener(request)
+        if open_request is None:
+            status, raw = opener(request, AGENT_TIMEOUT_S)
+        else:
+            status, raw = opener(request)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         LOGGER.error(
             "stop %s failed: %s", container, type(exc).__name__
@@ -433,8 +483,13 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
 
     lock = RecoveryLock(recovery_lock_path)
     if not lock.try_hold():
-        LOGGER.warning("controller holds recovery lock; skip container stop")
-        return 0
+        if lock.last_error == "busy":
+            LOGGER.warning("controller holds recovery lock; skip container stop")
+            return 0
+        LOGGER.error(
+            "recovery lock path unavailable; refuse container stop"
+        )
+        return 1
     try:
         # 拿锁后再确认一次，避免控制器刚恢复时误停。
         if control_plane_ok(
@@ -447,8 +502,10 @@ def main(environ=None, *, listener_check=None, open_request=None) -> int:
             LOGGER.info("controller recovered while waiting for recovery lock")
             return 0
         agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
-        if parse_loopback_url(agent_url, expected_path="/agent/exec") is None:
-            LOGGER.error("AGENT_URL missing or not exact loopback /agent/exec")
+        if parse_loopback_base_url(agent_url) is None:
+            LOGGER.error(
+                "AGENT_URL missing or not exact loopback base URL"
+            )
             return 1
         agent_token_path = _env(
             environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE"

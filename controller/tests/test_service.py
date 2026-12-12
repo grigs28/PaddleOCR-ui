@@ -1147,6 +1147,44 @@ class StartupReconcileTest(ServiceTestBase):
         self.assertEqual(guard.release_calls, 1)
         self.assertNotEqual(service.snapshot()["state"], "error")
 
+    async def test_start_startup_returns_single_shared_task(self):
+        service = self.make_service()
+
+        first = service.start_startup()
+        second = service.start_startup()
+        self.assertIs(first, second)
+        await first
+        self.assertNotEqual(service.snapshot()["state"], "error")
+
+    async def test_concurrent_ensure_shares_single_startup_task(self):
+        probe_calls = 0
+        gate = asyncio.Event()
+        health = {
+            "lifecycle_owner": "paddleocr-controller",
+            "lease_management": False,
+            "container_management": False,
+        }
+
+        async def slow_probe():
+            nonlocal probe_calls
+            probe_calls += 1
+            await gate.wait()
+            return health
+
+        service = self.make_service(probe=slow_probe)
+        startup = service.start_startup()
+        await self.yield_loop()
+
+        waiter = asyncio.create_task(service.ensure("vl", "r1", 30))
+        await self.yield_loop()
+        gate.set()
+        await startup
+        await waiter
+
+        self.assertEqual(probe_calls, 1)
+        self.assertEqual(self.lease.acquire_calls, [600])
+        self.assertEqual(self.engines.start_calls, ["vl"])
+
     async def test_startup_refused_when_recovery_guard_busy_then_retries(self):
         guard = FakeRecoveryGuard()
         guard.busy = True

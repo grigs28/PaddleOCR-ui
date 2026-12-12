@@ -362,12 +362,19 @@ class ControllerService:
             self._mark_empty_if_idle(self._now())
         return self.snapshot()
 
+    def start_startup(self) -> asyncio.Task:
+        """返回唯一的 startup 任务；并发 ensure 与入口共享同一任务。"""
+
+        task = self._startup_task
+        if task is not None and not task.done():
+            return task
+        self._startup_task = asyncio.create_task(self.startup_reconcile())
+        return self._startup_task
+
     async def _ensure_startup(self) -> None:
         if self._startup_done:
             return
-        if self._startup_task is None or self._startup_task.done():
-            self._startup_task = asyncio.create_task(self.startup_reconcile())
-        await self._startup_task
+        await self.start_startup()
 
     def _start_acquire(self) -> None:
         if self._acquire_task is not None and not self._acquire_task.done():
