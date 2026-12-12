@@ -250,3 +250,20 @@ Mock 覆盖：
 - Agent GPU 状态读取使用现有白名单中最合适只读 op；不存在时在 P1 报告阻塞，不直接改用 Docker socket。
 - 测试可用 unittest + httpx.MockTransport/FakeEngine 和注入时钟，不引入 pytest。
 - 具体 systemd 路径可按 71 现有目录规范微调，但端口 7870、默认三闸门和独立进程不变。
+
+## 17. 施工审查后的明确裁定（我方实现决策）
+
+以下是为避免状态机歧义而定的实现契约，均保持第十一节目标不变。
+
+1. **租约丢失与计划停止**：续租失败超过安全余量、明确 lease lost 或本地 TTL 到期时，立即停止新 ensure 并停止受管引擎；在途请求允许失败，不能为了等待长任务而与 MinerU 抢卡。`systemctl stop`/计划回滚则先尝试优雅 drain/release，超过 `SHUTDOWN_DRAIN_TIMEOUT_S=10800` 仍停止引擎；任何情况下都不得无租约继续服务。
+2. **重启后的活动恢复**：活动表不持久化。`heartbeat` 对未知 `engine+request_id` 执行 upsert，使仍在转发的请求能重新登记；`end` 仍只 no-op。启动后设置 `RECOVERY_GRACE_S=60` 的回收静默期，期间不 idle release，等待 5562 heartbeat；无 heartbeat 的过渡形态继续受 14400 秒保守 stale 限制。
+3. **GPU 校验**：release 前以整卡 `used_mb <= 1024` 为最终口径，避免漏掉受管容器外的残留。持续不达标时进入 `error` 并告警，watchdog 继续尝试停止受管容器；**永不因重试次数达到上限而强制 release**，也不自动停止其他域进程。需要人工排查非受管占用。
+4. **双持有者前置检查**：不能拿“同一 Agent token acquire 成功”当独占证明。P2 必须同时满足：5562 `/health` 返回 `lifecycle_owner='paddleocr-controller'`、`lease_management=false`、`container_management=false`；且运维在 Aster 切换确认后创建 `/etc/paddleocr/takeover.ok`。缺少任一信号即拒绝 TAKEOVER。控制器不读取 Aster 私有 env。
+5. **ensure 等待模型**：每个 HTTP ensure 的 `wait_s` 只限制本次等待，504 细分为 `lease_wait_timeout` 与 `engine_load_timeout`。请求超时后，已开始的共享 acquire 可在 `LEASE_WAIT_TOTAL_S` 内继续，后续 ensure 可复用其结果；所有等待者都取消时也不启动多余容器。
+6. **空闲粒度**：本期只做域级回收。VL/v6 任一引擎有 inflight 或 warmup pin 时，另一引擎不按自己的空闲先停；只有域完全空闲后才反向停止全部已加载引擎。单引擎独立回收留待后续。
+7. **release 异步语义**：`POST /release` 接受后返回 202 和 operation id，调用方用 `/status` 查询，不让 HTTP 挂住几十分钟。普通 release 在 `RELEASE_DRAIN_TIMEOUT_S=10800` 后进入错误并停止引擎再按 GPU 校验释放；`force=true` 表示立即取消在途，不等待 drain，但仍必须 stop 和 GPU 校验后才能 release。重复 release 返回 409。
+8. **warmup 固定保热时间**：warmup 不登记 inflight，但设置 `WARMUP_HOLD_S=300` 的 pin；pin 到期后才进入普通 idle 计算。ensure 没有 pin，因此 warmup 不再是等价别名。
+9. **控制面鉴权**：`/health` 可在回环只读；`/status` 及所有写操作要求 `X-Controller-Token`。token 由 71 受控文件提供，Aster 通过其受控配置读取；不得写入仓库、日志或响应。未配置 token 时写操作默认拒绝，不采用“回环即信任”。
+10. **本轮包含 P1**：交付包含 71 独立 venv/systemd 的 DRY_RUN 影子部署、health 验证和日志证据；不读取或输出 token 内容，不执行真实租约/容器写操作。P2/P3 仍等 Aster 改造和明确切换窗口。
+
+这些裁定的代价：租约丢失或超时可能让在途任务失败；整卡口径可能要求人工处理非受管残留；异步 release 和 token 增加少量运维契约。它们换来的是不与 MinerU 抢卡、不双持有、不误杀长任务的确定行为。
