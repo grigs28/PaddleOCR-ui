@@ -1,20 +1,37 @@
 <template>
-  <div class="ocr-workbench">
-    <!-- 左栏：上传设置 + 任务队列 -->
-    <aside class="ocr-pane ocr-queue-pane">
-      <header class="ocr-pane-header">
-        <div class="ocr-pane-heading">
-          <h2 class="ocr-pane-title">上传与队列</h2>
-          <span class="ocr-pane-count">{{ taskStore.sortedTasks.length || 0 }}</span>
-        </div>
-        <span class="ocr-pane-note">单文件 ≤ 1GB</span>
-      </header>
-      <div class="ocr-pane-body ocr-queue-pane-body">
-        <div class="ocr-upload-block">
-          <UploadArea />
-        </div>
-        <TaskQueue />
+  <div class="ocr-workbench" :class="{ 'is-left-collapsed': leftCollapsed }">
+    <!-- 左栏：上传设置 + 任务队列（可折叠为窄展开栏） -->
+    <aside id="ocr-left-pane" class="ocr-pane ocr-queue-pane">
+      <div v-if="leftCollapsed" class="ocr-queue-rail">
+        <button type="button" class="ocr-queue-rail-toggle"
+          aria-label="展开上传与队列栏" aria-expanded="false" aria-controls="ocr-left-pane"
+          title="展开上传与队列栏" @click="toggleLeftRail">
+          <el-icon><Expand /></el-icon>
+          <span class="ocr-queue-rail-label">上传与队列</span>
+        </button>
       </div>
+      <template v-else>
+        <header class="ocr-pane-header">
+          <div class="ocr-pane-heading">
+            <h2 class="ocr-pane-title">上传与队列</h2>
+            <span class="ocr-pane-count">{{ taskStore.sortedTasks.length || 0 }}</span>
+          </div>
+          <div class="ocr-pane-heading ocr-pane-heading-end">
+            <span class="ocr-pane-note">单文件 ≤ 1GB</span>
+            <button type="button" class="ocr-rail-toggle"
+              aria-label="收起上传与队列栏" aria-expanded="true" aria-controls="ocr-left-pane"
+              title="收起上传与队列栏" @click="toggleLeftRail">
+              <el-icon><Fold /></el-icon>
+            </button>
+          </div>
+        </header>
+        <div class="ocr-pane-body ocr-queue-pane-body">
+          <div class="ocr-upload-block">
+            <UploadArea />
+          </div>
+          <TaskQueue />
+        </div>
+      </template>
     </aside>
 
     <!-- 中栏：原文件 -->
@@ -55,7 +72,8 @@
 </template>
 
 <script setup>
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { Expand, Fold } from '@element-plus/icons-vue'
 import { useTaskStore } from '../stores/task'
 import { useWebSocket } from '../composables/useWebSocket'
 import { statusText } from '../utils/format'
@@ -66,10 +84,28 @@ import TaskQueue from '../components/TaskQueue.vue'
 import MarkdownPreview from '../components/MarkdownPreview.vue'
 
 const ENGINE_LABELS = { mineru: 'MinerU', vl16: 'PaddleOCR-VL', vl18: 'PaddleOCR-VL', ppocrv6: 'PP-OCRv6' }
+const LEFT_RAIL_STORAGE_KEY = 'paddleocr.workbench.leftCollapsed'
 
 const taskStore = useTaskStore()
 // WebSocket 只允许在整个工作区挂载一次
 useWebSocket()
+
+// 折叠偏好本机持久化：localStorage 不可用时回退为展开，不影响功能
+const readLeftCollapsed = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false
+    return window.localStorage.getItem(LEFT_RAIL_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+const leftCollapsed = ref(readLeftCollapsed())
+const toggleLeftRail = () => {
+  leftCollapsed.value = !leftCollapsed.value
+  try {
+    window.localStorage.setItem(LEFT_RAIL_STORAGE_KEY, leftCollapsed.value ? '1' : '0')
+  } catch {}
+}
 
 // selectedTask 在加载中或失败时为 null，统一判空后再取展示字段
 const selectedMeta = computed(() => {

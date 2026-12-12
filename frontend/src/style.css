@@ -58,7 +58,7 @@ html, body, #app {
   --el-border-radius-small: var(--ocr-radius-item);
 
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 380px;
+  grid-template-columns: 280px minmax(0, 1fr) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 12px;
   height: calc(100vh - 60px);
@@ -66,6 +66,77 @@ html, body, #app {
   overflow: hidden;
   background: var(--ocr-page);
   color: var(--ocr-text);
+}
+
+/* 折叠左栏只保留一个窄展开按钮，中/右两栏等宽分享释放出的空间 */
+.ocr-workbench.is-left-collapsed {
+  grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.ocr-rail-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--ocr-border);
+  border-radius: var(--ocr-radius-item);
+  background: var(--ocr-panel);
+  color: var(--ocr-muted);
+  cursor: pointer;
+}
+
+.ocr-rail-toggle:hover {
+  border-color: var(--ocr-accent);
+  background: var(--ocr-accent-soft);
+  color: var(--ocr-accent);
+}
+
+.ocr-rail-toggle:focus-visible,
+.ocr-queue-rail-toggle:focus-visible {
+  outline: 2px solid var(--ocr-accent);
+  outline-offset: 2px;
+}
+
+.ocr-pane-heading-end {
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.ocr-queue-rail {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  padding: 8px 6px;
+}
+
+.ocr-queue-rail-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  padding: 16px 0;
+  border: 0;
+  border-radius: var(--ocr-radius-item);
+  background: transparent;
+  color: var(--ocr-accent);
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.ocr-queue-rail-toggle:hover { background: var(--ocr-accent-soft); }
+
+.ocr-queue-rail-label {
+  color: var(--ocr-muted);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  text-orientation: mixed;
+  writing-mode: vertical-rl;
 }
 
 .ocr-workbench .el-button,
@@ -293,6 +364,35 @@ html, body, #app {
     border-right: 1px solid var(--ocr-border);
     border-bottom: 0;
   }
+
+  /* 折叠后队列栏变为顶部一条窄展开条，中右两栏等宽并释放垂直空间 */
+  .ocr-workbench.is-left-collapsed {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .ocr-workbench.is-left-collapsed .ocr-queue-pane {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    min-height: 0;
+  }
+
+  .ocr-workbench.is-left-collapsed .ocr-queue-rail { padding: 0; }
+
+  .ocr-workbench.is-left-collapsed .ocr-queue-rail-toggle {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    height: 44px;
+    padding: 0 14px;
+  }
+
+  .ocr-workbench.is-left-collapsed .ocr-queue-rail-label {
+    letter-spacing: 0;
+    text-orientation: initial;
+    writing-mode: horizontal-tb;
+  }
 }
 
 /* 约 820px 以下：单栏纵向排列，整页滚动 */
@@ -325,5 +425,19 @@ html, body, #app {
     max-height: 48%;
     border-right: 0;
     border-bottom: 1px solid var(--ocr-border);
+  }
+
+  /* 单栏下折叠左栏只保留 44px 高的展开条，不占 72vh */
+  .ocr-workbench.is-left-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  .ocr-workbench.is-left-collapsed .ocr-queue-pane {
+    grid-column: 1;
+    grid-row: auto;
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
   }
 }
