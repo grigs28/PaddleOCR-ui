@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +44,15 @@ ALLOWED_PHASES = frozenset({"start", "heartbeat", "end"})
 RUNNING_STATES = frozenset({"running", "restarting"})
 LOST_HTTP_STATUSES = frozenset({401, 403, 404, 409, 410})
 BLOCKED_RELEASE_STATES = frozenset({"draining", "stopping", "releasing"})
-IDLE_RELEASABLE_STATES = frozenset({"ready", "serving", "acquiring", "loading"})
+IDLE_RELEASABLE_STATES = frozenset(
+    {"idle", "ready", "serving", "acquiring", "loading"}
+)
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+DEFAULT_MAX_ACTIVITY_ENTRIES = 10000
+SAFE_OPERATION_ERROR_CODES = frozenset(
+    {"stop_failed", "gpu_busy", "reconcile_failed"}
+)
 
 
 class ServiceError(Exception):
@@ -89,6 +99,10 @@ class TakeoverRefusedError(ServiceError):
 
 class OperationNotFoundError(ServiceError):
     code = "operation_not_found"
+
+
+class ActivityLimitError(ServiceError):
+    code = "activity_limit"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -155,7 +169,10 @@ class ControllerService:
         drain_poll_interval_s: float = 1.0,
         renew_backoff_base_s: float = 1.0,
         renew_backoff_max_s: float = 60.0,
+        max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
     ) -> None:
+        if not isinstance(max_activity_entries, int) or max_activity_entries <= 0:
+            raise ValueError("max_activity_entries 必须是正整数")
         self.settings = settings
         self._lease_client = lease
         self._engines = engines
@@ -182,12 +199,13 @@ class ControllerService:
         self._drain_poll_interval_s = drain_poll_interval_s
         self._renew_backoff_base_s = renew_backoff_base_s
         self._renew_backoff_max_s = renew_backoff_max_s
+        self._max_activity_entries = max_activity_entries
 
         self._state = "disabled" if not settings.enabled else "idle"
         self._lease: LeaseInfo | None = None
         self._loaded: set[str] = set()
         self._ensure_waiters = 0
-        self._tracked_activity: set[tuple[str, str]] = set()
+        self._tracked_activity: dict[tuple[str, str], datetime] = {}
         self._warmup_pins: dict[str, datetime] = {}
         self._empty_since: datetime | None = None
         self._recovery_until: datetime | None = None
@@ -208,7 +226,9 @@ class ControllerService:
         self._operations: dict[str, Operation] = {}
         self._last_operation: Operation | None = None
         self._active_release: Operation | None = None
-        self._cancelled_by_release = False
+        # 只记录被 release 主动取消的加载任务；用弱引用避免无界增长。
+        self._release_cancelled_tasks: weakref.WeakSet = weakref.WeakSet()
+        self._cleanup_pending = False
 
     # ------------------------------------------------------------------ clock
     def _now(self) -> datetime:
@@ -263,6 +283,8 @@ class ControllerService:
 
         targets = ENGINE_ORDER if engine == "both" else (engine,)
         self._ensure_waiters += 1
+        # 新等待者进入即打断既有空闲计时，结束后重新计满 5 秒。
+        self._empty_since = None
         try:
             deadline = self._now() + timedelta(seconds=wait_s)
             while True:
@@ -276,8 +298,7 @@ class ControllerService:
                     if self._acquire_task is None or self._acquire_task.done():
                         if self._acquire_error is not None:
                             raise ServiceError(
-                                f"租约不可用: {self._acquire_error}",
-                                code="lease_unavailable",
+                                "租约不可用", code="lease_unavailable"
                             )
                         self._start_acquire()
                     if now >= deadline:
@@ -293,15 +314,9 @@ class ControllerService:
                 break
 
             self._state = "loading"
-            try:
-                for target in targets:
-                    self._raise_if_blocked()
-                    await self._load_engine(target)
-            except asyncio.CancelledError:
-                if self._cancelled_by_release:
-                    raise ReleaseInProgressError("正在释放，等待者被取消") from None
+            for target in targets:
                 self._raise_if_blocked()
-                raise
+                await self._load_engine(target)
             if self._state not in (
                 "lease_lost",
                 "error",
@@ -400,21 +415,52 @@ class ControllerService:
         if task is None:
             task = asyncio.create_task(self._load_engine_task(engine))
             self._load_tasks[engine] = task
+            task.add_done_callback(
+                lambda finished, name=engine: self._forget_load_task(name, finished)
+            )
         try:
-            await task
+            # shield：单个等待者取消不得连带取消共享加载任务。
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task in self._release_cancelled_tasks:
+                # 仅 release 主动取消的加载任务转换为业务冲突；其他取消保持
+                # asyncio CancelledError 语义。
+                raise ReleaseInProgressError("正在释放，等待者被取消") from None
+            raise
         finally:
-            if self._load_tasks.get(engine) is task:
-                self._load_tasks.pop(engine, None)
+            if task.done():
+                self._forget_load_task(engine, task)
+
+    def _forget_load_task(self, engine: str, task: asyncio.Task) -> None:
+        if self._load_tasks.get(engine) is task:
+            self._load_tasks.pop(engine, None)
+        if not task.cancelled():
+            # 取回异常，避免共享任务无等待者时产生
+            # “Task exception was never retrieved” 噪声。
+            task.exception()
+
+    def _raise_if_load_not_allowed(self) -> None:
+        """engines.start 前的 fail-closed 前置检查。"""
+
+        if self._state in BLOCKED_RELEASE_STATES:
+            raise ReleaseInProgressError("正在释放，拒绝新的加载")
+        if self._state == "lease_lost":
+            raise LeaseLostError("租约已丢失，拒绝新的加载")
+        if self._state == "error":
+            raise ServiceError("控制器处于 error 状态", code="controller_error")
+        if self._renew_failed:
+            raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
+        if self._lease is None or self._now() >= self._lease_expiry():
+            raise ServiceError("租约不可用", code="lease_unavailable")
 
     async def _load_engine_task(self, engine: str) -> None:
+        self._raise_if_load_not_allowed()
         try:
             states = await self._read_states()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 无法对账时 fail-closed
-            raise ServiceError(
-                f"容器状态对账失败: {exc}", code="reconcile_failed"
-            ) from exc
+            raise ServiceError("容器状态对账失败", code="reconcile_failed") from exc
 
         if _engine_has_running(states, engine, self._containers):
             try:
@@ -422,13 +468,13 @@ class ControllerService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                raise ServiceError(
-                    f"引擎健康检查失败: {exc}", code="engine_load_failed"
-                ) from exc
+                raise ServiceError("引擎健康检查失败", code="engine_load_failed") from exc
             if healthy:
+                self._raise_if_load_not_allowed()
                 self._loaded.add(engine)
                 return
 
+        self._raise_if_load_not_allowed()
         if self._renew_failed:
             raise ServiceError("续租失败，拒绝新的引擎加载", code="renew_failed")
 
@@ -440,13 +486,11 @@ class ControllerService:
         except EngineStartTimeout as exc:
             self._state = "error"
             self._last_error = "engine_load_timeout"
-            raise EngineLoadTimeoutError(str(exc)) from exc
+            raise EngineLoadTimeoutError("引擎加载超时") from exc
         except Exception as exc:  # noqa: BLE001 - 启动失败保留租约
             self._state = "error"
-            self._last_error = f"engine_load_failed: {exc}"
-            raise ServiceError(
-                f"引擎启动失败: {exc}", code="engine_load_failed"
-            ) from exc
+            self._last_error = "engine_load_failed"
+            raise ServiceError("引擎启动失败", code="engine_load_failed") from exc
         if started is False:
             self._state = "error"
             self._last_error = "engine_load_failed"
@@ -461,27 +505,35 @@ class ControllerService:
 
     # ----------------------------------------------------------------- touch
     def touch(self, engine: str, request_id: str, phase: str) -> dict:
-        if not self.settings.enabled:
-            raise ServiceDisabledError("控制器未启用")
+        self._require_write()
         if engine not in ALLOWED_TOUCH_ENGINES:
             raise ValueError(f"未知引擎: {engine}")
-        if not isinstance(request_id, str) or not request_id:
-            raise ValueError("request_id 必须是非空字符串")
+        if not isinstance(request_id, str) or not REQUEST_ID_RE.match(request_id):
+            raise ValueError("request_id 必须是 1..128 个安全字符")
         if phase not in ALLOWED_PHASES:
             raise ValueError(f"未知活动阶段: {phase}")
+        if phase == "start":
+            # 释放/丢失/error 下禁止新 start；heartbeat/end 仍允许完成 drain。
+            self._raise_if_blocked()
+
+        key = (engine, request_id)
+        is_new = key not in self._tracked_activity
+        if is_new and len(self._tracked_activity) >= self._max_activity_entries:
+            raise ActivityLimitError("活动条目已达上限")
 
         now = self._now()
         if phase == "start":
             self.activity.start(engine, request_id, now)
+            self._tracked_activity[key] = now
+            self._empty_since = None
         elif phase == "heartbeat":
             self.activity.heartbeat(engine, request_id, now)
+            self._tracked_activity[key] = now
+            self._empty_since = None
         else:
             self.activity.end(engine, request_id, now)
-        if phase == "end":
-            self._tracked_activity.discard((engine, request_id))
+            self._tracked_activity.pop(key, None)
             self._mark_empty_if_idle(now)
-        else:
-            self._tracked_activity.add((engine, request_id))
         self._refresh_activity_state()
         return {
             "engine": engine,
@@ -563,7 +615,6 @@ class ControllerService:
         self._state = "draining"
         self._warmup_pins.clear()
         self._empty_since = None
-        self._cancelled_by_release = False
         if force:
             # force 必须在返回 operation id 前立即取消活动与等待者。
             self._cancel_waiters_and_activity()
@@ -590,10 +641,22 @@ class ControllerService:
 
             self._state = "stopping"
             states = await self._read_states()
+            failures: dict[str, Exception] = {}
             for engine in reversed(ENGINE_ORDER):
                 if _engine_has_running(states, engine, self._containers):
-                    await self._engines.stop(engine)
+                    try:
+                        await self._engines.stop(engine)
+                    except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
+                        failures[engine] = exc
+                        continue
                 self._loaded.discard(engine)
+            if failures:
+                self._cleanup_pending = True
+                names = ", ".join(sorted(failures))
+                raise ServiceError(
+                    f"引擎停止失败: {names}", code="stop_failed"
+                )
+            self._cleanup_pending = False
 
             self._state = "releasing"
             gpu_free = await self._engines.gpu_free_ok()
@@ -615,23 +678,31 @@ class ControllerService:
             operation.finished_at = self._now().isoformat()
             raise
         except Exception as exc:  # noqa: BLE001 - 保留租约并进入 error
+            error_code = self._stable_release_error_code(exc)
             self._state = "error"
-            self._last_error = f"release_failed: {exc}"
+            self._last_error = error_code
             operation.status = "failed"
-            operation.error = f"{exc.__class__.__name__}: {exc}"
+            operation.error = error_code
             operation.finished_at = self._now().isoformat()
         finally:
             self._active_release = None
             self._persist_state()
 
+    @staticmethod
+    def _stable_release_error_code(exc: Exception) -> str:
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code in SAFE_OPERATION_ERROR_CODES:
+            return code
+        return "release_failed"
+
     def _cancel_waiters_and_activity(self) -> None:
         now = self._now()
-        self._cancelled_by_release = True
         for engine, request_id in list(self._tracked_activity):
             self.activity.end(engine, request_id, now)
         self._tracked_activity.clear()
         for task in list(self._load_tasks.values()):
             if not task.done():
+                self._release_cancelled_tasks.add(task)
                 task.cancel()
 
     def _clear_activity(self) -> None:
@@ -725,6 +796,9 @@ class ControllerService:
             self._state = "disabled"
             return self.snapshot()
 
+        if self._state == "error" and self._cleanup_pending:
+            await self._retry_error_cleanup()
+
         if self._lease is not None:
             expiry = self._lease_expiry()
             if expiry is not None and now >= expiry:
@@ -743,6 +817,13 @@ class ControllerService:
                     return self.snapshot()
 
         self.activity.expire_stale(now)
+        stale_s = self.activity.stale_s
+        for key in [
+            key
+            for key, last_seen in self._tracked_activity.items()
+            if (now - last_seen).total_seconds() >= stale_s
+        ]:
+            self._tracked_activity.pop(key, None)
         for engine in list(self._warmup_pins):
             if now >= self._warmup_pins[engine]:
                 del self._warmup_pins[engine]
@@ -766,6 +847,36 @@ class ControllerService:
         else:
             self._empty_since = None
         return self.snapshot()
+
+    async def _retry_error_cleanup(self) -> None:
+        """error 下 stop 失败后，每个 tick 继续尝试清理受管引擎。"""
+
+        if not self.settings.write_operations_available:
+            return
+        try:
+            states = await self._read_states()
+        except Exception:  # noqa: BLE001 - 保持 pending，下个 tick 再试
+            return
+        failures: dict[str, Exception] = {}
+        for engine in reversed(ENGINE_ORDER):
+            if engine in self._loaded or _engine_has_running(
+                states, engine, self._containers
+            ):
+                try:
+                    await self._engines.stop(engine)
+                except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
+                    failures[engine] = exc
+                    continue
+                self._loaded.discard(engine)
+        if failures:
+            self._last_error = "lease_lost_stop_failed"
+            self._persist_state()
+            return
+        self._cleanup_pending = False
+        if self._lease is None:
+            self._state = "lease_lost"
+            self._last_error = "lease_lost"
+        self._persist_state()
 
     def _can_idle_release(self, now: datetime) -> bool:
         if self._lease is None:
@@ -792,7 +903,7 @@ class ControllerService:
         now = self._now()
         if not self.settings.write_operations_available:
             self._renew_failed = True
-            self._last_error = "renew_failed: write unavailable"
+            self._last_error = "renew_failed"
             return
         try:
             renewed = await self._lease_client.renew(self._lease)
@@ -800,7 +911,7 @@ class ControllerService:
             raise
         except LeaseError as exc:
             self._renew_failed = True
-            self._last_error = f"renew_failed: {exc}"
+            self._last_error = "renew_failed"
             if _is_explicit_lost(exc):
                 await self._lose_lease("lease_lost")
                 return
@@ -814,7 +925,7 @@ class ControllerService:
             return
         except Exception as exc:  # noqa: BLE001 - 不延长本地有效期
             self._renew_failed = True
-            self._last_error = f"renew_failed: {exc}"
+            self._last_error = "renew_failed"
             self._renew_attempt += 1
             delay = min(
                 self._renew_backoff_base_s * (2 ** (self._renew_attempt - 1)),
@@ -833,10 +944,16 @@ class ControllerService:
         self._persist_state()
 
     async def _lose_lease(self, reason: str) -> None:
-        if self._state in ("lease_lost", "error"):
+        # 只有“已经丢失且租约已清空”才是真正重复；error 状态下的 TTL 到期
+        # 仍必须清租约并尽力停止受管引擎，不能直接返回留下残留。
+        if self._state == "lease_lost" and self._lease is None:
             return
-        self._state = "lease_lost"
-        self._last_error = f"lease_lost: {reason}"
+        was_error = self._state == "error"
+        if not was_error:
+            self._state = "lease_lost"
+        self._last_error = (
+            "lease_expired" if reason == "lease_expired" else "lease_lost"
+        )
         self._lease = None
         self._renew_at = None
         self._warmup_pins.clear()
@@ -844,28 +961,46 @@ class ControllerService:
             if not task.done():
                 task.cancel()
 
-        if self.settings.write_operations_available:
-            try:
-                states = await self._read_states()
-            except Exception:  # noqa: BLE001 - 无法对账时按已加载集合保守停止
-                states = {
-                    container: "running"
-                    for engine in self._loaded
-                    for container in self._containers.get(engine, ())
-                }
-            for engine in reversed(ENGINE_ORDER):
-                if engine in self._loaded or _engine_has_running(
-                    states, engine, self._containers
-                ):
-                    try:
-                        await self._engines.stop(engine)
-                    except Exception as exc:  # noqa: BLE001 - 状态保留为 error
-                        self._state = "error"
-                        self._last_error = f"lease_lost_stop_failed: {exc}"
-                        return
-                    self._loaded.discard(engine)
-        else:
+        if not self.settings.write_operations_available:
             self._loaded.clear()
+            self._persist_state()
+            return
+
+        reconcile_failed = False
+        try:
+            states = await self._read_states()
+        except Exception:  # noqa: BLE001 - 无法对账时停止全部受管引擎
+            reconcile_failed = True
+            states = {}
+
+        failures: dict[str, Exception] = {}
+        for engine in reversed(ENGINE_ORDER):
+            if not (
+                reconcile_failed
+                or engine in self._loaded
+                or _engine_has_running(states, engine, self._containers)
+            ):
+                self._loaded.discard(engine)
+                continue
+            try:
+                await self._engines.stop(engine)
+            except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
+                failures[engine] = exc
+                continue
+            self._loaded.discard(engine)
+
+        if failures or reconcile_failed:
+            self._state = "error"
+            self._cleanup_pending = True
+            if reconcile_failed:
+                self._last_error = "lease_lost_reconcile_failed"
+            else:
+                self._last_error = "lease_lost_stop_failed"
+            self._persist_state()
+            return
+        self._cleanup_pending = False
+        if was_error:
+            self._state = "error"
         self._persist_state()
 
     # ------------------------------------------------------------- reconcile
@@ -894,8 +1029,8 @@ class ControllerService:
             if stored_lease is not None and self.settings.write_operations_available:
                 try:
                     renewed = await self._lease_client.renew(stored_lease)
-                except LeaseError as exc:
-                    self._last_error = f"stored_lease_renew_failed: {exc}"
+                except LeaseError:
+                    self._last_error = "stored_lease_renew_failed"
                 else:
                     self._adopt_lease(renewed)
                     adopted = True
@@ -905,14 +1040,23 @@ class ControllerService:
                     states = await self._read_states()
                 except Exception as exc:  # noqa: BLE001 - 无法确认引擎状态
                     self._state = "error"
-                    self._last_error = f"reconcile_failed: {exc}"
+                    self._last_error = "reconcile_failed"
                     return self.snapshot()
-                self._loaded = {
-                    engine
-                    for engine in ENGINE_ORDER
-                    if _engine_has_running(states, engine, self._containers)
-                }
-                self._state = "ready"
+                self._loaded = set()
+                for engine in ENGINE_ORDER:
+                    if not _engine_has_running(
+                        states, engine, self._containers
+                    ):
+                        continue
+                    try:
+                        healthy = await self._engines.health(engine)
+                    except Exception:  # noqa: BLE001 - 健康不可用不得当 ready
+                        healthy = False
+                    if healthy:
+                        self._loaded.add(engine)
+                # running 但 health 未通过的引擎不得进入 ready；ensure 会走
+                # docker.ps + health + start 的恢复路径。
+                self._state = "ready" if self._loaded else "idle"
             else:
                 await self._startup_stop_unleased()
 
@@ -924,8 +1068,8 @@ class ControllerService:
     async def _startup_stop_unleased(self) -> None:
         try:
             states = await self._read_states()
-        except Exception as exc:  # noqa: BLE001
-            self._last_error = f"reconcile_failed: {exc}"
+        except Exception:  # noqa: BLE001
+            self._last_error = "reconcile_failed"
             if self.settings.takeover and self.settings.write_operations_available:
                 self._state = "error"
             else:
@@ -942,20 +1086,26 @@ class ControllerService:
             self._state = "idle"
             return
 
+        failures: dict[str, Exception] = {}
         for engine in reversed(ENGINE_ORDER):
             if _engine_has_running(states, engine, self._containers):
                 try:
                     await self._engines.stop(engine)
-                except Exception as exc:  # noqa: BLE001
-                    self._state = "error"
-                    self._last_error = f"startup_stop_failed: {exc}"
-                    return
+                except Exception as exc:  # noqa: BLE001 - 继续尝试其余引擎
+                    failures[engine] = exc
+                    continue
                 self._loaded.discard(engine)
+        if failures:
+            self._state = "error"
+            self._cleanup_pending = True
+            self._last_error = "startup_stop_failed"
+            return
+        self._cleanup_pending = False
         try:
             gpu_free = await self._engines.gpu_free_ok()
-        except Exception as exc:  # noqa: BLE001 - GPU 不可用不得当空闲
+        except Exception:  # noqa: BLE001 - GPU 不可用不得当空闲
             self._state = "error"
-            self._last_error = f"startup_gpu_check_failed: {exc}"
+            self._last_error = "startup_gpu_check_failed"
             return
         self._last_gpu_free = bool(gpu_free)
         if not gpu_free:
@@ -970,8 +1120,8 @@ class ControllerService:
             self._refuse_takeover("probe_not_configured")
         try:
             health = await self._takeover_probe()
-        except Exception as exc:  # noqa: BLE001
-            self._refuse_takeover(f"probe_failed: {exc}")
+        except Exception:  # noqa: BLE001
+            self._refuse_takeover("probe_failed")
         if not isinstance(health, dict):
             self._refuse_takeover("probe_invalid")
         if health.get("lifecycle_owner") != "paddleocr-controller":
@@ -1047,8 +1197,8 @@ class ControllerService:
             payload["operation"] = self._last_operation.operation_id
         try:
             self._state_store.save(payload)
-        except Exception as exc:  # noqa: BLE001 - 状态写入失败不改变内存状态
-            self._last_error = f"state_save_failed: {exc}"
+        except Exception:  # noqa: BLE001 - 状态写入失败不改变内存状态
+            self._last_error = "state_save_failed"
 
     # --------------------------------------------------------------- cleanup
     async def aclose(self) -> None:

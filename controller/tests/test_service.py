@@ -24,6 +24,7 @@ from controller.lease import (
     LeaseWaitTimeout,
 )
 from controller.service import (
+    ActivityLimitError,
     ControllerService,
     EngineLoadTimeoutError,
     LeaseLostError,
@@ -156,13 +157,21 @@ class FakeLeaseClient:
 
 
 class FakeAgent:
-    def __init__(self, states: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        states: dict[str, str] | None = None,
+        clock: FakeClock | None = None,
+    ) -> None:
         self.states = dict(states or {})
+        self.clock = clock
+        self.state_advance_s = 0
         self.state_calls = 0
         self.error: Exception | None = None
 
     async def container_states(self) -> dict[str, str]:
         self.state_calls += 1
+        if self.state_advance_s and self.clock is not None:
+            self.clock.advance(self.state_advance_s)
         if self.error is not None:
             raise self.error
         return dict(self.states)
@@ -246,7 +255,7 @@ class ServiceTestBase(unittest.IsolatedAsyncioTestCase):
         self.sleeps: list[float] = []
         self.settings = make_settings()
         self.lease = FakeLeaseClient(self.clock)
-        self.agent = FakeAgent()
+        self.agent = FakeAgent(clock=self.clock)
         self.engines = FakeEngineManager(self.clock, self.agent)
         self.service: ControllerService | None = None
         self.probe = probe_ok
@@ -404,6 +413,37 @@ class EnsureTest(ServiceTestBase):
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
         self.assertTrue(snapshot["engines"]["v6"]["loaded"])
 
+    async def test_engine_start_rechecks_lease_before_start(self):
+        self.agent.state_advance_s = 4000
+        service = self.make_service()
+        with self.assertRaises(ServiceError) as ctx:
+            await service.ensure("vl", "r1", 30)
+        self.assertEqual(ctx.exception.code, "lease_unavailable")
+        self.assertEqual(self.engines.start_calls, [])
+
+    async def test_cancelled_awaiter_keeps_shared_load_task_running(self):
+        service = self.make_service()
+        self.engines.start_gate = asyncio.Event()
+        first = asyncio.create_task(service.ensure("v6", "r1", 30))
+        second = asyncio.create_task(service.ensure("v6", "r2", 30))
+        await self.yield_loop()
+
+        self.assertIn("v6", service._load_tasks)
+        shared = service._load_tasks["v6"]
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        await self.yield_loop()
+
+        self.assertIn("v6", service._load_tasks)
+        self.assertFalse(shared.done())
+        self.assertEqual(service.snapshot()["ensure_waiters"], 1)
+
+        self.engines.start_gate.set()
+        snapshot = await second
+        self.assertTrue(snapshot["engines"]["v6"]["loaded"])
+        self.assertNotIn("v6", service._load_tasks)
+
 
 class TouchActivityTest(ServiceTestBase):
     async def test_touch_start_heartbeat_end_uses_activity_registry(self):
@@ -509,6 +549,103 @@ class TouchActivityTest(ServiceTestBase):
         await self.tick_at(self.clock.now + timedelta(seconds=500))
         self.assertIsNone(service.snapshot()["operation"])
         self.assertEqual(self.engines.stop_calls, [])
+
+    async def test_short_activity_restarts_five_second_grace(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        base = self.clock.now
+        service.touch("vl", "a", "start")
+        service.touch("vl", "a", "end")
+
+        await self.tick_at(base + timedelta(seconds=4))
+        self.assertIsNone(service.snapshot()["operation"])
+
+        service.touch("vl", "b", "start")
+        service.touch("vl", "b", "end")
+        await self.tick_at(base + timedelta(seconds=5.1))
+        self.assertIsNone(service.snapshot()["operation"])
+        await self.tick_at(base + timedelta(seconds=8.9))
+        self.assertIsNone(service.snapshot()["operation"])
+        await self.tick_at(base + timedelta(seconds=9.1))
+        self.assertIsNotNone(service.snapshot()["operation"])
+        await service.wait_operation(self.last_operation_id())
+
+    async def test_short_ensure_restarts_five_second_grace(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        base = self.clock.now
+        await self.tick_at(base + timedelta(seconds=4))
+        self.assertIsNone(service.snapshot()["operation"])
+
+        await service.ensure("vl", "short", 30)
+        await self.tick_at(base + timedelta(seconds=5.1))
+        self.assertIsNone(service.snapshot()["operation"])
+        await self.tick_at(base + timedelta(seconds=8.9))
+        self.assertIsNone(service.snapshot()["operation"])
+        await self.tick_at(base + timedelta(seconds=9.1))
+        self.assertIsNotNone(service.snapshot()["operation"])
+        await service.wait_operation(self.last_operation_id())
+
+    async def test_stale_activity_is_pruned_from_tracking(self):
+        service = self.make_service(
+            settings=make_settings(activity_stale_s=10)
+        )
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "stale", "start")
+        await self.tick_at(self.clock.now + timedelta(seconds=11))
+        self.assertEqual(service.activity.active_count(), 0)
+        self.assertEqual(len(service._tracked_activity), 0)
+
+    async def test_touch_requires_write_gate(self):
+        settings = make_settings(dry_run=True, takeover=False)
+        service = self.make_service(settings=settings)
+        with self.assertRaises(WriteUnavailableError):
+            service.touch("vl", "r1", "start")
+        self.assertEqual(service.activity.active_count(), 0)
+
+    async def test_touch_validates_request_id_format(self):
+        service = self.make_service()
+        for bad in ("", "a" * 129, "bad id!", "line\nbreak", "x/y"):
+            with self.subTest(request_id=bad):
+                with self.assertRaises(ValueError):
+                    service.touch("vl", bad, "start")
+        service.touch("vl", "req-1._:ok", "start")
+        self.assertEqual(service.activity.active_count("vl"), 1)
+        service.touch("vl", "req-1._:ok", "end")
+
+    async def test_touch_activity_limit_rejects_new_entries(self):
+        service = self.make_service(max_activity_entries=2)
+        service.touch("vl", "r1", "start")
+        service.touch("vl", "r2", "start")
+        with self.assertRaises(ActivityLimitError):
+            service.touch("vl", "r3", "start")
+        service.touch("vl", "r2", "heartbeat")
+        service.touch("vl", "r1", "end")
+        service.touch("vl", "r3", "start")
+        self.assertEqual(service.activity.active_count("vl"), 2)
+
+    async def test_touch_rejects_new_start_while_draining(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        operation_id = service.request_release(force=True)
+        self.assertEqual(service.snapshot()["state"], "draining")
+        with self.assertRaises(ReleaseInProgressError):
+            service.touch("vl", "new-request", "start")
+        service.touch("vl", "unknown", "heartbeat")
+        service.touch("vl", "unknown", "end")
+        await service.wait_operation(operation_id)
+
+    async def test_touch_rejects_new_start_in_error_state(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        self.engines.gpu_result = False
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+        self.assertEqual(service.snapshot()["state"], "error")
+        with self.assertRaises(ServiceError):
+            service.touch("vl", "new-request", "start")
+        service.touch("vl", "late", "heartbeat")
+        service.touch("vl", "late", "end")
 
 
 class ReleaseTest(ServiceTestBase):
@@ -629,7 +766,7 @@ class ReleaseTest(ServiceTestBase):
         )
         await service.ensure("both", "r1", 30)
         operation_id = service.request_release()
-        service.touch("vl", "late", "start")
+        service.touch("vl", "late", "heartbeat")
         await service.wait_operation(operation_id)
 
         operation = service.operation_status(operation_id)
@@ -686,6 +823,63 @@ class ReleaseTest(ServiceTestBase):
         self.assertEqual(snapshot["operation"]["status"], "succeeded")
         self.assertTrue(snapshot["operation"]["drain_timed_out"])
 
+    async def test_release_stop_failure_still_stops_other_engines(self):
+        service = self.make_service()
+        await service.ensure("both", "r1", 30)
+        self.engines.events.clear()
+        self.engines.stop_queue = [
+            EngineStopError({"v6": RuntimeError("stop failed")})
+        ]
+
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+
+        self.assertEqual(self.engines.stop_calls, ["v6", "vl"])
+        self.assertEqual(
+            service.operation_status(operation_id)["status"], "failed"
+        )
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "error")
+        self.assertIsNotNone(snapshot["lease"])
+        self.assertEqual(self.lease.release_calls, [])
+        self.assertEqual(self.agent.states["vl-a"], "exited")
+        self.assertEqual(self.agent.states["v6-a"], "running")
+
+    async def test_direct_cancel_after_force_release_is_cancelled_error(self):
+        service = self.make_service()
+        await service.ensure("vl", "r1", 30)
+        operation_id = service.request_release(force=True)
+        await service.wait_operation(operation_id)
+
+        self.engines.start_gate = asyncio.Event()
+        waiter = asyncio.create_task(service.ensure("v6", "r2", 30))
+        await self.yield_loop()
+        self.assertIn("v6", self.engines.start_calls)
+
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        await self.yield_loop()
+
+    async def test_release_error_text_is_not_exposed(self):
+        store = StateStore(self.tmp_path / "state.json")
+        service = self.make_service(state_store=store)
+        await service.ensure("vl", "r1", 30)
+        self.lease.release_queue = [
+            LeaseError("upstream body token=SECRET-XYZ", status=500)
+        ]
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+
+        snapshot = service.snapshot()
+        payload = json.dumps(snapshot, ensure_ascii=False)
+        self.assertNotIn("SECRET-XYZ", payload)
+        self.assertEqual(snapshot["last_error"], "release_failed")
+        self.assertEqual(
+            service.operation_status(operation_id)["error"], "release_failed"
+        )
+        self.assertNotIn("SECRET-XYZ", store.path.read_text(encoding="utf-8"))
+
 
 class RenewAndLossTest(ServiceTestBase):
     async def test_renew_success_extends_expires_at(self):
@@ -726,6 +920,25 @@ class RenewAndLossTest(ServiceTestBase):
 
         ready = await service.ensure("vl", "r3", 30)
         self.assertEqual(ready["state"], "serving")
+
+    async def test_renew_error_text_is_not_exposed(self):
+        store = StateStore(self.tmp_path / "state.json")
+        service = self.make_service(state_store=store)
+        await service.ensure("vl", "r1", 30)
+        service.touch("vl", "hold", "start")
+        self.lease.renew_queue = [
+            LeaseError("upstream renew SECRET-RENEW body", status=500)
+        ]
+
+        await self.tick_at(self.clock.now + timedelta(seconds=2000))
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["last_error"], "renew_failed")
+        self.assertNotIn(
+            "SECRET-RENEW", json.dumps(snapshot, ensure_ascii=False)
+        )
+        self.assertNotIn(
+            "SECRET-RENEW", store.path.read_text(encoding="utf-8")
+        )
 
     async def test_explicit_lease_lost_stops_engines_without_release(self):
         service = self.make_service()
@@ -774,6 +987,63 @@ class RenewAndLossTest(ServiceTestBase):
         self.assertIsNone(snapshot["lease"])
         self.assertEqual(self.engines.stop_calls, ["vl"])
         self.assertEqual(self.lease.release_calls, [])
+
+    async def test_lease_lost_stop_failure_still_stops_other_engines(self):
+        service = self.make_service()
+        await service.ensure("both", "r1", 30)
+        self.engines.stop_queue = [
+            EngineStopError({"v6": RuntimeError("stop failed")})
+        ]
+        self.lease.renew_queue = [LeaseError("lease lost", status=404)]
+
+        await self.tick_at(self.clock.now + timedelta(seconds=2000))
+        self.assertEqual(self.engines.stop_calls, ["v6", "vl"])
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "error")
+        self.assertIsNone(snapshot["lease"])
+        self.assertEqual(self.lease.release_calls, [])
+        self.assertEqual(self.agent.states["vl-a"], "exited")
+        self.assertEqual(self.agent.states["v6-a"], "running")
+
+    async def test_error_state_ttl_expiry_clears_lease_and_stops_engines(self):
+        store = StateStore(self.tmp_path / "state.json")
+        service = self.make_service(state_store=store)
+        await service.ensure("vl", "r1", 30)
+        self.engines.stop_queue = [
+            EngineStopError({"vl": RuntimeError("stop failed")})
+        ]
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "error")
+        self.assertIsNotNone(snapshot["lease"])
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+        lease_expiry = datetime.fromtimestamp(
+            snapshot["lease"]["expires_at"], tz=UTC
+        )
+        self.engines.stop_queue = [
+            EngineStopError({"vl": RuntimeError("stop failed once")}),
+            EngineStopError({"vl": RuntimeError("stop failed twice")}),
+        ]
+        await self.tick_at(lease_expiry + timedelta(seconds=1))
+
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "error")
+        self.assertIsNone(snapshot["lease"])
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+        self.assertEqual(self.lease.release_calls, [])
+        saved = store.load()
+        self.assertNotIn("lease_id", saved)
+        self.assertEqual(saved["state"], "error")
+
+        # error 下 stop 失败后续 tick 必须继续重试，成功清理后才停止。
+        await self.tick_at(lease_expiry + timedelta(seconds=2))
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "lease_lost")
+        self.assertFalse(snapshot["engines"]["vl"]["loaded"])
+        self.assertGreaterEqual(self.engines.stop_calls.count("vl"), 4)
+        self.assertEqual(store.load()["state"], "lease_lost")
 
 
 class StartupReconcileTest(ServiceTestBase):
@@ -904,6 +1174,60 @@ class StartupReconcileTest(ServiceTestBase):
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
         self.assertEqual(self.engines.start_calls, [])
         self.assertIsNotNone(snapshot["recovery_until"])
+
+    async def test_startup_adopted_lease_requires_health_for_loaded(self):
+        store = StateStore(self.tmp_path / "state.json")
+        store.save(
+            {
+                "lease_id": "lease-stored",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseInfo(
+                lease_id="lease-stored",
+                epoch=7,
+                server_id="srv-71",
+                gpus=[0],
+                workers=1,
+                expires_at=self.clock.timestamp() + 3600,
+            )
+        ]
+        self.engines.health_value = False
+
+        service = self.make_service(state_store=store)
+        snapshot = await service.startup_reconcile()
+        self.assertFalse(snapshot["engines"]["vl"]["loaded"])
+        self.assertNotEqual(snapshot["state"], "ready")
+        self.assertEqual(self.engines.health_calls, ["vl"])
+
+        snapshot = await service.ensure("vl", "r1", 30)
+        self.assertEqual(self.engines.start_calls, ["vl"])
+        self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+        self.assertEqual(snapshot["state"], "ready")
+
+    async def test_startup_stop_failure_still_stops_other_engines(self):
+        self.agent.states = {
+            "vl-a": "running",
+            "vl-b": "running",
+            "v6-a": "running",
+        }
+        self.engines.stop_queue = [
+            EngineStopError({"v6": RuntimeError("stop failed")})
+        ]
+        service = self.make_service()
+        snapshot = await service.startup_reconcile()
+        self.assertEqual(self.engines.stop_calls, ["v6", "vl"])
+        self.assertEqual(snapshot["state"], "error")
+        self.assertEqual(self.agent.states["vl-a"], "exited")
+        self.assertEqual(self.agent.states["v6-a"], "running")
 
     async def test_startup_reconcile_rejects_unverified_stored_lease(self):
         store = StateStore(self.tmp_path / "state.json")
