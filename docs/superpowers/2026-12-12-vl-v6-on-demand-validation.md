@@ -95,8 +95,28 @@ ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.8 paddleocr-ui:latest && cd /opt/we
 
 ## Task 2：PP-OCRv6 全局启用勾选（1.5.10）
 
-待实施。勾选只开放新任务，默认关闭，不直接加载或停止模型，不中断在途。
+- 已完成实现、两轮 scoped 审查、真实 Chrome 14 断言与 08 发布；容器 73 项通过、4 个源码位置检查跳过，capabilities=true。
+- 生产热任务 13103 完成；关闭开关后新 v6 提交 409、历史结果可读，随后恢复启用。详见 `docs/superpowers/2026-12-13-VL-v6启用开关验证记录.md`。
 
 ## Task 3：真实接管与 v6 自启关闭（1.5.11）
 
-待 Aster 生产切换证据和我方 Task 1/2 完成；当前未执行。
+### 两阶段切换
+
+- Aster 修复控制器健康契约：包 `2026.12.13-1-health-status-split` 将公开 `/health` 与鉴权 `/status` 分离，40 项 gate 单测 + 21 项脚本测试通过；此前 `/health` 缺敏感字段导致 prepare 被拒绝的问题已解决。
+- `prepare.sh` 成功：5562 部署 0.4.0，owner 三字段正确，DRY_RUN 探针返回 503 `write_unavailable`。
+- 完成 v6 与 vlm-server 容器重建：v6 仅 `127.0.0.1:5561`、restart=no；vlm-server 仅 `127.0.0.1:8118`；`paddle-vl18` 已仅 `127.0.0.1:7862`。
+- 创建 takeover.ok 并启用真实控制器后，`activate.sh` 成功：`dry_run=false,takeover=true,write_operations_available=true,owner_verified=true`。
+
+### 真实引擎与分层验收
+
+- v6：冷请求 4.97s、热请求 0.46s，均 `errorCode=0`；完成后约 6.02s stop + GPU 校验 + release。
+- VL：冷请求 72.53s、热请求 0.76s，均 `errorCode=0`；完成后约 6.52s 停止两容器 + GPU 校验 + release。
+- 双引擎同时 loaded 时仅一个域租约；v6 先结束约 6.02s 停止，VL 仍 loaded/serving 且租约保留；VL 结束后约 6.52s 才 release。
+- 08 UI 任务 `13104`（ppocrv6）5.44s 完成，`13105`（vl16）58.86s 完成；测试任务均已硬删除。
+- 最终 5562 为 0.4.0 纯转发 + ensure/touch，VL/v6 unloaded、lease=null、GPU used 983MiB（MinerU），watchdog active 且 `controller status OK`。
+
+### 回滚与边界
+
+- 保留 Aster 0.3.2 代码/env/unit、切换前控制器 env、旧 v6/VL 容器与备份；未执行回滚，真实接管持续有效。
+- 未执行整台服务器 reboot；以 Docker RestartPolicy、实际 stop/start、端口和健康证据证明不自动常驻，不冒充重启验证。
+- 外部证据已回写 `/opt/vLLM/ImageHub/docs/PaddleOCR-UI接入要求-2026-12-11.md` §19.10。

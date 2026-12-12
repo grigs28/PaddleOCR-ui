@@ -227,8 +227,8 @@ bash start.sh
 
 - 顶层 `controller/` 是独立进程，不 import `backend.*`，不进入 UI 镜像、数据库或 compose；安装 `requirements-controller.txt` 中的轻量依赖即可。
 - 71 部署目录为 `/opt/paddleocr-controller`，独立 `.venv`；控制面仅 `127.0.0.1:7870`，unit 为 `paddleocr-controller.service`，watchdog 为 `paddleocr-controller-watchdog.timer`。
-- 配置位于 `/etc/paddleocr/controller.env`（0600），默认 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`；真实接管必须另行明确授权并满足 owner 健康信号与 `takeover.ok`，禁止直接开启。
-- 控制器管理 VL 两容器与旧 v6 `paddleocr-gpu/5561`；Agent 地址为 `http://192.168.0.71:5578`，只使用本机接口字面 IP，并在实际连接上验证服务端 root 进程。
+- 配置位于 `/etc/paddleocr/controller.env`（0600），模板默认 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`；真实接管必须另行明确授权并满足 owner 健康信号与 `takeover.ok`，禁止直接开启。**当前 71 已完成真实接管**：`DRY_RUN=0,TAKEOVER=1,write_operations_available=true,owner_verified=true`，Aster 5562 为 0.4.0 纯转发，控制器统一管理 VL/v6。
+- 控制器管理 VL 两容器与旧 v6 `paddleocr-gpu/5561`；旧 v6 与 VL 服务仅本机监听且 `RestartPolicy=no`，平时不加载，请求时启动，空闲按引擎回收。Agent 地址为 `http://192.168.0.71:5578`，只使用本机接口字面 IP，并在实际连接上验证服务端 root 进程。
 - 控制器版本 0.2.0：每引擎独立 `EngineRuntime`（`controller/service.py`），`lock + generation` 串行该引擎 stop/start；某引擎 `waiters+inflight` 归零后按 `max(last_activity,last_waiter_left,load_done,recovery_until,warmup_until)+5s` 回收，ready hold ≤5s，warmup 取消/重算 timer。引擎 stop 失败只置该引擎 `degraded` 并退避重试，不写域 error。
 - 仅当 VL/v6 全部回收、全队列清空且整卡 GPU `used_mb<=1024` 才 release 域租约；GPU busy 用 `release_retry_at` 持续重查，不强制 release。`lease_lost` 需租约为空、清理完成、引擎已停且 GPU 达标才回 idle 重新 acquire；`owner_mismatch` 拒绝新动作但既不 release 也不自动 stop。
 - `/health` 免鉴权且只返回状态/每引擎摘要，不暴露 lease_id/server_id/gpus/operation/详细错误；完整信息只在鉴权 `/status`。

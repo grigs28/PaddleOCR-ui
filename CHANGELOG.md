@@ -4,6 +4,25 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.11] - 2026-12-13
+
+### 新增
+- 完成 VL/v6 真实独立域接管：71 控制器统一持有 PADDLEOCR 租约并管理 VL 与旧 v6，Aster 5562 升级为 0.4.0 纯转发 + health + ensure/touch，旧租约和容器管理路径退出。
+- 每引擎独立按需加载与最多 5 秒空闲回收：一个引擎活跃时另一个可独立停止，域租约保留；仅全部引擎回收、全队列清空且整卡 GPU 达标后才释放域租约。
+- 旧 v6 重建为 `127.0.0.1:5561`、`RestartPolicy=no`；VL 服务端口仅本机可达，业务统一经 5562，防止绕过 ensure/lease。
+- 新增 `takeover_pending` 与 `owner_verified` 安全信号：owner 未验证只等待不执行破坏性 stop；watchdog stop 前重新读取 `/status` 并要求 owner_verified=true，默认失败阈值 65 秒。
+- startup stored lease 在任何探针/persist 前缓存，pending 期间保持租约字段；状态文件不可读时禁止写盘覆盖原始字节，修复后可重读续租。
+
+### 验证
+- v6 冷请求 4.97 秒、热请求 0.46 秒，完成后约 6.02 秒 stop + GPU 校验 + release；VL 冷请求 72.53 秒、热请求 0.76 秒，完成后约 6.52 秒释放。
+- 双引擎同时 loaded 仅一个域租约；v6 先停止时 VL 与租约继续保留，VL 结束后才 release。
+- 08 UI 真实任务 `13104`（ppocrv6）与 `13105`（vl16）均完成并清理；最终 VL/v6 unloaded、lease=null、GPU 983MiB（MinerU），watchdog active。
+- Aster `2026.12.13-1-health-status-split` 两阶段包 40 项单测 + 21 项脚本测试通过；控制器 345 项、后端 72+1 skip、前端 113 项、真实 Chrome 14 断言与生产容器 73+4 skip 均通过。
+
+### 回滚与边界
+- 保留 Aster 0.3.2 代码/env/unit、切换前控制器 env 与旧容器备份，未执行回滚；真实接管持续有效。
+- 未执行整台服务器 reboot，以 RestartPolicy、实际 stop/start、端口与健康状态证明不自动常驻，不冒充重启验证。
+
 ## [1.5.10] - 2026-12-13
 
 ### 新增
