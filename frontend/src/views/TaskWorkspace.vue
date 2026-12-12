@@ -110,6 +110,7 @@ const structuredTaskId = ref(null)
 const structuredDir = ref('')
 
 let syncUntil = 0
+let structuredToken = 0
 
 const pdfUrl = computed(() => {
   const preview = taskStore.selectedPreview
@@ -198,20 +199,23 @@ function downloadZip() {
 async function loadStructured() {
   const id = taskStore.selectedTaskId
   const engine = taskStore.selectedTask?.engine
+  const token = ++structuredToken
   structuredPages.value = []
   structuredTaskId.value = null
   structuredDir.value = ''
   if (!id || engine !== 'mineru') return
   try {
     const { data: listing } = await axios.get(`/api/v1/files/${id}/assets`)
+    if (token !== structuredToken) return
     const rel = (listing.files || []).find((f) => f.endsWith('structured_content.json'))
     if (!rel) return
     const { data: doc } = await axios.get(`/api/v1/files/${id}/asset`, { params: { path: rel } })
+    if (token !== structuredToken) return
     structuredPages.value = Array.isArray(doc.pages) ? doc.pages : []
     structuredTaskId.value = id
     structuredDir.value = rel.replace(/\/?structured_content\.json$/, '')
   } catch (e) {
-    structuredPages.value = []
+    if (token === structuredToken) structuredPages.value = []
   }
 }
 
