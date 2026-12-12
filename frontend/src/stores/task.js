@@ -110,6 +110,11 @@ export const useTaskStore = defineStore('task', {
         const task = data.task || data
         // 轻量响应只写 task；结果字段一律由独立结果请求负责
         this.selectedTask = task
+        // 元数据一到就补建预览（仅当列表快照没有预览），不等待重结果
+        if (!this.selectedPreview) {
+          const preview = buildPreview(task, taskId)
+          if (preview) this.selectedPreview = preview
+        }
       } catch {
         // 陈旧请求的失败不得清空当前最新选中的结果
         if (requestId !== this._selectionSeq || this.selectedTaskId !== taskId) return
@@ -180,14 +185,6 @@ export const useTaskStore = defineStore('task', {
         this._loadTaskMeta(taskId, requestId, signal, sameTask),
         this._loadTaskResult(taskId, requestId, signal),
       ])
-      // 列表快照缺失时，用已写入的元数据补一次原文件预览；不覆盖已有预览
-      if (requestId === this._selectionSeq
-        && this.selectedTaskId === taskId
-        && this.selectedTask
-        && !this.selectedPreview) {
-        const preview = buildPreview(this.selectedTask, taskId)
-        if (preview) this.selectedPreview = preview
-      }
     },
     // 重试当前任务的结果请求，不重置阅读状态，也不取消元数据请求
     async reloadSelectedResult() {

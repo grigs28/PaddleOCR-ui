@@ -494,6 +494,27 @@ test('重结果未返回时，activeTasks 元数据与原文件预览已就绪',
   assert.equal(store.activeBlockKey, '3:1:0')
 })
 
+test('activeTasks 为空时，元数据到达立即构建预览，不等重结果', async (t) => {
+  const store = freshStore()
+  const { pending } = mockDeferredGet(t)
+
+  const pendingSelection = store.selectTask('A')
+  assert.equal(store.selectedPreview, null)
+
+  pending.get('A:meta').resolve(metaResponseFor('A'))
+  await flush()
+
+  // 结果仍未 resolve，但轻量元数据已足以渲染原文件
+  assert.equal(store.resultLoading, true)
+  assert.equal(store.selectedTask.id, 'A')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+
+  pending.get('A:result').resolve(resultResponseFor('A'))
+  await pendingSelection
+  assert.equal(store.selectedResult, 'result-A')
+  assert.deepEqual(store.selectedPreview, { url: '/api/v1/files/A/preview', type: 'pdf' })
+})
+
 test('结果先到、元数据后到：轻量响应只写 task，不覆盖结果', async (t) => {
   const store = freshStore()
   const { pending } = mockDeferredGet(t)
