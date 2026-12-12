@@ -53,7 +53,7 @@
 
 - [ ] **Step 1: 写配置与三重闸门失败测试**
 
-固定默认值：`ENABLED=0`、`DRY_RUN=1`、`TAKEOVER=0`、listen `127.0.0.1:7870`、TTL 3600、wait chunk 600/total 9000、idle 20、stale 14400、GPU threshold 1024、recovery 60、warmup hold 300、drain timeout 10800。
+固定默认值：`ENABLED=0`、`DRY_RUN=1`、`TAKEOVER=0`、listen `127.0.0.1:7870`、TTL 3600、wait chunk 600/total 9000、idle 5、stale 14400、GPU threshold 1024、recovery 60、warmup hold 300、drain timeout 10800。
 用环境字典/临时 env 验证只有 `ENABLED=1,DRY_RUN=0,TAKEOVER=1` 时 `real_actions_allowed=True`；缺 token 文件路径时写操作配置不可用。
 
 - [ ] **Step 2: 写活动与状态失败测试**
@@ -151,7 +151,7 @@ git commit -m "feat: 实现域控制器租约与引擎客户端"
 用 FakeLease/FakeEngine 和注入时钟：
 - 未 acquire 成功绝不 start；并发 ensure 只 acquire/start 一次；ensure 不增加 inflight。
 - 单请求 180 秒到期返回 `lease_wait_timeout`，共享 acquire 后台继续，后续 ensure 可复用成功结果；加载超时区分 `engine_load_timeout`。
-- touch start/heartbeat/end 使用 Task 1 活动表；warmup pin 300 秒；域级 idle 20 秒才回收，任一引擎有活动就不停。
+- touch start/heartbeat/end 使用 Task 1 活动表；warmup pin 300 秒；等待 ensure 的请求和 inflight 都阻止释放，域队列全部完成后持续 idle 5 秒才回收，任一引擎有活动就不停。
 - 释放顺序为 drain→stop 反序→整卡 GPU 校验→release；stop/GPU 失败进入 error 且不 release。
 
 - [ ] **Step 2: 写租约丢失、重启与接管失败测试**
@@ -268,7 +268,7 @@ Expected: 全部 PASS。让新 reviewer 审查完整控制器 diff、故障状�
 
 - [ ] **Step 4: 写 Aster 接入要求与验证记录**
 
-在授权文档追加 §十六：控制器实际接口、owner 三字段、ensure/touch/start/heartbeat/end、token 下发、纯转发 health、异步 release、Aster 修改清单、切换前置和回滚。明确“我方 P1 已完成，P2 等 Aster”，不要宣称生产接管。
+在授权文档追加 §十八：控制器实际接口、owner 三字段、ensure/touch/start/heartbeat/end、token 下发、纯转发 health、异步 release、Aster 修改清单、切换前置和回滚。明确“我方 P1 已完成，P2 等 Aster”，不要宣称生产接管。
 更新 CHANGELOG 1.4.0、NOTICE、CLAUDE.md 的独立控制器说明和验证记录；08 按每任务发布流程部署 1.4.0，UI 功能行为不变。
 
 - [ ] **Step 5: Commit、push 与记录**

@@ -116,7 +116,7 @@ PADDLEOCR_CTRL_LEASE_TTL_S=3600
 PADDLEOCR_CTRL_LEASE_WAIT_TOTAL_S=9000
 PADDLEOCR_CTRL_LEASE_WAIT_CHUNK_S=600
 PADDLEOCR_CTRL_RENEW_AT_RATIO=0.33
-PADDLEOCR_CTRL_IDLE_GRACE_S=20
+PADDLEOCR_CTRL_IDLE_GRACE_S=5
 PADDLEOCR_CTRL_ACTIVITY_STALE_S=14400
 PADDLEOCR_CTRL_VL_START_TIMEOUT_S=900
 PADDLEOCR_CTRL_V6_START_TIMEOUT_S=300
@@ -193,7 +193,8 @@ IDLE → ACQUIRING → LOADING → READY ⇄ SERVING
 
 ## 12. 活动、空闲与长请求
 
-- 域空闲要求 VL/v6 inflight 都为 0，且最后活动时间超过 `IDLE_GRACE_S`。
+- 域空闲要求 VL/v6 inflight 都为 0、没有等待 ensure 的请求，且队列全部完成后持续 5 秒未再进入新请求。等待 ensure、处理中或保热 pin 均视为未完成，绝不放卡。
+- 本阶段“队列”指控制器可见的 ensure 等待和在途请求；08 UI 尚未发往 5562 的全局排队数需要在 Aster/UI 后续契约中显式上报，不能假装控制器当前可见。
 - 释放顺序固定为：停止新 ensure → 等待 inflight=0 → 反向 stop → 容器/GPU 校验 → release。
 - stop 或 GPU 校验失败保留租约并告警重试，防止 MinerU 获得 OCR 租约后与残留进程抢卡。
 - 续租与 inflight 独立；195 页及更长任务期间持续 renew，不能因 health 暂时失败或单请求时长直接 stop。
