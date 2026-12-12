@@ -19,6 +19,7 @@ import httpx
 from controller.actions import ActionDenied, ActionGate
 from controller.config import ControllerSettings
 from controller.lease import (
+    MAX_RESPONSE_BYTES,
     LeaseClient,
     LeaseConflict,
     LeaseError,
@@ -548,15 +549,81 @@ class RequestTimeoutTest(unittest.IsolatedAsyncioTestCase):
 
 
 class StreamingResponseLimitTest(unittest.IsolatedAsyncioTestCase):
-    def _client(self, stream):
+    def _client(self, stream, headers=None, capture=None):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, stream=stream)
+            if capture is not None:
+                capture.append(request)
+            return httpx.Response(200, headers=headers, stream=stream)
 
         http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.addAsyncCleanup(http.aclose)
         return LeaseClient(
             make_settings(), "https://center.example", client=http
         )
+
+    async def test_request_declares_identity_encoding(self):
+        payload = json.dumps(LEASE_PAYLOAD).encode("utf-8")
+        stream = ChunkedStream([payload])
+        capture = []
+        client = self._client(stream, capture=capture)
+
+        await client.acquire(600)
+
+        self.assertEqual(len(capture), 1)
+        self.assertEqual(
+            capture[0].headers.get("accept-encoding"), "identity"
+        )
+
+    async def test_content_length_over_limit_rejected_before_read(self):
+        stream = ChunkedStream([b'{"lease_id":"should-not-be-read"}'])
+        client = self._client(
+            stream, headers={"Content-Length": str(MAX_RESPONSE_BYTES + 1)}
+        )
+
+        with self.assertRaises(LeaseProtocolError):
+            await client.acquire(600)
+
+        self.assertEqual(stream.yielded, 0)
+        self.assertTrue(stream.closed)
+
+    async def test_compressed_response_rejected_before_read(self):
+        for encoding in ("gzip", "br", "deflate", "zstd"):
+            with self.subTest(encoding=encoding):
+                stream = ChunkedStream([b"not-a-real-compressed-body"])
+                client = self._client(
+                    stream, headers={"Content-Encoding": encoding}
+                )
+
+                with self.assertRaises(LeaseProtocolError):
+                    await client.acquire(600)
+
+                self.assertEqual(stream.yielded, 0)
+                self.assertTrue(stream.closed)
+
+    async def test_single_chunk_over_limit_rejected_without_extend(self):
+        stream = ChunkedStream(
+            [b"x" * (MAX_RESPONSE_BYTES + 1), b"must-not-be-consumed"]
+        )
+        client = self._client(stream)
+
+        with self.assertRaises(LeaseProtocolError):
+            await client.acquire(600)
+
+        # 第一块已超限，第二块不得被消费；close 必须执行。
+        self.assertEqual(stream.yielded, 1)
+        self.assertTrue(stream.closed)
+
+    async def test_identity_content_encoding_is_allowed(self):
+        payload = json.dumps(LEASE_PAYLOAD).encode("utf-8")
+        stream = ChunkedStream([payload])
+        client = self._client(
+            stream, headers={"Content-Encoding": "identity"}
+        )
+
+        lease = await client.acquire(600)
+
+        self.assertEqual(lease.lease_id, "lease-abc")
+        self.assertTrue(stream.closed)
 
     async def test_streaming_over_limit_aborts_before_extra_chunks(self):
         stream = ChunkedStream(

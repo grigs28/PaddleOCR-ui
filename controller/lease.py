@@ -148,9 +148,10 @@ class LeaseClient:
             await self._http.aclose()
 
     def _headers(self) -> dict[str, str]:
-        if not self._token:
-            return {}
-        return {"Authorization": f"Bearer {self._token}"}
+        headers = {"Accept-Encoding": "identity"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
 
     async def _post(
         self,
@@ -174,14 +175,50 @@ class LeaseClient:
         )
         content = bytearray()
         try:
-            # 流式累计 decoded bytes，超过 1 MiB 立即中止，避免完整物化响应。
-            async for chunk in response.aiter_bytes():
-                content.extend(chunk)
-                if len(content) > MAX_RESPONSE_BYTES:
+            encoding = response.headers.get("content-encoding")
+            if encoding is not None and encoding.strip().lower() != "identity":
+                # 不支持压缩响应，避免解压炸弹；fail-closed。
+                raise LeaseProtocolError(
+                    "中心响应使用了不支持的 Content-Encoding: "
+                    f"{encoding.strip()[:32]}",
+                    status=response.status_code,
+                )
+
+            declared_length = response.headers.get("content-length")
+            if declared_length is not None:
+                try:
+                    declared_bytes = int(declared_length)
+                except ValueError:
+                    declared_bytes = None
+                if (
+                    declared_bytes is not None
+                    and declared_bytes > MAX_RESPONSE_BYTES
+                ):
+                    raise LeaseProtocolError(
+                        "中心响应 Content-Length 超过 1 MiB 上限",
+                        status=response.status_code,
+                    )
+
+            # raw bytes 分块读取；先判断剩余额度再 extend，避免单块放大。
+            if response.is_stream_consumed:
+                # 已物化的注入响应（测试/自定义传输）无法再流式读取，只能检查
+                # 既有内容；真实网络 send(stream=True) 不会进入该分支。
+                if len(response.content) > MAX_RESPONSE_BYTES:
                     raise LeaseProtocolError(
                         "中心响应超过 1 MiB 上限",
                         status=response.status_code,
                     )
+                content.extend(response.content)
+            else:
+                remaining = MAX_RESPONSE_BYTES
+                async for chunk in response.aiter_raw():
+                    if len(chunk) > remaining:
+                        raise LeaseProtocolError(
+                            "中心响应超过 1 MiB 上限",
+                            status=response.status_code,
+                        )
+                    content.extend(chunk)
+                    remaining -= len(chunk)
         finally:
             await response.aclose()
 
