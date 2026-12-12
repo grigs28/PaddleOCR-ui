@@ -21,6 +21,8 @@ import json
 import logging
 import os
 import re
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -623,6 +625,80 @@ class WatchdogSecurityTest(unittest.TestCase):
                 peer_address=("127.0.0.1", 9),
             )
         )
+
+    def test_proc_address_key_handles_ipv4_and_ipv6(self) -> None:
+        self.assertEqual(
+            self.wd._proc_address_key("127.0.0.1"),
+            (socket.AF_INET, "0100007F"),
+        )
+        self.assertEqual(
+            self.wd._proc_address_key("::1"),
+            (
+                socket.AF_INET6,
+                "00000000000000000000000001000000",
+            ),
+        )
+
+    def test_inspect_peer_connection_returns_server_pid_not_client(self) -> None:
+        """真实子进程监听 127.0.0.1；验证返回服务端 accepted socket 的 pid。"""
+
+        script = (
+            "import socket, sys, time\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "s.bind(('127.0.0.1', 0))\n"
+            "s.listen(1)\n"
+            "print(s.getsockname()[1], flush=True)\n"
+            "conn, addr = s.accept()\n"
+            "print('accepted', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        client = None
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 5)
+            if not ready:
+                self.fail(f"server did not start: {proc.stderr.read()}")
+            port = int(proc.stdout.readline().strip())
+            client = socket.create_connection(
+                ("127.0.0.1", port), timeout=5
+            )
+            ready, _, _ = select.select([proc.stdout], [], [], 5)
+            if not ready:
+                self.fail(
+                    f"server did not accept: {proc.stderr.read()}"
+                )
+            self.assertEqual(proc.stdout.readline().strip(), "accepted")
+
+            local_address = client.getsockname()
+            peer_address = client.getpeername()
+            identity = self.wd.inspect_peer_connection(
+                "127.0.0.1",
+                port,
+                local_address=local_address,
+                peer_address=peer_address,
+            )
+
+            self.assertIsNotNone(identity, "server socket process not resolved")
+            self.assertEqual(identity["pid"], proc.pid)
+            self.assertNotEqual(identity["pid"], os.getpid())
+        finally:
+            if client is not None:
+                client.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
 
     def test_agent_base_url_is_normalized_without_double_path(self) -> None:
         expected = (

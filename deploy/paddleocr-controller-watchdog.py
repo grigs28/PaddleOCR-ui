@@ -180,38 +180,62 @@ def trusted_identity(identity, expected_uid: int) -> bool:
     )
 
 
-def _ipv4_proc_key(address: str) -> str | None:
+def _proc_address_key(address: str):
+    """把 IPv4/IPv6 地址转成 /proc/net/tcp{,6} 的 hex 形式。
+
+    返回 ``(socket.AF_INET|AF_INET6, hex)``；未知地址返回 ``None``。
+    IPv6 在 /proc 中按 32-bit word 的小端顺序展示。
+    """
+
     try:
-        return socket.inet_aton(address)[::-1].hex().upper()
+        packed4 = socket.inet_pton(socket.AF_INET, address)
+    except (OSError, ValueError):
+        packed4 = None
+    if packed4 is not None:
+        return socket.AF_INET, packed4[::-1].hex().upper()
+
+    try:
+        packed6 = socket.inet_pton(socket.AF_INET6, address)
     except (OSError, ValueError):
         return None
+    words = [packed6[index : index + 4] for index in range(0, 16, 4)]
+    return socket.AF_INET6, b"".join(word[::-1] for word in words).hex().upper()
 
 
-def _connection_inodes(local_address, peer_address) -> list[int]:
-    """按**实际连接四元组**从 /proc/net/tcp 匹配 socket inode。"""
+def _connection_inodes(server_address, client_address) -> list[int]:
+    """按**服务端视角**匹配 accepted socket：local=服务端, remote=客户端。"""
 
-    if not local_address or not peer_address:
+    if not server_address or not client_address:
+        return []
+    server_key = _proc_address_key(str(server_address[0]))
+    client_key = _proc_address_key(str(client_address[0]))
+    if server_key is None or client_key is None:
+        return []
+    server_family, server_ip = server_key
+    client_family, client_ip = client_key
+    if server_family != client_family:
         return []
     try:
-        local_ip = _ipv4_proc_key(str(local_address[0]))
-        peer_ip = _ipv4_proc_key(str(peer_address[0]))
-        local_port = int(local_address[1])
-        peer_port = int(peer_address[1])
+        server_port = int(server_address[1])
+        client_port = int(client_address[1])
     except (IndexError, TypeError, ValueError):
         return []
-    if local_ip is None or peer_ip is None:
-        return []
-    local_key = f"{local_ip}:{local_port:04X}"
-    peer_key = f"{peer_ip}:{peer_port:04X}"
+    local_key = f"{server_ip}:{server_port:04X}"
+    remote_key = f"{client_ip}:{client_port:04X}"
+    path = (
+        "/proc/net/tcp"
+        if server_family == socket.AF_INET
+        else "/proc/net/tcp6"
+    )
     inodes: list[int] = []
     try:
-        with open("/proc/net/tcp", encoding="ascii", errors="ignore") as handle:
+        with open(path, encoding="ascii", errors="ignore") as handle:
             next(handle, None)
             for line in handle:
                 fields = line.split()
                 if len(fields) < 10:
                     continue
-                if fields[1] != local_key or fields[2] != peer_key:
+                if fields[1] != local_key or fields[2] != remote_key:
                     continue
                 if fields[3] not in ("01", "08"):
                     continue
@@ -261,24 +285,27 @@ def _process_uid(pid: int) -> int | None:
 
 
 def inspect_peer_connection(host, port, *, local_address, peer_address):
-    """生产连接验证：匹配本连接四元组与 /proc 进程/UID。
+    """生产连接验证：按服务端 accepted socket 四元组解析对端进程/UID。
 
-    任何信息缺失、非 127.0.0.1、非预期端口都返回 ``None``，调用方不得发送
-    token。该检查发生在 **connect 之后、写入任何 HTTP 字节之前**。
+    ``local_address`` 是本地客户端地址，``peer_address`` 是服务端地址；
+    /proc 匹配使用服务端视角 ``local=peer``、``remote=local``。任何信息缺失、
+    非回环地址、非预期端口都返回 ``None``，调用方不得发送 token。该检查发生
+    在 **connect 之后、写入任何 HTTP 字节之前**。
     """
 
-    if host != "127.0.0.1":
+    loopback = {"127.0.0.1", "::1"}
+    if host not in loopback:
         return None
     if not local_address or not peer_address:
         return None
-    if local_address[0] != "127.0.0.1" or peer_address[0] != "127.0.0.1":
+    if local_address[0] not in loopback or peer_address[0] not in loopback:
         return None
     try:
         if int(peer_address[1]) != int(port):
             return None
     except (IndexError, TypeError, ValueError):
         return None
-    for inode in _connection_inodes(local_address, peer_address):
+    for inode in _connection_inodes(peer_address, local_address):
         pid = _pid_for_inode(inode)
         if pid is None:
             continue
