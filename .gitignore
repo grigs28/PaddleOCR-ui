@@ -15,6 +15,7 @@ data/
 # 前端构建产物和依赖
 frontend/dist/
 frontend/node_modules/
+frontend/public/pdfjs/
 node_modules/
 static/
 

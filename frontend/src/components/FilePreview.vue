@@ -16,11 +16,30 @@
 </template>
 
 <script setup>
-import { defineAsyncComponent } from 'vue'
+import { defineAsyncComponent, h } from 'vue'
 import { Document } from '@element-plus/icons-vue'
 
+const centeredStyle = 'flex:1 1 auto;display:flex;align-items:center;justify-content:center;'
+  + 'padding:16px;color:#8a97a6;font-size:13px;text-align:center;'
+
+const PdfViewerLoading = {
+  name: 'PdfViewerLoading',
+  render: () => h('div', { style: centeredStyle }, 'PDF 查看器加载中…'),
+}
+
+const PdfViewerError = {
+  name: 'PdfViewerError',
+  render: () => h('div', { style: `${centeredStyle}color:#b4544f;` }, 'PDF 查看器加载失败，请刷新页面重试'),
+}
+
 // PDF.js 体积较大，只在真正预览 PDF 时加载
-const PdfViewer = defineAsyncComponent(() => import('./PdfViewer.vue'))
+const PdfViewer = defineAsyncComponent({
+  loader: () => import('./PdfViewer.vue'),
+  loadingComponent: PdfViewerLoading,
+  errorComponent: PdfViewerError,
+  delay: 120,
+  timeout: 30000,
+})
 
 defineProps({
   preview: { type: Object, default: null },

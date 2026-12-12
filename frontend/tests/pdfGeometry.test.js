@@ -4,6 +4,8 @@ import test from 'node:test'
 import {
   activeOverlayKey,
   bboxToPercentRect,
+  canvasRenderScale,
+  clampZoomScale,
   pageOverlayBlocks,
   quadToBbox,
   scaledPageSize,
@@ -91,4 +93,30 @@ test('切换任务后旧活动块 key 不产生高亮', () => {
   })
   assert.equal(activeOverlayKey(nextTask, '1:0:0'), null)
   assert.equal(activeOverlayKey(nextTask, null), null)
+})
+
+test('clampZoomScale 将 0/负数钳到最小缩放，非法值回落到 1', () => {
+  assert.equal(clampZoomScale(0), 0.25)
+  assert.equal(clampZoomScale(-2), 0.25)
+  assert.equal(clampZoomScale(0.1), 0.25)
+  assert.equal(clampZoomScale(10), 4)
+  assert.equal(clampZoomScale(1.234), 1.23)
+  assert.equal(clampZoomScale(NaN), 1)
+  assert.equal(clampZoomScale('2'), 1)
+})
+
+test('canvasRenderScale 限制 canvas 总像素并拒绝异常页尺寸', () => {
+  assert.equal(canvasRenderScale(595.3, 841.9, 1, 1), 1)
+
+  const maxPixels = 16777216
+  const scale = canvasRenderScale(5000, 5000, 1, 4)
+  assert.ok(scale < 4)
+  assert.ok((5000 * scale) * (5000 * scale) <= maxPixels)
+
+  assert.equal(canvasRenderScale(30000, 100, 1, 1), null)
+  assert.equal(canvasRenderScale(100, 30000, 1, 1), null)
+  assert.equal(canvasRenderScale(0, 100, 1, 1), null)
+  assert.equal(canvasRenderScale(100, 100, 0, 1), null)
+  assert.equal(canvasRenderScale(100, 100, 1, 0), null)
+  assert.equal(canvasRenderScale(100, 100, NaN, 1), null)
 })

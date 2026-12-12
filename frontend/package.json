@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "predev": "node scripts/prepare-pdfjs.mjs",
     "build": "vite build",
+    "prebuild": "node scripts/prepare-pdfjs.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

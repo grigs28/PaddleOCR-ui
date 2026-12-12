@@ -90,3 +90,34 @@ export function activeOverlayKey(hotspots, activeBlockKey) {
   if (!activeBlockKey || !Array.isArray(hotspots)) return null
   return hotspots.some((block) => block && block.key === activeBlockKey) ? activeBlockKey : null
 }
+
+const MIN_ZOOM_SCALE = 0.25
+const MAX_ZOOM_SCALE = 4
+const MAX_CANVAS_PIXELS = 16_777_216
+const MAX_PAGE_DIMENSION = 20_000
+
+/**
+ * 缩放输入钳制：0/负数落到最小缩放，非数字回落到 1，避免输入 0 跳到 100%。
+ */
+export function clampZoomScale(value) {
+  if (!isFiniteNumber(value)) return 1
+  const clamped = Math.min(MAX_ZOOM_SCALE, Math.max(MIN_ZOOM_SCALE, value))
+  return Math.round(clamped * 100) / 100
+}
+
+/**
+ * 计算 PDF 页面渲染到 canvas 的 backing scale。
+ * 按页面积和 DPR 限制 canvas 总像素；异常页尺寸返回 null，调用方不渲染。
+ */
+export function canvasRenderScale(pageWidth, pageHeight, displayScale, dpr = 1,
+  maxPixels = MAX_CANVAS_PIXELS, maxDimension = MAX_PAGE_DIMENSION) {
+  if (!isFiniteNumber(pageWidth) || !isFiniteNumber(pageHeight)) return null
+  if (!isFiniteNumber(displayScale) || !isFiniteNumber(dpr)) return null
+  if (pageWidth <= 0 || pageHeight <= 0 || displayScale <= 0 || dpr <= 0) return null
+  if (pageWidth > maxDimension || pageHeight > maxDimension) return null
+  if (!isFiniteNumber(maxPixels) || maxPixels <= 0) return null
+
+  const wanted = displayScale * dpr
+  const maxScale = Math.sqrt(maxPixels / (pageWidth * pageHeight))
+  return Math.min(wanted, maxScale)
+}

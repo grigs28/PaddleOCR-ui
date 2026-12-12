@@ -42,6 +42,10 @@
             @click="selectBlock(hotspot.key)"></button>
         </div>
         <div v-if="loading || rendering" class="pdf-rendering">{{ loading ? 'PDF 加载中…' : '渲染中…' }}</div>
+        <div v-if="pageError" class="pdf-page-error">
+          <span>{{ pageError }}</span>
+          <button type="button" class="pdf-retry" @click="retryPage">重试</button>
+        </div>
       </div>
     </div>
   </div>
@@ -51,13 +55,18 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { activeOverlayKey, pageOverlayBlocks, scaledPageSize } from '../utils/pdfGeometry.js'
+import {
+  activeOverlayKey,
+  canvasRenderScale,
+  clampZoomScale,
+  pageOverlayBlocks,
+  scaledPageSize,
+} from '../utils/pdfGeometry.js'
 
 // Vite 会把 worker 作为资源输出；必须与 pdfjs-dist 同版本
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
-const MIN_SCALE = 0.25
-const MAX_SCALE = 4
+const PDFJS_ASSET_BASE = '/pdfjs/'
 const STAGE_PADDING = 12
 
 const props = defineProps({
@@ -80,6 +89,7 @@ const numPages = ref(0)
 const loading = ref(false)
 const rendering = ref(false)
 const error = ref('')
+const pageError = ref('')
 const renderedPage = ref(0)
 const pageInput = ref(1)
 const fitMode = ref(false)
@@ -90,11 +100,6 @@ let renderTask = null
 let loadSeq = 0
 let renderSeq = 0
 let resizeObserver = null
-
-function clampScale(value) {
-  if (!Number.isFinite(value) || value <= 0) return 1
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(value * 100) / 100))
-}
 
 function clampPage(value) {
   const max = numPages.value || 1
@@ -115,12 +120,12 @@ const canNext = computed(() => numPages.value > 0 && currentDisplayPage.value < 
 const fitScale = computed(() => {
   const available = stageSize.value.width - 1
   if (!baseSize.value.width || available <= 0) return null
-  return clampScale(available / baseSize.value.width)
+  return clampZoomScale(available / baseSize.value.width)
 })
 
 const effectiveScale = computed(() => {
   if (fitMode.value && fitScale.value) return fitScale.value
-  return clampScale(props.scale)
+  return clampZoomScale(props.scale)
 })
 
 const zoomPercent = computed(() => Math.round(effectiveScale.value * 100))
@@ -182,6 +187,7 @@ function destroyDocument() {
   pdfDoc.value = null
   numPages.value = 0
   renderedPage.value = 0
+  pageError.value = ''
   baseSize.value = { width: 0, height: 0 }
   clearCanvas()
 }
@@ -203,70 +209,102 @@ async function renderCurrentPage() {
   const requestId = ++renderSeq
   cancelActiveRender()
   rendering.value = true
+  // 页级错误不进入整份文档错误分支，canvas 保留以便重试/换页恢复
+  pageError.value = ''
+  const pageChanged = renderedPage.value !== currentDisplayPage.value
 
-  let page
   try {
-    page = await doc.getPage(currentDisplayPage.value)
-  } catch (reason) {
-    if (requestId === renderSeq) {
-      rendering.value = false
-      if (!isCancelled(reason)) error.value = 'PDF 页面加载失败'
+    // 错误恢复后 canvas 可能刚重新出现，先等一次 DOM 更新
+    await nextTick()
+    if (requestId !== renderSeq || doc !== pdfDoc.value) return
+
+    const page = await doc.getPage(currentDisplayPage.value)
+    if (requestId !== renderSeq || doc !== pdfDoc.value) return
+
+    if (pageProxy && pageProxy !== page && pageProxy.cleanup) {
+      try { pageProxy.cleanup() } catch { /* 旧页已释放 */ }
     }
-    return
-  }
+    pageProxy = page
 
-  if (requestId !== renderSeq || doc !== pdfDoc.value) return
+    const base = page.getViewport({ scale: 1 })
+    baseSize.value = { width: base.width, height: base.height }
 
-  if (pageProxy && pageProxy !== page && pageProxy.cleanup) {
-    try { pageProxy.cleanup() } catch { /* 旧页已释放 */ }
-  }
-  pageProxy = page
+    const display = scaledPageSize(base.width, base.height, effectiveScale.value)
+    const renderScale = canvasRenderScale(
+      base.width,
+      base.height,
+      effectiveScale.value,
+      window.devicePixelRatio || 1,
+    )
+    if (!display || !renderScale) {
+      pageError.value = 'PDF 页面尺寸异常，无法渲染'
+      return
+    }
 
-  const base = page.getViewport({ scale: 1 })
-  baseSize.value = { width: base.width, height: base.height }
-  await nextTick()
+    let canvas = canvasRef.value
+    if (!canvas) {
+      await nextTick()
+      canvas = canvasRef.value
+    }
+    if (!canvas) {
+      pageError.value = 'PDF 画布未就绪，请重试'
+      return
+    }
 
-  if (requestId !== renderSeq || doc !== pdfDoc.value) return
+    const context = canvas.getContext('2d')
+    if (!context) {
+      pageError.value = '无法创建 PDF 画布，请重试'
+      return
+    }
 
-  const canvas = canvasRef.value
-  const display = scaledPageSize(base.width, base.height, effectiveScale.value)
-  if (!canvas || !display) {
-    rendering.value = false
-    return
-  }
+    canvas.width = Math.max(1, Math.floor(base.width * renderScale))
+    canvas.height = Math.max(1, Math.floor(base.height * renderScale))
+    const viewport = page.getViewport({ scale: renderScale })
 
-  const context = canvas.getContext('2d')
-  if (!context) {
-    rendering.value = false
-    return
-  }
+    let task
+    try {
+      task = page.render({ canvasContext: context, viewport })
+    } catch (reason) {
+      if (!isCancelled(reason)) pageError.value = 'PDF 渲染失败，请重试'
+      return
+    }
+    renderTask = task
 
-  const dpr = window.devicePixelRatio || 1
-  canvas.width = Math.max(1, Math.round(display.width * dpr))
-  canvas.height = Math.max(1, Math.round(display.height * dpr))
-  const viewport = page.getViewport({ scale: effectiveScale.value * dpr })
-
-  let task
-  try {
-    task = page.render({ canvasContext: context, viewport })
-  } catch (reason) {
-    rendering.value = false
-    if (!isCancelled(reason)) error.value = 'PDF 渲染失败'
-    return
-  }
-  renderTask = task
-
-  try {
-    await task.promise
-    if (requestId === renderSeq && doc === pdfDoc.value) {
-      renderedPage.value = currentDisplayPage.value
+    try {
+      await task.promise
+      if (requestId === renderSeq && doc === pdfDoc.value) {
+        renderedPage.value = currentDisplayPage.value
+        // 仅换页回到顶部；缩放不改变滚动位置
+        if (pageChanged && stageRef.value) stageRef.value.scrollTop = 0
+      }
+    } catch (reason) {
+      if (!isCancelled(reason) && requestId === renderSeq) {
+        pageError.value = 'PDF 渲染失败，请重试'
+      }
+    } finally {
+      if (renderTask === task) renderTask = null
     }
   } catch (reason) {
-    if (!isCancelled(reason) && requestId === renderSeq) error.value = 'PDF 渲染失败'
+    if (requestId === renderSeq && !isCancelled(reason)) {
+      pageError.value = 'PDF 页面加载失败，请重试'
+    }
   } finally {
-    if (renderTask === task) renderTask = null
+    // 任何异常路径都不能让 rendering 卡在 true
     if (requestId === renderSeq) rendering.value = false
   }
+}
+
+// watcher/事件入口统一兜底，避免未捕获 rejection 或 rendering 卡死
+function requestRender() {
+  return renderCurrentPage().catch((reason) => {
+    if (!isCancelled(reason)) pageError.value = 'PDF 渲染失败，请重试'
+    rendering.value = false
+  })
+}
+
+function retryPage() {
+  pageError.value = ''
+  requestRender()
 }
 
 async function loadDocument() {
@@ -284,7 +322,13 @@ async function loadDocument() {
 
   let task
   try {
-    task = getDocument({ url: props.src })
+    task = getDocument({
+      url: props.src,
+      cMapUrl: `${PDFJS_ASSET_BASE}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${PDFJS_ASSET_BASE}standard_fonts/`,
+      wasmUrl: `${PDFJS_ASSET_BASE}wasm/`,
+    })
   } catch {
     loading.value = false
     error.value = 'PDF 加载失败'
@@ -302,7 +346,7 @@ async function loadDocument() {
     numPages.value = doc.numPages || 0
     pageInput.value = clampPage(props.currentPage)
     await nextTick()
-    await renderCurrentPage()
+    await requestRender()
   } catch (reason) {
     if (seq !== loadSeq) return
     if (!isCancelled(reason)) error.value = 'PDF 加载失败'
@@ -321,11 +365,11 @@ watch([() => props.src, () => props.taskId], () => {
 
 watch(currentDisplayPage, () => {
   pageInput.value = clampPage(props.currentPage)
-  if (pdfDoc.value) renderCurrentPage()
+  if (pdfDoc.value) requestRender()
 })
 
 watch(effectiveScale, () => {
-  if (pdfDoc.value) renderCurrentPage()
+  if (pdfDoc.value) requestRender()
 })
 
 // 适应宽度时把当前实际比例同步回全局偏好
@@ -346,7 +390,14 @@ function goNext() {
 }
 
 function commitPageInput(event) {
-  const next = clampPage(Number.parseInt(event.target.value, 10))
+  const parsed = Number.parseInt(event.target.value, 10)
+  if (!Number.isFinite(parsed)) {
+    // 非法/空输入恢复当前页，不清空也不跳到第 1 页
+    pageInput.value = currentDisplayPage.value
+    event.target.value = String(currentDisplayPage.value)
+    return
+  }
+  const next = clampPage(parsed)
   pageInput.value = next
   event.target.value = String(next)
   if (next !== props.currentPage) emit('page-change', next)
@@ -354,7 +405,7 @@ function commitPageInput(event) {
 
 function applyScale(value) {
   fitMode.value = false
-  emit('scale-change', clampScale(value))
+  emit('scale-change', clampZoomScale(value))
 }
 
 function zoomIn() {
@@ -367,7 +418,7 @@ function zoomOut() {
 
 function commitZoomInput(event) {
   const percent = Number.parseInt(event.target.value, 10)
-  const next = Number.isFinite(percent) ? clampScale(percent / 100) : effectiveScale.value
+  const next = Number.isFinite(percent) ? clampZoomScale(percent / 100) : effectiveScale.value
   event.target.value = String(Math.round(next * 100))
   applyScale(next)
 }
@@ -610,5 +661,21 @@ onBeforeUnmount(() => {
   color: #ffffff;
   font-size: 11px;
   pointer-events: none;
+}
+
+.pdf-page-error {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.9);
+  color: #b4544f;
+  font-size: 13px;
+  text-align: center;
 }
 </style>
