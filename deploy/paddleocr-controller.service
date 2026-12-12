@@ -14,6 +14,7 @@ RestartSec=5
 TimeoutStopSec=11000
 RuntimeDirectory=paddleocr-controller
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 StateDirectory=paddleocr-controller
 StateDirectoryMode=0700
 LogsDirectory=paddleocr-controller

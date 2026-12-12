@@ -31,6 +31,8 @@ from controller.api import create_app
 from controller.config import ControllerSettings
 from controller.engines import EngineManager, EngineSpec
 from controller.lease import LeaseClient
+from controller.recovery import RecoveryLock
+from controller.secure_files import read_secure_secret
 from controller.service import ControllerService, ServiceError
 from controller.state import StateStore
 
@@ -41,6 +43,7 @@ CONTROL_PORT = 7870
 TICK_INTERVAL_S = 1.0
 
 DEFAULT_LOCK_FILE = "/run/paddleocr-controller/controller.lock"
+DEFAULT_RECOVERY_LOCK_FILE = "/run/paddleocr-controller/recovery.lock"
 DEFAULT_STATE_FILE = "/var/lib/paddleocr-controller/state.json"
 DEFAULT_TAKEOVER_OK_FILE = "/etc/paddleocr/takeover.ok"
 DEFAULT_TAKEOVER_PROBE_URL = "http://127.0.0.1:5562/health"
@@ -111,16 +114,34 @@ def _parse_ports(value: str, default: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(ports) or default
 
 
-def _read_secret_file(value: str) -> str | None:
-    """读取受控 token 文件；失败返回 ``None``，绝不记录内容。"""
+def _load_credential(environ, name: str, *, required: bool) -> str | None:
+    """按共享安全规则读取凭据；ENABLED 时缺失/不合规 fail-closed。"""
 
-    if not value:
+    raw = _env(environ, name)
+    if not raw:
+        if required:
+            raise ConfigError(f"{name} 必须配置")
         return None
-    try:
-        token = Path(value).read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+    secret = read_secure_secret(raw)
+    if secret is None:
+        if required:
+            raise ConfigError(f"{name} 文件不可用或权限不是 0600")
         return None
-    return token or None
+    return secret
+
+
+class RecoveryGuard:
+    """把 :class:`RecoveryLock` 适配为 ControllerService 的守卫协议。"""
+
+    def __init__(self, lock: RecoveryLock) -> None:
+        self._lock = lock
+
+    def acquire(self) -> None:
+        if not self._lock.try_hold():
+            raise RuntimeError("recovery lock busy")
+
+    def release(self) -> None:
+        self._lock.drop()
 
 
 def build_engine_specs(
@@ -163,8 +184,12 @@ class Runtime:
     agent: AgentClient | None
     engines: EngineManager | None
     probe: httpx.AsyncClient | None
+    recovery_guard: RecoveryGuard | None
 
     async def aclose(self) -> None:
+        if self.recovery_guard is not None:
+            # 幂等兜底：service.aclose 取消 release 任务后应已释放。
+            self.recovery_guard.release()
         for client in (self.probe, self.engines, self.agent, self.lease):
             if client is None:
                 continue
@@ -180,6 +205,13 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
     environ = os.environ if environ is None else environ
     center_url = _env(environ, "PADDLEOCR_CTRL_CENTER_URL")
     agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
+    # ENABLED 启动前先校验凭据，避免带着不可用 token 进入真实动作路径。
+    center_token = _load_credential(
+        environ, "PADDLEOCR_CTRL_CENTER_TOKEN_FILE", required=settings.enabled
+    )
+    agent_token = _load_credential(
+        environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE", required=settings.enabled
+    )
     if settings.enabled:
         if not center_url:
             raise ConfigError("ENABLED=1 时必须配置 PADDLEOCR_CTRL_CENTER_URL")
@@ -191,21 +223,13 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
         lease = LeaseClient(
             settings,
             center_url,
-            token=_read_secret_file(
-                _env(environ, "PADDLEOCR_CTRL_CENTER_TOKEN_FILE")
-            ),
+            token=center_token,
             ca_file=_env(environ, "PADDLEOCR_CTRL_CENTER_CA_FILE") or None,
         )
 
     agent = None
     if agent_url:
-        agent = AgentClient(
-            settings,
-            agent_url,
-            token=_read_secret_file(
-                _env(environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE")
-            ),
-        )
+        agent = AgentClient(settings, agent_url, token=agent_token)
 
     specs = build_engine_specs(settings, environ)
     engines = EngineManager(
@@ -234,6 +258,12 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
         "PADDLEOCR_CTRL_TAKEOVER_OK_FILE",
         DEFAULT_TAKEOVER_OK_FILE,
     )
+    recovery_lock_path = _env(
+        environ,
+        "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE",
+        DEFAULT_RECOVERY_LOCK_FILE,
+    )
+    recovery_guard = RecoveryGuard(RecoveryLock(recovery_lock_path))
     service = ControllerService(
         settings,
         lease=lease,
@@ -246,6 +276,7 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
             "vl": specs["vl"].containers,
             "v6": specs["v6"].containers,
         },
+        recovery_guard=recovery_guard,
     )
     return Runtime(
         service=service,
@@ -253,6 +284,7 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
         agent=agent,
         engines=engines,
         probe=probe_client,
+        recovery_guard=recovery_guard,
     )
 
 

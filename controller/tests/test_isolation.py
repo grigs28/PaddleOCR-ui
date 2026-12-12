@@ -15,14 +15,28 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import importlib.util
+import json
+import logging
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from controller.__main__ import ConfigError, build_engine_specs, parse_listen
+from controller.__main__ import (
+    ConfigError,
+    build_engine_specs,
+    build_runtime,
+    main as entry_main,
+    parse_listen,
+)
 from controller.config import ControllerSettings
+from controller.recovery import RecoveryLock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROLLER_DIR = REPO_ROOT / "controller"
@@ -117,6 +131,7 @@ class DeployFileTest(unittest.TestCase):
 
         self.assertIn("Restart=always", source)
         self.assertIn("EnvironmentFile=", source)
+        self.assertIn("RuntimeDirectoryPreserve=yes", source)
         self.assertIn(
             "/opt/paddleocr-controller/.venv/bin/python -m controller", source
         )
@@ -148,9 +163,13 @@ class DeployFileTest(unittest.TestCase):
             "PADDLEOCR_CTRL_V6_HEALTH_PORTS=",
             "PADDLEOCR_CTRL_AGENT_URL=",
             "PADDLEOCR_CTRL_CENTER_URL=",
+            "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE=",
+            "PADDLEOCR_CTRL_WATCHDOG_STATUS_URL=http://127.0.0.1:7870/status",
         ):
             with self.subTest(key=key):
                 self.assertIn(key, source)
+
+        self.assertNotIn("PADDLEOCR_CTRL_WATCHDOG_HEALTH_URL", source)
 
         # 默认保留旧 v6 名称/端口，同时以注释给出新名称/端口的可配置方式，
         # 不能在代码里只硬编码其中一种。
@@ -184,6 +203,19 @@ class DeployFileTest(unittest.TestCase):
         self.assertIn("DRY_RUN", source)
         self.assertIn("real_actions_allowed", source)
         self.assertIn("127.0.0.1", source)
+        self.assertIn("/status", source)
+        self.assertIn("X-Controller-Token", source)
+        self.assertNotIn("/health", source)
+        self.assertIn("listener_check", source)
+        self.assertIn("expected_uid", source)
+        self.assertIn("redirect", lowered)
+
+    def test_watchdog_service_does_not_remove_controller_runtime_dir(self) -> None:
+        service = _read(WATCHDOG_SERVICE)
+        controller = _read(SERVICE_FILE)
+
+        self.assertNotIn("RuntimeDirectory", service)
+        self.assertIn("RuntimeDirectoryPreserve=yes", controller)
 
     def test_watchdog_units_are_independent_and_periodic(self) -> None:
         service = _read(WATCHDOG_SERVICE)
@@ -199,6 +231,369 @@ class DeployFileTest(unittest.TestCase):
         self.assertNotIn("PaddleOCR-ui", service)
         self.assertIn("OnUnitActiveSec=", timer)
         self.assertIn("Unit=paddleocr-controller-watchdog.service", timer)
+
+
+class EnabledRuntimeCredentialTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def _write(self, name: str, mode: int = 0o600) -> Path:
+        path = self.tmp / name
+        path.write_text("credential-token\n", encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+    def _settings(self) -> ControllerSettings:
+        return ControllerSettings(enabled=True, dry_run=True, takeover=False)
+
+    def _env(self, center_token: Path, agent_token: Path) -> dict[str, str]:
+        return {
+            "PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443",
+            "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            "PADDLEOCR_CTRL_CENTER_TOKEN_FILE": str(center_token),
+            "PADDLEOCR_CTRL_AGENT_TOKEN_FILE": str(agent_token),
+            "PADDLEOCR_CTRL_STATE_FILE": str(self.tmp / "state.json"),
+            "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(self.tmp / "recovery.lock"),
+            "PADDLEOCR_CTRL_LOCK_FILE": str(self.tmp / "controller.lock"),
+            "PADDLEOCR_CTRL_TAKEOVER_OK_FILE": str(self.tmp / "takeover.ok"),
+        }
+
+    def test_enabled_runtime_requires_configured_credentials(self) -> None:
+        with self.assertRaises(ConfigError):
+            build_runtime(
+                self._settings(),
+                {
+                    "PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443",
+                    "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+                },
+            )
+
+    def test_enabled_runtime_rejects_insecure_credentials(self) -> None:
+        good = self._write("good.token")
+        bad_mode = self._write("bad-mode.token", mode=0o644)
+        target = self._write("target.token")
+        link = self.tmp / "link.token"
+        os.symlink(target, link)
+
+        scenarios = (
+            (bad_mode, good, "center non-0600"),
+            (good, bad_mode, "agent non-0600"),
+            (link, good, "center symlink"),
+            (good, link, "agent symlink"),
+            ("/tmp/../etc/passwd", good, "center traversal"),
+            (good, "/", "agent root path"),
+        )
+        for center, agent, name in scenarios:
+            with self.subTest(scenario=name):
+                env = self._env(center, agent)
+                with self.assertRaises(ConfigError):
+                    build_runtime(self._settings(), env)
+
+    def test_valid_credentials_build_runtime(self) -> None:
+        center = self._write("center.token")
+        agent = self._write("agent.token")
+
+        async def scenario() -> None:
+            runtime = build_runtime(
+                self._settings(), self._env(center, agent)
+            )
+            try:
+                self.assertIsNotNone(runtime.service)
+                self.assertIsNotNone(runtime.lease)
+                self.assertIsNotNone(runtime.agent)
+            finally:
+                await runtime.aclose()
+                await runtime.service.aclose()
+
+        asyncio.run(scenario())
+
+    def test_enabled_startup_exits_2_on_invalid_credentials(self) -> None:
+        good = self._write("good.token")
+        bad = self._write("bad.token", mode=0o644)
+        env = {
+            "PADDLEOCR_CTRL_ENABLED": "1",
+            "PADDLEOCR_CTRL_DRY_RUN": "1",
+            "PADDLEOCR_CTRL_TAKEOVER": "0",
+            "PADDLEOCR_CTRL_CONTROL_LISTEN": "127.0.0.1:7870",
+            "PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443",
+            "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            "PADDLEOCR_CTRL_CENTER_TOKEN_FILE": str(bad),
+            "PADDLEOCR_CTRL_AGENT_TOKEN_FILE": str(good),
+            "PADDLEOCR_CTRL_LOCK_FILE": str(self.tmp / "controller.lock"),
+            "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                self.tmp / "recovery.lock"
+            ),
+            "PADDLEOCR_CTRL_STATE_FILE": str(self.tmp / "state.json"),
+        }
+        root = logging.getLogger()
+        handlers = root.handlers[:]
+        level = root.level
+        logging.disable(logging.CRITICAL)
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = entry_main()
+        finally:
+            logging.disable(logging.NOTSET)
+            root.handlers[:] = handlers
+            root.setLevel(level)
+
+        self.assertEqual(rc, 2)
+
+    def test_recovery_lock_is_exclusive_and_separate_from_instance_lock(
+        self,
+    ) -> None:
+        path = self.tmp / "recovery.lock"
+        first = RecoveryLock(path)
+        second = RecoveryLock(path)
+        self.assertTrue(first.try_hold())
+        self.assertFalse(second.try_hold())
+        first.drop()
+        self.assertTrue(second.try_hold())
+        second.drop()
+
+        from controller.__main__ import DEFAULT_LOCK_FILE, DEFAULT_RECOVERY_LOCK_FILE
+
+        self.assertNotEqual(DEFAULT_LOCK_FILE, DEFAULT_RECOVERY_LOCK_FILE)
+
+
+def _load_watchdog_module():
+    spec = importlib.util.spec_from_file_location(
+        "controller_watchdog_under_test", WATCHDOG_PY
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _request_header(request, name: str) -> str | None:
+    for key, value in request.header_items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+class WatchdogSecurityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.wd = _load_watchdog_module()
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self._root = logging.getLogger()
+        self._root_handlers = self._root.handlers[:]
+        self._root_level = self._root.level
+        logging.disable(logging.CRITICAL)
+
+    def tearDown(self) -> None:
+        logging.disable(logging.NOTSET)
+        self._root.handlers[:] = self._root_handlers
+        self._root.setLevel(self._root_level)
+
+    def test_loopback_url_is_exact(self) -> None:
+        self.assertEqual(
+            self.wd.parse_loopback_url(
+                "http://127.0.0.1:7870/status", expected_path="/status"
+            ),
+            ("127.0.0.1", 7870),
+        )
+        for value in (
+            "http://0.0.0.0:7870/status",
+            "https://127.0.0.1:7870/status",
+            "http://localhost:7870/status",
+            "http://127.0.0.1:7870/health",
+            "http://127.0.0.1:7870/status?x=1",
+            "http://127.0.0.1:7870/status#fragment",
+            "http://user@127.0.0.1:7870/status",
+            "http://127.0.0.1/status",
+            "http://127.0.0.1:7870",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    self.wd.parse_loopback_url(value, expected_path="/status")
+                )
+
+    def test_status_probe_refuses_untrusted_listener_before_sending_token(self) -> None:
+        url = "http://127.0.0.1:7870/status"
+        called: list = []
+
+        def opener(request):
+            called.append(request)
+            return 200, json.dumps(
+                {"controller": "paddleocr-controller", "state": "ready"}
+            ).encode()
+
+        for identity in (None, {}, {"uid": 1000, "pid": 1}, {"uid": True}):
+            with self.subTest(identity=identity):
+                called.clear()
+                self.assertFalse(
+                    self.wd.control_plane_ok(
+                        url,
+                        "SECRET-TOKEN",
+                        listener_check=lambda host, port: identity,
+                        open_request=opener,
+                    )
+                )
+                self.assertEqual(called, [])
+
+    def test_status_probe_sends_token_only_after_identity_and_rejects_bad_states(
+        self,
+    ) -> None:
+        url = "http://127.0.0.1:7870/status"
+        requests: list = []
+
+        def opener(request):
+            requests.append(request)
+            return 200, json.dumps(
+                {"controller": "paddleocr-controller", "state": "ready"}
+            ).encode()
+
+        self.assertTrue(
+            self.wd.control_plane_ok(
+                url,
+                "SECRET-TOKEN",
+                listener_check=lambda host, port: {"uid": 0, "pid": 1},
+                open_request=opener,
+            )
+        )
+        self.assertEqual(
+            _request_header(requests[0], "X-Controller-Token"), "SECRET-TOKEN"
+        )
+
+        for state in ("error", "lease_lost"):
+            with self.subTest(state=state):
+
+                def opener_bad(request, value=state):
+                    return 200, json.dumps(
+                        {
+                            "controller": "paddleocr-controller",
+                            "state": value,
+                        }
+                    ).encode()
+
+                self.assertFalse(
+                    self.wd.control_plane_ok(
+                        url,
+                        "SECRET-TOKEN",
+                        listener_check=lambda host, port: {
+                            "uid": 0,
+                            "pid": 1,
+                        },
+                        open_request=opener_bad,
+                    )
+                )
+
+    def test_agent_stop_refuses_untrusted_listener(self) -> None:
+        called: list = []
+
+        def opener(request):
+            called.append(request)
+            return 200, b'{"ok": true}'
+
+        for identity in (None, {"uid": 1000, "pid": 1}):
+            with self.subTest(identity=identity):
+                called.clear()
+                self.assertFalse(
+                    self.wd.stop_managed_container(
+                        "http://127.0.0.1:5578/agent/exec",
+                        "AGENT-TOKEN",
+                        "vl-a",
+                        listener_check=lambda host, port: identity,
+                        open_request=opener,
+                    )
+                )
+                self.assertEqual(called, [])
+
+    def test_agent_stop_sends_token_only_after_identity(self) -> None:
+        requests: list = []
+
+        def opener(request):
+            requests.append(request)
+            return 200, b'{"ok": true}'
+
+        self.assertTrue(
+            self.wd.stop_managed_container(
+                "http://127.0.0.1:5578/agent/exec",
+                "AGENT-TOKEN",
+                "vl-a",
+                listener_check=lambda host, port: {"uid": 0, "pid": 1},
+                open_request=opener,
+            )
+        )
+        self.assertEqual(
+            _request_header(requests[0], "X-Agent-Token"), "AGENT-TOKEN"
+        )
+        self.assertEqual(
+            json.loads(requests[0].data.decode())["container"], "vl-a"
+        )
+
+    def test_redirect_handler_refuses_redirects(self) -> None:
+        handler = self.wd._NoRedirectHandler()
+        self.assertIsNone(
+            handler.redirect_request(
+                None, None, 302, "Found", {}, "http://127.0.0.1:1/"
+            )
+        )
+
+    def test_dry_run_logs_only_and_never_calls_agent(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+        requests: list = []
+
+        def opener(request):
+            requests.append(request)
+            return 503, b"{}"
+
+        rc = self.wd.main(
+            {
+                "PADDLEOCR_CTRL_ENABLED": "1",
+                "PADDLEOCR_CTRL_DRY_RUN": "1",
+                "PADDLEOCR_CTRL_TAKEOVER": "0",
+                "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(token),
+                "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                    self.tmp / "recovery.lock"
+                ),
+                "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            },
+            listener_check=lambda host, port: {"uid": 0, "pid": 1},
+            open_request=opener,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(requests), 1)
+
+    def test_insecure_control_token_aborts_without_requests(self) -> None:
+        token = self.tmp / "controller.token"
+        token.write_text("SECRET-TOKEN\n", encoding="utf-8")
+        os.chmod(token, 0o644)
+        requests: list = []
+
+        rc = self.wd.main(
+            {
+                "PADDLEOCR_CTRL_ENABLED": "1",
+                "PADDLEOCR_CTRL_DRY_RUN": "0",
+                "PADDLEOCR_CTRL_TAKEOVER": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD": "1",
+                "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S": "1",
+                "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE": str(token),
+                "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE": str(
+                    self.tmp / "recovery.lock"
+                ),
+                "PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578",
+            },
+            listener_check=lambda host, port: {"uid": 0, "pid": 1},
+            open_request=lambda request: requests.append(request) or (503, b"{}"),
+        )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(requests, [])
 
 
 class EntryPointTest(unittest.TestCase):

@@ -70,6 +70,23 @@ def make_settings(**overrides) -> ControllerSettings:
     return ControllerSettings(_env_file=None, **values)
 
 
+class FakeRecoveryGuard:
+    """可注入的恢复互斥守卫；测试不需要真实 flock。"""
+
+    def __init__(self) -> None:
+        self.acquire_calls = 0
+        self.release_calls = 0
+        self.busy = False
+
+    def acquire(self) -> None:
+        if self.busy:
+            raise RuntimeError("recovery lock busy")
+        self.acquire_calls += 1
+
+    def release(self) -> None:
+        self.release_calls += 1
+
+
 class FakeClock:
     def __init__(self, now: datetime = START) -> None:
         self.now = now
@@ -711,6 +728,37 @@ class ReleaseTest(ServiceTestBase):
         with self.assertRaises(ReleaseConflictError):
             service.request_release()
 
+    async def test_release_holds_recovery_guard_until_operation_finishes(self):
+        guard = FakeRecoveryGuard()
+        service = self.make_service(recovery_guard=guard)
+        await service.ensure("vl", "r1", 30)
+        startup_acquires = guard.acquire_calls
+        startup_releases = guard.release_calls
+
+        operation_id = service.request_release()
+        self.assertEqual(guard.acquire_calls, startup_acquires + 1)
+        self.assertEqual(guard.release_calls, startup_releases)
+
+        await service.wait_operation(operation_id)
+        self.assertEqual(guard.release_calls, startup_releases + 1)
+        self.assertEqual(service.snapshot()["state"], "idle")
+
+    async def test_release_refused_when_recovery_guard_is_busy(self):
+        guard = FakeRecoveryGuard()
+        service = self.make_service(recovery_guard=guard)
+        await service.ensure("vl", "r1", 30)
+        guard.busy = True
+
+        with self.assertRaises(ReleaseConflictError):
+            service.request_release()
+        self.assertIsNone(service.snapshot()["operation"])
+        self.assertEqual(service.snapshot()["state"], "ready")
+
+        guard.busy = False
+        operation_id = service.request_release()
+        await service.wait_operation(operation_id)
+        self.assertEqual(service.snapshot()["state"], "idle")
+
     async def test_release_with_inflight_conflicts_unless_forced(self):
         service = self.make_service()
         await service.ensure("vl", "r1", 30)
@@ -1089,6 +1137,33 @@ class RenewAndLossTest(ServiceTestBase):
 
 
 class StartupReconcileTest(ServiceTestBase):
+    async def test_startup_acquires_and_releases_recovery_guard(self):
+        guard = FakeRecoveryGuard()
+        service = self.make_service(recovery_guard=guard)
+
+        await service.startup_reconcile()
+
+        self.assertEqual(guard.acquire_calls, 1)
+        self.assertEqual(guard.release_calls, 1)
+        self.assertNotEqual(service.snapshot()["state"], "error")
+
+    async def test_startup_refused_when_recovery_guard_busy_then_retries(self):
+        guard = FakeRecoveryGuard()
+        guard.busy = True
+        service = self.make_service(recovery_guard=guard)
+
+        with self.assertRaises(ServiceError) as ctx:
+            await service.startup_reconcile()
+        self.assertEqual(ctx.exception.code, "recovery_locked")
+        self.assertEqual(guard.acquire_calls, 0)
+        self.assertEqual(guard.release_calls, 0)
+
+        guard.busy = False
+        await service.startup_reconcile()
+        self.assertEqual(guard.acquire_calls, 1)
+        self.assertEqual(guard.release_calls, 1)
+        self.assertNotEqual(service.snapshot()["state"], "error")
+
     async def test_recovery_grace_blocks_idle_release_for_60_seconds(self):
         settings = make_settings(recovery_grace_s=60)
         service = self.make_service(settings=settings)

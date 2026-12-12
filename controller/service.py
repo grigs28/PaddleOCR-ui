@@ -104,6 +104,16 @@ class ActivityLimitError(ServiceError):
     code = "activity_limit"
 
 
+class _NullRecoveryGuard:
+    """未注入恢复锁时的 no-op 守卫。"""
+
+    def acquire(self) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -169,6 +179,7 @@ class ControllerService:
         renew_backoff_base_s: float = 1.0,
         renew_backoff_max_s: float = 60.0,
         max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
+        recovery_guard=None,
     ) -> None:
         if not isinstance(max_activity_entries, int) or max_activity_entries <= 0:
             raise ValueError("max_activity_entries 必须是正整数")
@@ -199,6 +210,9 @@ class ControllerService:
         self._renew_backoff_base_s = renew_backoff_base_s
         self._renew_backoff_max_s = renew_backoff_max_s
         self._max_activity_entries = max_activity_entries
+        self._recovery_guard = (
+            recovery_guard if recovery_guard is not None else _NullRecoveryGuard()
+        )
 
         self._state = "disabled" if not settings.enabled else "idle"
         self._lease: LeaseInfo | None = None
@@ -265,6 +279,20 @@ class ControllerService:
             raise ServiceDisabledError("控制器未启用")
         if not self.settings.write_operations_available:
             raise WriteUnavailableError("写操作不可用")
+
+    def _acquire_recovery_guard(self, *, release: bool = False) -> None:
+        """启动对账/释放阶段持跨进程恢复锁；busy 时 fail-closed。"""
+
+        try:
+            self._recovery_guard.acquire()
+        except Exception as exc:  # noqa: BLE001 - 锁不可用时拒绝动作
+            if release:
+                raise ReleaseConflictError(
+                    "恢复锁被 watchdog 占用"
+                ) from exc
+            raise ServiceError(
+                "恢复锁被 watchdog 占用", code="recovery_locked"
+            ) from exc
 
     # ---------------------------------------------------------------- ensure
     async def ensure(self, engine: str, request_id: str, wait_s: int) -> dict:
@@ -625,29 +653,35 @@ class ControllerService:
     def _begin_release(self, force: bool) -> Operation:
         if self._active_release is not None:
             raise ReleaseConflictError("释放已在进行中")
-        operation = Operation(
-            operation_id=uuid.uuid4().hex,
-            kind="release",
-            status="running",
-            force=bool(force),
-            created_at=self._now().isoformat(),
-        )
-        self._operations[operation.operation_id] = operation
-        if len(self._operations) > 64:
-            for stale in list(self._operations)[:-64]:
-                self._operations.pop(stale, None)
-        self._last_operation = operation
-        self._active_release = operation
-        self._state = "draining"
-        self._warmup_pins.clear()
-        self._empty_since = None
-        if force:
-            # force 必须在返回 operation id 前立即取消活动与等待者。
-            self._cancel_waiters_and_activity()
-        operation.task = asyncio.create_task(
-            self._run_release(operation, bool(force))
-        )
-        return operation
+        # 释放阶段持恢复锁，watchdog 在控制器停止/释放期间不得并行处置。
+        self._acquire_recovery_guard(release=True)
+        try:
+            operation = Operation(
+                operation_id=uuid.uuid4().hex,
+                kind="release",
+                status="running",
+                force=bool(force),
+                created_at=self._now().isoformat(),
+            )
+            self._operations[operation.operation_id] = operation
+            if len(self._operations) > 64:
+                for stale in list(self._operations)[:-64]:
+                    self._operations.pop(stale, None)
+            self._last_operation = operation
+            self._active_release = operation
+            self._state = "draining"
+            self._warmup_pins.clear()
+            self._empty_since = None
+            if force:
+                # force 必须在返回 operation id 前立即取消活动与等待者。
+                self._cancel_waiters_and_activity()
+            operation.task = asyncio.create_task(
+                self._run_release(operation, bool(force))
+            )
+            return operation
+        except BaseException:
+            self._recovery_guard.release()
+            raise
 
     async def _run_release(self, operation: Operation, force: bool) -> None:
         try:
@@ -713,8 +747,11 @@ class ControllerService:
             operation.error = error_code
             operation.finished_at = self._now().isoformat()
         finally:
-            self._active_release = None
-            self._persist_state()
+            try:
+                self._active_release = None
+                self._persist_state()
+            finally:
+                self._recovery_guard.release()
 
     @staticmethod
     def _stable_release_error_code(exc: Exception) -> str:
@@ -1064,10 +1101,13 @@ class ControllerService:
     async def startup_reconcile(self) -> dict:
         if self._startup_done:
             return self.snapshot()
+        if not self.settings.enabled:
+            self._state = "disabled"
+            self._startup_done = True
+            return self.snapshot()
+        # 启动对账阶段持恢复锁；watchdog 只在控制器未处于该阶段时才可处置。
+        self._acquire_recovery_guard()
         try:
-            if not self.settings.enabled:
-                self._state = "disabled"
-                return self.snapshot()
             if self.settings.takeover:
                 await self._check_takeover()
 
@@ -1121,6 +1161,7 @@ class ControllerService:
             return self.snapshot()
         finally:
             self._startup_done = True
+            self._recovery_guard.release()
 
     async def _startup_stop_unleased(self) -> None:
         try:

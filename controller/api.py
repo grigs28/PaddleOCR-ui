@@ -17,14 +17,12 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 import secrets
-import stat
-from pathlib import Path, PurePosixPath
 
 from aiohttp import web
 
 from controller import __version__
+from controller.secure_files import read_secure_secret
 from controller.service import (
     ActivityLimitError,
     ControllerService,
@@ -39,7 +37,6 @@ logger = logging.getLogger(__name__)
 
 CONTROLLER_NAME = "paddleocr-controller"
 TOKEN_HEADER = "X-Controller-Token"
-MAX_TOKEN_BYTES = 4096
 MAX_BODY_BYTES = 64 * 1024
 
 SETTINGS_KEY = web.AppKey("controller_settings")
@@ -75,74 +72,12 @@ def _error_response(status: int, code: str) -> web.Response:
     return web.json_response({"error": code}, status=status)
 
 
-def _token_path(settings) -> Path | None:
-    """解析 token 文件路径；任何可疑形式都返回 ``None``。"""
-
-    raw = getattr(settings, "controller_token_file", None)
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    # "/"、"/."、"//"、"./" 等不是可接受的文件路径。
-    if text in {"/", "//", "/.", "/./", "./", "."}:
-        return None
-    if text.startswith("//") or "//" in text:
-        return None
-    if text.endswith("/") or text.endswith("/."):
-        return None
-    path = Path(text)
-    if not path.is_absolute():
-        return None
-    if ".." in PurePosixPath(text).parts:
-        return None
-    return path
-
-
 def read_controller_token(settings) -> str | None:
-    """读取控制面 token；文件不合规/不可读/为空时返回 ``None``。
+    """读取控制面 token；与中心/Agent/watchdog 共用安全文件实现。"""
 
-    使用 ``O_NOFOLLOW`` + ``fstat`` 避免符号链接和 TOCTOU：必须是普通文件、
-    权限精确 0600。返回值绝不写入日志、状态或 HTTP 响应。
-    """
-
-    path = _token_path(settings)
-    if path is None:
-        return None
-
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except (OSError, ValueError):
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            return None
-        if info.st_size <= 0 or info.st_size > MAX_TOKEN_BYTES:
-            return None
-        chunks: list[bytes] = []
-        remaining = MAX_TOKEN_BYTES
-        while remaining > 0:
-            chunk = os.read(fd, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-
-    try:
-        token = data.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        return None
-    return token or None
+    return read_secure_secret(
+        getattr(settings, "controller_token_file", None)
+    )
 
 
 def _authorized(request: web.Request) -> bool:

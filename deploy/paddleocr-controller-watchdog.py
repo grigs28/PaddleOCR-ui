@@ -1,40 +1,64 @@
 #!/usr/bin/env python3
 """PaddleOCR 域控制器 watchdog。
 
-systemd timer 周期调用本脚本。脚本先连续探测回环 ``/health``；只有连续失败
-达到阈值后才进入恢复动作。恢复动作只做一件事：通过 71 Agent 的
-``/agent/exec`` 白名单 ``docker.stop`` **受管 VL/v6 容器**，绝不操作其它容器，
-也绝不发中心租约请求。
+systemd timer 周期调用本脚本。脚本只信任**带控制 token 的 ``/status``**：
+先校验目标 URL 是精确回环地址，再用可注入的监听进程检查确认目标进程为预期
+root 进程；只有确认后才发送 token 并解析状态。``error``/``lease_lost`` 视为
+不健康。连续失败达到阈值后，才进入恢复动作。
+
+恢复动作只做一件事：通过 71 Agent 的 ``/agent/exec`` 白名单 ``docker.stop``
+**受管 VL/v6 容器**，绝不操作其它容器，也绝不发中心租约请求。Agent 目标同样
+必须先通过回环 URL 与 root 进程检查，未确认前不发送 Agent token。
 
 - ``ENABLED=1, DRY_RUN=0, TAKEOVER=1`` 时才可能真正执行容器 stop；
   P1/DRY_RUN 下只记录“将停止”，不连接 Agent、不执行任何变更。
-- 恢复与控制器使用同一个 flock 锁文件互斥：控制器进程持锁时 watchdog 直接
-  放弃，避免双方同时启停。
+- 恢复与控制器启动对账/释放阶段使用同一个 recovery flock 互斥；控制器正常
+  持锁时 watchdog 直接放弃，控制器挂死（未持恢复锁）时 watchdog 才可处置。
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from controller.recovery import RecoveryLock
+from controller.secure_files import read_secure_secret
+
 LOGGER = logging.getLogger("paddleocr.controller.watchdog")
 
-DEFAULT_HEALTH_URL = "http://127.0.0.1:7870/health"
+DEFAULT_STATUS_URL = "http://127.0.0.1:7870/status"
+DEFAULT_RECOVERY_LOCK_FILE = "/run/paddleocr-controller/recovery.lock"
 DEFAULT_FAILURE_THRESHOLD = 3
 DEFAULT_INTERVAL_S = 5
-DEFAULT_LOCK_FILE = "/run/paddleocr-controller/controller.lock"
+DEFAULT_EXPECTED_UID = 0
 DEFAULT_VL_CONTAINERS = ("paddle-vlm-server", "paddle-vl18")
 DEFAULT_V6_CONTAINERS = ("paddleocr-gpu",)
-HEALTH_TIMEOUT_S = 3.0
+BAD_STATES = frozenset({"error", "lease_lost"})
+CONTROLLER_NAME = "paddleocr-controller"
+HTTP_TIMEOUT_S = 3.0
 AGENT_TIMEOUT_S = 10.0
 MAX_BODY_BYTES = 64 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝 3xx；避免被重定向到非预期地址。
+
+    ``redirect_request`` 返回 ``None`` 时 urllib 会以 HTTPError 失败，调用方
+    将其视为不可信/不健康。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _env(environ, name: str, default: str = "") -> str:
@@ -49,7 +73,9 @@ def _env_bool(environ, name: str, default: bool) -> bool:
     return value.lower() in {"1", "true", "yes", "on"}
 
 
-def _env_int(environ, name: str, default: int) -> int:
+def _env_int(
+    environ, name: str, default: int, *, minimum: int = 1
+) -> int:
     value = _env(environ, name)
     if not value:
         return default
@@ -57,7 +83,7 @@ def _env_int(environ, name: str, default: int) -> int:
         parsed = int(value)
     except ValueError:
         return default
-    return parsed if parsed > 0 else default
+    return parsed if parsed >= minimum else default
 
 
 def _parse_csv(value: str, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -65,6 +91,31 @@ def _parse_csv(value: str, default: tuple[str, ...]) -> tuple[str, ...]:
         return default
     items = tuple(item.strip() for item in value.split(",") if item.strip())
     return items or default
+
+
+def parse_loopback_url(url: str, *, expected_path: str):
+    """只接受 ``http://127.0.0.1:<port><expected_path>``，返回 (host, port)。"""
+
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "http":
+            return None
+        if parts.hostname != "127.0.0.1":
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        if parts.query or parts.fragment:
+            return None
+        if parts.path != expected_path:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None or port < 1 or port > 65535:
+        return None
+    return parts.hostname, port
 
 
 def real_actions_allowed(environ) -> bool:
@@ -89,87 +140,197 @@ def managed_containers(environ) -> tuple[str, ...]:
     return tuple(reversed(v6)) + tuple(reversed(vl))
 
 
-def _read_secret(path_value: str) -> str | None:
-    if not path_value:
-        return None
-    try:
-        token = Path(path_value).read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-    return token or None
+def trusted_identity(identity, expected_uid: int) -> bool:
+    """监听进程身份必须是预期 UID 的普通进程信息。"""
 
-
-def health_ok(url: str) -> bool:
-    """严格判定控制面 health：200 + 控制器标识 + 可解析 state。"""
-
-    try:
-        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT_S) as response:
-            if response.status != 200:
-                return False
-            raw = response.read(MAX_BODY_BYTES + 1)
-    except (urllib.error.URLError, OSError, ValueError):
+    if not isinstance(identity, dict):
         return False
-    if len(raw) > MAX_BODY_BYTES:
+    uid = identity.get("uid")
+    return (
+        isinstance(uid, int)
+        and not isinstance(uid, bool)
+        and uid == expected_uid
+    )
+
+
+def _listen_inodes(port: int) -> list[int]:
+    """从 /proc/net/tcp 找到 127.0.0.1:port 的 LISTEN inode。"""
+
+    target = f"0100007F:{port:04X}"
+    inodes: list[int] = []
+    try:
+        with open("/proc/net/tcp", encoding="ascii", errors="ignore") as handle:
+            next(handle, None)
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 10:
+                    continue
+                if fields[1] != target or fields[3] != "0A":
+                    continue
+                try:
+                    inode = int(fields[9])
+                except ValueError:
+                    continue
+                if inode > 0:
+                    inodes.append(inode)
+    except OSError:
+        return []
+    return inodes
+
+
+def _pid_for_inode(inode: int) -> int | None:
+    marker = f"socket:[{inode}]"
+    try:
+        candidates = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in candidates:
+        if not name.isdigit():
+            continue
+        fd_dir = f"/proc/{name}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"{fd_dir}/{fd}") == marker:
+                    return int(name)
+            except OSError:
+                continue
+    return None
+
+
+def _process_uid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def inspect_loopback_listener(host: str, port: int):
+    """生产监听进程检查；任何信息缺失/不可读都返回 ``None``。"""
+
+    if host != "127.0.0.1":
+        return None
+    for inode in _listen_inodes(port):
+        pid = _pid_for_inode(inode)
+        if pid is None:
+            continue
+        uid = _process_uid(pid)
+        if uid is None:
+            continue
+        return {"uid": uid, "pid": pid}
+    return None
+
+
+def _default_open(request):
+    """无重定向的 HTTP 请求，返回 ``(status, body)``。"""
+
+    with _OPENER.open(request, timeout=HTTP_TIMEOUT_S) as response:
+        return int(response.status), response.read(MAX_BODY_BYTES + 1)
+
+
+def control_plane_ok(
+    status_url: str,
+    token: str | None,
+    *,
+    listener_check,
+    open_request=None,
+    expected_uid: int = DEFAULT_EXPECTED_UID,
+) -> bool:
+    """带 token 的 ``/status`` 检查；未确认监听进程前绝不发送 token。"""
+
+    target = parse_loopback_url(status_url, expected_path="/status")
+    if target is None:
+        return False
+    if not isinstance(token, str) or not token:
+        return False
+    host, port = target
+    identity = listener_check(host, port)
+    if not trusted_identity(identity, expected_uid):
+        LOGGER.error(
+            "refusing controller token: listener identity not expected root"
+        )
+        return False
+
+    request = urllib.request.Request(
+        status_url,
+        headers={"X-Controller-Token": token},
+        method="GET",
+    )
+    opener = _default_open if open_request is None else open_request
+    try:
+        status, raw = opener(request)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        LOGGER.error("controller status failed: %s", type(exc).__name__)
+        return False
+    if status != 200 or len(raw) > MAX_BODY_BYTES:
         return False
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return False
-    return (
-        isinstance(payload, dict)
-        and payload.get("controller") == "paddleocr-controller"
-        and isinstance(payload.get("state"), str)
-    )
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("controller") != CONTROLLER_NAME:
+        return False
+    state = payload.get("state")
+    if not isinstance(state, str) or state in BAD_STATES:
+        return False
+    return True
 
 
-def consecutive_health_failures(
-    url: str, attempts: int, interval_s: float
+def consecutive_control_plane_checks(
+    status_url: str,
+    token: str | None,
+    attempts: int,
+    interval_s: float,
+    *,
+    listener_check,
+    open_request=None,
+    expected_uid: int = DEFAULT_EXPECTED_UID,
 ) -> bool:
     """连续探测；任一成功立即返回 True（控制面存活）。"""
 
     for attempt in range(attempts):
-        if health_ok(url):
+        if control_plane_ok(
+            status_url,
+            token,
+            listener_check=listener_check,
+            open_request=open_request,
+            expected_uid=expected_uid,
+        ):
             return True
         if attempt + 1 < attempts:
             time.sleep(interval_s)
     return False
 
 
-def try_recovery_lock(path: str) -> int | None:
-    """尝试与控制器互斥的 flock；被占用返回 ``None``。"""
-
-    lock_path = Path(path)
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    except OSError:
-        return None
-    try:
-        fd = os.open(
-            lock_path,
-            os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
-
-
-def _close_lock(fd: int) -> None:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
 def stop_managed_container(
-    agent_url: str, agent_token: str | None, container: str
+    agent_url: str,
+    agent_token: str | None,
+    container: str,
+    *,
+    listener_check,
+    open_request=None,
+    expected_uid: int = DEFAULT_EXPECTED_UID,
 ) -> bool:
-    """通过 Agent 白名单停止单个受管容器；失败只记录类型/状态。"""
+    """确认 Agent 监听进程后才发送 token 并停止单个受管容器。"""
+
+    target = parse_loopback_url(agent_url, expected_path="/agent/exec")
+    if target is None:
+        LOGGER.error("agent URL is not an exact loopback /agent/exec URL")
+        return False
+    host, port = target
+    identity = listener_check(host, port)
+    if not trusted_identity(identity, expected_uid):
+        LOGGER.error("refusing agent token: listener identity not expected root")
+        return False
 
     body = json.dumps(
         {"op": "docker.stop", "container": container}
@@ -178,17 +339,11 @@ def stop_managed_container(
     if agent_token:
         headers["X-Agent-Token"] = agent_token
     request = urllib.request.Request(
-        f"{agent_url.rstrip('/')}/agent/exec",
-        data=body,
-        headers=headers,
-        method="POST",
+        agent_url, data=body, headers=headers, method="POST"
     )
+    opener = _default_open if open_request is None else open_request
     try:
-        with urllib.request.urlopen(
-            request, timeout=AGENT_TIMEOUT_S
-        ) as response:
-            raw = response.read(MAX_BODY_BYTES + 1)
-            status = response.status
+        status, raw = opener(request)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         LOGGER.error(
             "stop %s failed: %s", container, type(exc).__name__
@@ -209,17 +364,32 @@ def stop_managed_container(
     return True
 
 
-def main(environ=None) -> int:
+def main(environ=None, *, listener_check=None, open_request=None) -> int:
     environ = os.environ if environ is None else environ
     logging.basicConfig(
         stream=sys.stderr,
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-
-    health_url = _env(
-        environ, "PADDLEOCR_CTRL_WATCHDOG_HEALTH_URL", DEFAULT_HEALTH_URL
+    listener_check = (
+        inspect_loopback_listener if listener_check is None else listener_check
     )
+
+    status_url = _env(
+        environ, "PADDLEOCR_CTRL_WATCHDOG_STATUS_URL", DEFAULT_STATUS_URL
+    )
+    if parse_loopback_url(status_url, expected_path="/status") is None:
+        LOGGER.error("watchdog status URL must be exact loopback /status")
+        return 1
+
+    token_path = _env(environ, "PADDLEOCR_CTRL_CONTROLLER_TOKEN_FILE")
+    token = read_secure_secret(token_path)
+    if token is None:
+        LOGGER.error(
+            "controller token file missing/unavailable or not 0600; refuse"
+        )
+        return 1
+
     attempts = _env_int(
         environ,
         "PADDLEOCR_CTRL_WATCHDOG_FAILURE_THRESHOLD",
@@ -230,48 +400,82 @@ def main(environ=None) -> int:
         "PADDLEOCR_CTRL_WATCHDOG_INTERVAL_S",
         DEFAULT_INTERVAL_S,
     )
-    lock_file = _env(
+    expected_uid = _env_int(
         environ,
-        "PADDLEOCR_CTRL_WATCHDOG_LOCK_FILE",
-        DEFAULT_LOCK_FILE,
+        "PADDLEOCR_CTRL_WATCHDOG_EXPECTED_UID",
+        DEFAULT_EXPECTED_UID,
+        minimum=0,
+    )
+    recovery_lock_path = _env(
+        environ,
+        "PADDLEOCR_CTRL_RECOVERY_LOCK_FILE",
+        DEFAULT_RECOVERY_LOCK_FILE,
     )
 
-    if consecutive_health_failures(health_url, attempts, interval_s):
-        LOGGER.info("controller health OK")
+    if consecutive_control_plane_checks(
+        status_url,
+        token,
+        attempts,
+        interval_s,
+        listener_check=listener_check,
+        open_request=open_request,
+        expected_uid=expected_uid,
+    ):
+        LOGGER.info("controller status OK")
         return 0
 
-    LOGGER.error(
-        "controller health failed %s consecutive checks", attempts
-    )
+    LOGGER.error("controller status failed %s consecutive checks", attempts)
     if not real_actions_allowed(environ):
         LOGGER.warning(
             "dry-run/disabled: would stop managed containers only; no action"
         )
         return 0
 
-    lock_fd = try_recovery_lock(lock_file)
-    if lock_fd is None:
+    lock = RecoveryLock(recovery_lock_path)
+    if not lock.try_hold():
         LOGGER.warning("controller holds recovery lock; skip container stop")
         return 0
     try:
         # 拿锁后再确认一次，避免控制器刚恢复时误停。
-        if health_ok(health_url):
-            LOGGER.info("controller recovered while waiting for lock")
+        if control_plane_ok(
+            status_url,
+            token,
+            listener_check=listener_check,
+            open_request=open_request,
+            expected_uid=expected_uid,
+        ):
+            LOGGER.info("controller recovered while waiting for recovery lock")
             return 0
         agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
-        if not agent_url:
-            LOGGER.error("AGENT_URL missing; cannot stop managed containers")
+        if parse_loopback_url(agent_url, expected_path="/agent/exec") is None:
+            LOGGER.error("AGENT_URL missing or not exact loopback /agent/exec")
             return 1
-        agent_token = _read_secret(
-            _env(environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE")
+        agent_token_path = _env(
+            environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE"
         )
+        if agent_token_path:
+            agent_token = read_secure_secret(agent_token_path)
+            if agent_token is None:
+                LOGGER.error(
+                    "agent token file unavailable or not 0600; refuse"
+                )
+                return 1
+        else:
+            agent_token = None
         failures = 0
         for container in managed_containers(environ):
-            if not stop_managed_container(agent_url, agent_token, container):
+            if not stop_managed_container(
+                agent_url,
+                agent_token,
+                container,
+                listener_check=listener_check,
+                open_request=open_request,
+                expected_uid=expected_uid,
+            ):
                 failures += 1
         return 1 if failures else 0
     finally:
-        _close_lock(lock_fd)
+        lock.drop()
 
 
 if __name__ == "__main__":
