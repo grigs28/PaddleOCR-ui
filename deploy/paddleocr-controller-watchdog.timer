@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic PaddleOCR controller health check
+Documentation=file:/opt/paddleocr-controller/docs/superpowers/specs/2026-12-12-paddleocr-domain-controller-design.md
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=paddleocr-controller-watchdog.service
+
+[Install]
+WantedBy=timers.target

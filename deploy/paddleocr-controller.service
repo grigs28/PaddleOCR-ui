@@ -1,0 +1,30 @@
+[Unit]
+Description=PaddleOCR Domain Controller (loopback control plane 127.0.0.1:7870)
+Documentation=file:/opt/paddleocr-controller/docs/superpowers/specs/2026-12-12-paddleocr-domain-controller-design.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/paddleocr-controller
+EnvironmentFile=/etc/paddleocr/controller.env
+ExecStart=/opt/paddleocr-controller/.venv/bin/python -m controller
+Restart=always
+RestartSec=5
+TimeoutStopSec=11000
+RuntimeDirectory=paddleocr-controller
+RuntimeDirectoryMode=0755
+StateDirectory=paddleocr-controller
+StateDirectoryMode=0700
+LogsDirectory=paddleocr-controller
+LogsDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/paddleocr-controller /var/log/paddleocr-controller /run/paddleocr-controller
+# 单 worker/单实例由 flock 保证；不得改成多实例或对外开放监听。
+
+[Install]
+WantedBy=multi-user.target

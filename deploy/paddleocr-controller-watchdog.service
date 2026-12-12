@@ -1,0 +1,19 @@
+[Unit]
+Description=PaddleOCR Controller Watchdog (stop only managed VL/v6 containers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paddleocr-controller
+EnvironmentFile=/etc/paddleocr/controller.env
+ExecStart=/opt/paddleocr-controller/.venv/bin/python /opt/paddleocr-controller/deploy/paddleocr-controller-watchdog.py
+User=root
+RuntimeDirectory=paddleocr-controller
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/paddleocr-controller
