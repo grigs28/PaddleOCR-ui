@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.4.0
+PaddleOCR Web UI v1.5.0
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -60,3 +60,5 @@ Copyright (c) 2026 grigs28
            未执行生产接管，无新增第三方依赖。
 2026-12-12  v1.4.0 在 71 以独立 venv/systemd 部署 PaddleOCR 域控制器
            DRY_RUN，watchdog 只读验证，真实接管未开启。
+2026-12-12  v1.5.0 重构三栏 OCR 工作台并统一 BiaoShu 浅色主题；
+           保留现有权限、上传规则与外部 API，无新增前端依赖。
