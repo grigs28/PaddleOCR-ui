@@ -21,6 +21,8 @@ LEASE_PATH_PREFIX = "/api/cluster/lease"
 MAX_RESPONSE_BYTES = 1024 * 1024
 # 设计裁定：acquire 单次 wait_s 最大 600 秒，即使配置 chunk 更大也不放宽。
 MAX_ACQUIRE_WAIT_S = 600
+# acquire 长轮询的逐请求 timeout 至少为 wait_s + 该网络余量。
+ACQUIRE_TIMEOUT_MARGIN_S = 30.0
 
 
 class LeaseError(Exception):
@@ -117,7 +119,14 @@ class LeaseClient:
         self._gpus = (settings.gpu,)
         self._ttl_s = settings.lease_ttl_s
         self._max_wait_s = settings.lease_wait_chunk_s
-        self._gate = gate if gate is not None else ActionGate.from_settings(settings)
+        self._timeout = timeout
+        settings_gate = ActionGate.from_settings(settings)
+        # 注入闸门只能进一步收紧，不能绕过 settings 的 DRY_RUN/TAKEOVER。
+        self._gate = (
+            settings_gate
+            if gate is None
+            else ActionGate(settings_gate.allowed and gate.allowed)
+        )
         self._token = token
         self._owns_http = client is None
         self._http = (
@@ -150,6 +159,7 @@ class LeaseClient:
         *,
         action: str,
         ok_statuses: frozenset[int],
+        timeout: float | None = None,
     ) -> httpx.Response:
         self._gate.require(action)
         response = await self._http.post(
@@ -157,6 +167,7 @@ class LeaseClient:
             json=body,
             headers=self._headers(),
             follow_redirects=False,
+            timeout=self._timeout if timeout is None else timeout,
         )
         if len(response.content) > MAX_RESPONSE_BYTES:
             raise LeaseProtocolError(
@@ -174,6 +185,9 @@ class LeaseClient:
         if not _is_int(wait_s) or wait_s <= 0:
             raise ValueError("wait_s 必须是正整数")
         wait_s = min(wait_s, self._max_wait_s, MAX_ACQUIRE_WAIT_S)
+        request_timeout = max(
+            self._timeout, wait_s + ACQUIRE_TIMEOUT_MARGIN_S
+        )
         body = {
             "domain": self._domain,
             "gpus": list(self._gpus),
@@ -186,6 +200,7 @@ class LeaseClient:
             body,
             action="lease.acquire",
             ok_statuses=frozenset({200}),
+            timeout=request_timeout,
         )
         return self._parse_lease(
             response,
@@ -297,10 +312,11 @@ class LeaseClient:
                 "中心响应 workers 必须是正整数", status=response.status_code
             )
 
-        expires_at = field("expires_at")
+        # expires_at 必须由中心本次响应明确给出；renew 缺字段不能沿用旧值。
+        expires_at = payload.get("expires_at")
         if not _is_int(expires_at) or expires_at <= 0:
             raise LeaseProtocolError(
-                "中心响应 expires_at 必须是 Unix 秒整数",
+                "中心响应缺少有效 expires_at（Unix 秒）",
                 status=response.status_code,
             )
 

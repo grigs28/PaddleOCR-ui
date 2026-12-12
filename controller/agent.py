@@ -7,7 +7,7 @@ manifest 服务键，绝不混用容器名。Agent 业务错误读取 ``ok/error
 绝不把“查不到 GPU”当成 ``used_mb=0``。请求体上限 64 KiB。
 
 所有非只读 op（包括未知 op）都必须经过 :class:`controller.actions.ActionGate`；
-``DRY_RUN=1`` 下只允许 health/status/gpu.list/container.list。
+``DRY_RUN=1`` 下只允许 ``gpu.list/svc.status/svc.health/docker.ps``。
 """
 
 from __future__ import annotations
@@ -25,9 +25,8 @@ READ_ONLY_OPS = frozenset(
     {
         "gpu.list",
         "svc.status",
-        "container.list",
-        "health",
-        "status",
+        "svc.health",
+        "docker.ps",
     }
 )
 
@@ -83,7 +82,13 @@ class AgentClient:
     ) -> None:
         self._settings = settings
         self._base_url = base_url.rstrip("/")
-        self._gate = gate if gate is not None else ActionGate.from_settings(settings)
+        settings_gate = ActionGate.from_settings(settings)
+        # 注入闸门只能进一步收紧，不能绕过 settings 的 DRY_RUN/TAKEOVER。
+        self._gate = (
+            settings_gate
+            if gate is None
+            else ActionGate(settings_gate.allowed and gate.allowed)
+        )
         self._token = token
         self._token_header = token_header
         self._gpu_index = settings.gpu if gpu_index is None else gpu_index
@@ -238,7 +243,7 @@ class AgentClient:
     async def container_states(self) -> dict[str, str]:
         """返回 ``{容器名: state}``；形状不符合契约时抛协议错误。"""
 
-        data = await self.exec("container.list")
+        data = await self.exec("docker.ps")
         raw = data.get("containers", data)
         states: dict[str, str] = {}
 
@@ -264,4 +269,4 @@ class AgentClient:
                     states[name] = state
             return states
 
-        raise AgentProtocolError("container.list 响应形状无法解析")
+        raise AgentProtocolError("docker.ps 响应形状无法解析")

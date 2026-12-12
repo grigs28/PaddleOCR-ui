@@ -57,6 +57,19 @@ def make_lease(**overrides) -> LeaseInfo:
     return LeaseInfo(**values)
 
 
+class RecordingHttp:
+    """记录每次 post 的 kwargs（含逐请求 timeout），不经过真实网络。"""
+
+    def __init__(self, responses):
+        self.calls: list[tuple[str, dict]] = []
+        self._responses = responses
+
+    async def post(self, url: str, **kwargs) -> httpx.Response:
+        self.calls.append((url, kwargs))
+        key = url.rsplit("/", 1)[-1]
+        return self._responses[key](kwargs)
+
+
 class AcquireContractTest(unittest.IsolatedAsyncioTestCase):
     async def test_acquire_posts_exact_body_and_parses_lease(self):
         seen = []
@@ -238,6 +251,48 @@ class RenewReleaseContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lease.lease_id, "lease-abc")
         self.assertEqual(lease.expires_at, 1765500000)
 
+    async def test_renew_accepts_only_ok_and_expires_at(self):
+        """上游 renew 实际只返回 ok/expires_at；其余字段沿用 acquire。"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/renew"):
+                return httpx.Response(
+                    200, json={"ok": True, "expires_at": 1765503600}
+                )
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            renewed = await client.renew(lease)
+
+        self.assertEqual(renewed.lease_id, "lease-abc")
+        self.assertEqual(renewed.epoch, 7)
+        self.assertEqual(renewed.server_id, "server-71")
+        self.assertEqual(renewed.gpus, [0])
+        self.assertEqual(renewed.workers, 1)
+        self.assertEqual(renewed.expires_at, 1765503600)
+
+    async def test_renew_missing_expires_at_is_protocol_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/renew"):
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            with self.assertRaises(LeaseProtocolError):
+                await client.renew(lease)
+
     async def test_release_accepts_202_and_204(self):
         for status in (202, 204):
             with self.subTest(status=status):
@@ -407,18 +462,102 @@ class ActionGateTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((await allowed.acquire(600)).lease_id, "lease-abc")
 
+    async def test_explicit_allow_gate_cannot_bypass_dry_run(self):
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        settings = make_settings(enabled=True, dry_run=True, takeover=True)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                settings,
+                "https://center.example",
+                client=http,
+                gate=ActionGate(True),
+            )
+            with self.assertRaises(ActionDenied):
+                await client.acquire(600)
+            with self.assertRaises(ActionDenied):
+                await client.renew(make_lease())
+            with self.assertRaises(ActionDenied):
+                await client.release(make_lease())
+
+        self.assertEqual(calls, [])
+
+
+class RequestTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_acquire_timeout_covers_wait_plus_network_margin(self):
+        fake = RecordingHttp(
+            {
+                "acquire": lambda _kwargs: httpx.Response(
+                    200, json=LEASE_PAYLOAD
+                ),
+                "renew": lambda _kwargs: httpx.Response(
+                    200, json={"ok": True, "expires_at": 1765503600}
+                ),
+                "release": lambda _kwargs: httpx.Response(204),
+            }
+        )
+        client = LeaseClient(
+            make_settings(), "https://center.example", client=fake, timeout=15
+        )
+
+        lease = await client.acquire(600)
+        await client.renew(lease)
+        await client.release(lease)
+
+        timeouts = [kwargs["timeout"] for _url, kwargs in fake.calls]
+        self.assertEqual(timeouts[0], 630)
+        self.assertEqual(timeouts[1], 15)
+        self.assertEqual(timeouts[2], 15)
+
+    async def test_short_wait_still_gets_network_margin(self):
+        fake = RecordingHttp(
+            {
+                "acquire": lambda _kwargs: httpx.Response(
+                    200, json=LEASE_PAYLOAD
+                )
+            }
+        )
+        client = LeaseClient(
+            make_settings(), "https://center.example", client=fake
+        )
+
+        await client.acquire(10)
+
+        self.assertEqual(fake.calls[0][1]["timeout"], 40)
+
 
 class ClientConfigTest(unittest.IsolatedAsyncioTestCase):
     async def test_center_requires_https(self):
         with self.assertRaises(ValueError):
             LeaseClient(make_settings(), "http://center.example")
 
-    async def test_owned_client_does_not_follow_redirects(self):
-        client = LeaseClient(make_settings(), "https://center.example")
-        try:
-            self.assertFalse(client.http.follow_redirects)
-        finally:
+    async def test_owned_client_uses_ca_and_no_redirects(self):
+        created = {}
+
+        class FakeAsyncClient:
+            def __init__(self, **kwargs):
+                created.update(kwargs)
+                self.follow_redirects = kwargs.get("follow_redirects")
+
+            async def aclose(self):
+                return None
+
+        with mock.patch("controller.lease.httpx.AsyncClient", FakeAsyncClient):
+            client = LeaseClient(
+                make_settings(),
+                "https://center.example",
+                ca_file="/etc/pki/center-ca.pem",
+            )
             await client.aclose()
+
+        self.assertIs(created["follow_redirects"], False)
+        self.assertEqual(created["verify"], "/etc/pki/center-ca.pem")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import httpx
 
 from controller.actions import ActionDenied, ActionGate
 from controller.agent import (
+    READ_ONLY_OPS,
     AgentClient,
     AgentError,
     AgentPayloadTooLarge,
@@ -261,16 +262,23 @@ class ContainerStatesTest(unittest.IsolatedAsyncioTestCase):
             states,
             {"paddle-vl18": "running", "paddle-vlm-server": "exited"},
         )
-        self.assertEqual(calls, [("container.list", {})])
+        self.assertEqual(calls, [("docker.ps", {})])
 
     async def test_parse_name_to_state_mapping(self):
-        states, _calls = await self._states(
+        states, calls = await self._states(
             {"containers": {"paddle-vl18": "running"}}
         )
         self.assertEqual(states, {"paddle-vl18": "running"})
+        self.assertEqual(calls, [("docker.ps", {})])
 
 
 class AgentActionGateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_read_only_allowlist_is_exact(self):
+        self.assertEqual(
+            READ_ONLY_OPS,
+            frozenset({"gpu.list", "svc.status", "svc.health", "docker.ps"}),
+        )
+
     async def test_dry_run_allows_only_read_only_ops(self):
         calls, handler = recording_handler(
             lambda op, body: httpx.Response(
@@ -290,17 +298,51 @@ class AgentActionGateTest(unittest.IsolatedAsyncioTestCase):
                 await client.exec("svc.status", service="vl18"),
                 {"gpus": [{"index": 0, "used_mb": 5}]},
             )
+            self.assertEqual(
+                await client.exec("svc.health", service="vl18"),
+                {"gpus": [{"index": 0, "used_mb": 5}]},
+            )
+            self.assertEqual(
+                await client.exec("docker.ps"),
+                {"gpus": [{"index": 0, "used_mb": 5}]},
+            )
             with self.assertRaises(ActionDenied):
                 await client.docker_action("start", "paddle-vl18")
             with self.assertRaises(ActionDenied):
                 await client.docker_action("stop", "paddle-vl18")
             with self.assertRaises(ActionDenied):
                 await client.exec("docker.rm", container="paddle-vl18")
+            for op in ("health", "status", "container.list"):
+                with self.subTest(op=op):
+                    with self.assertRaises(ActionDenied):
+                        await client.exec(op)
 
         self.assertEqual(
             [op for op, _body in calls],
-            ["gpu.list", "svc.status"],
+            ["gpu.list", "svc.status", "svc.health", "docker.ps"],
         )
+
+    async def test_explicit_allow_gate_cannot_bypass_dry_run(self):
+        calls, handler = recording_handler(
+            lambda op, body: httpx.Response(200, json={"ok": True, "data": {}})
+        )
+        settings = make_settings(enabled=True, dry_run=True, takeover=True)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = AgentClient(
+                settings,
+                "http://71:5578",
+                client=http,
+                gate=ActionGate(True),
+            )
+            with self.assertRaises(ActionDenied):
+                await client.docker_action("start", "paddle-vl18")
+            with self.assertRaises(ActionDenied):
+                await client.docker_action("stop", "paddle-vl18")
+
+        self.assertEqual(calls, [])
 
     async def test_explicit_deny_gate_blocks_writes(self):
         calls, handler = recording_handler(
