@@ -2,6 +2,11 @@ import { defineStore } from 'pinia'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { appendTaskOptions } from '../utils/taskForm'
+import {
+  buildPpocrv6TogglePayload,
+  isPpocrv6Enabled,
+  resolveEngineSelection,
+} from '../utils/engineCapabilities'
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024 // 1GB
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'jpg', 'jpeg', 'png', 'bmp', 'tiff', 'tif', 'webp', 'doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ods', 'csv', 'ppt', 'pptx', 'odp', 'txt', 'html', 'htm', 'dwg', 'dxf'])
@@ -22,6 +27,9 @@ export const useUploadStore = defineStore('upload', {
     highPrecision: true,  // 高精度模式（CAD 图纸/密集小字表格），maxPixels 提升至 ~10MP
     engine: 'mineru',  // OCR 引擎：mineru(MinerU 默认) / vl16(PaddleOCR-VL-1.8，兼容别名 vl18) / ppocrv6(PP-OCRv6)
     forceOcr: false,   // 强制 OCR：跳过本项目 exactdoc 原生文本直转
+    ppocrv6Enabled: false,      // 全局开关（普通用户只读；关闭时 v6 不可选）
+    ppocrv6Loaded: false,
+    ppocrv6Saving: false,
   }),
   getters: {
     pendingFiles: (state) => state.files.filter(f => f.status === 'pending'),
@@ -44,6 +52,29 @@ export const useUploadStore = defineStore('upload', {
     },
   },
   actions: {
+    async fetchEngineCapabilities() {
+      try {
+        const { data } = await axios.get('/api/v1/engines/capabilities')
+        this.ppocrv6Enabled = isPpocrv6Enabled(data)
+      } catch {
+        // 读取失败按默认关闭处理，避免新任务误用未启用引擎
+        this.ppocrv6Enabled = false
+      }
+      this.ppocrv6Loaded = true
+      this.engine = resolveEngineSelection(this.engine, this.ppocrv6Enabled)
+    },
+    async setPpocrv6Enabled(enabled) {
+      const next = Boolean(enabled)
+      this.ppocrv6Saving = true
+      try {
+        // 只写全局设置，不触发 ensure/load；关闭也不打断在途任务
+        await axios.put('/api/v1/admin/settings', buildPpocrv6TogglePayload(next))
+        this.ppocrv6Enabled = next
+        this.engine = resolveEngineSelection(this.engine, next)
+      } finally {
+        this.ppocrv6Saving = false
+      }
+    },
     addFiles(fileList) {
       for (const file of fileList) {
         const ext = getFileExtension(file.name)

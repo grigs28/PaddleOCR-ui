@@ -63,12 +63,22 @@
         </el-icon>
       </button>
       <div v-show="settingsOpen" id="ocr-recognition-settings" class="ocr-settings-body">
+        <el-checkbox
+          class="ocr-ppocrv6-switch"
+          :model-value="uploadStore.ppocrv6Enabled"
+          :disabled="!canEditPpocrv6 || uploadStore.ppocrv6Saving"
+          @change="togglePpocrv6">
+          启用 PP-OCRv6
+        </el-checkbox>
+        <p class="ocr-hint ocr-ppocrv6-hint">
+          {{ userStore.isAdmin ? '全局开关，仅影响新任务；开启不会立即加载引擎。' : '由管理员控制，普通用户只读。' }}
+        </p>
         <label class="ocr-field">
           <span class="ocr-field-label">引擎</span>
           <el-select v-model="uploadStore.engine" size="small" class="ocr-engine-select"
             popper-class="ocr-select-popper">
             <el-option label="PaddleOCR-VL 1.8" value="vl16" />
-            <el-option label="PP-OCRv6" value="ppocrv6" />
+            <el-option label="PP-OCRv6" value="ppocrv6" :disabled="!uploadStore.ppocrv6Enabled" />
             <el-option label="MinerU" value="mineru" />
           </el-select>
         </label>
@@ -127,16 +137,34 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowUp, UploadFilled } from '@element-plus/icons-vue'
 import { useUploadStore } from '../stores/upload'
+import { useUserStore } from '../stores/user'
+import { canEditPpocrv6 as roleCanEditPpocrv6 } from '../utils/engineCapabilities'
 import { formatSize } from '../utils/format'
 
 const ENGINE_LABELS = { mineru: 'MinerU', vl16: 'PaddleOCR-VL', vl18: 'PaddleOCR-VL', ppocrv6: 'PP-OCRv6' }
 
 const uploadStore = useUploadStore()
+const userStore = useUserStore()
 const settingsOpen = ref(false)
 const fileListRef = ref(null)
+
+const canEditPpocrv6 = computed(() => roleCanEditPpocrv6(userStore.isAdmin))
+
+onMounted(() => {
+  uploadStore.fetchEngineCapabilities()
+})
+
+const togglePpocrv6 = async (value) => {
+  try {
+    await uploadStore.setPpocrv6Enabled(value)
+  } catch (e) {
+    ElMessage.error('切换 PP-OCRv6 失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
 
 const settingsSummary = computed(() => {
   const parts = [ENGINE_LABELS[uploadStore.engine] || uploadStore.engine]
@@ -308,6 +336,9 @@ const fileStateText = (f) => {
 
 .ocr-hint.is-warning { color: var(--ocr-warning); }
 .ocr-hint.is-error { color: var(--ocr-danger); }
+
+.ocr-ppocrv6-switch { height: 24px; }
+.ocr-ppocrv6-hint { margin: -2px 0 2px; }
 
 .ocr-format-group {
   display: flex;

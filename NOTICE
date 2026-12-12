@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.9
+PaddleOCR Web UI v1.5.10
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.5.10 新增 PP-OCRv6 全局启用开关（新安装默认 false）与
+           capabilities 脱敏接口；任务/转换路由写盘前校验引擎，
+           禁用 v6 返回 409、非法引擎返回 400；v6 复用 VL 的
+           503/504 退避重试与总预算，覆盖 5562 冷启动。
 2026-12-12  v1.5.9 域控制器 0.2.0 改为每引擎 EngineRuntime：引擎级 5 秒空闲
            回收、lock/generation 串行 stop/start、故障隔离与域租约分层释放；
            GPU busy/lease_lost/owner_mismatch 均 fail-closed 并退避重试；

@@ -87,13 +87,15 @@ bash start.sh
 
 ### 三引擎路由
 
-任务级 `engine` 字段（前端下拉，默认 `mineru`；后端非法值也回落 `mineru`）：
+任务级 `engine` 字段（前端下拉，默认 `mineru`）。提交时由公共 `backend/utils/engine_utils.py::validate_engine()` 在写上传文件之前校验：空值保持兼容回落 `mineru`，未知引擎返回 400，禁用 v6 返回 409，**不再静默降级 MinerU**。
 
 | engine | 客户端 | 说明 |
 |--------|--------|------|
 | `mineru` | `services/mineru_client.py` | 异步三步：确保队列 running → `upload_with_progress` → 轮询 `/api/task/{id}` → 下载 ZIP 全量解压到结果目录。连续 10 次轮询 404 立即判定服务端任务丢失。原生进度映射到任务进度 10%~90%。 |
 | `vl16` / `vl18` | `services/ocr_client.py` | 调 PaddleOCR-VL `/layout-parsing`（兼容 HPS），`fileType=0`(PDF)/`1`(图片)，分片 base64。受 `high_precision` 影响。`vl18` 是 `vl16` 的别名，走同一流程。 |
-| `ppocrv6` | `services/ocr_client.recognize_ppocrv6()` | 零幻觉文字行，结果坐标另存 `ppocrv6_data.json` 供前端文字层渲染。 |
+| `ppocrv6` | `services/ocr_client.recognize_ppocrv6()` | 零幻觉文字行，结果坐标另存 `ppocrv6_data.json` 供前端文字层渲染。受全局 `PPOCRV6_ENABLED`（默认 `false`）约束；复用 VL 的 503/504 退避重试与总预算，覆盖 5562 冷启动。 |
+
+`ppocrv6_enabled` 是全局开关：新安装默认 `false`；开启只开放新任务、不触发 ensure/load；关闭只禁止新任务，不中断在途，历史/已完成结果不受影响。管理员可在管理后台或上传区勾选修改，普通用户只读。`GET /api/v1/engines/capabilities` 仅返回该布尔值，不暴露服务地址/token。
 
 `high_precision`（默认开启，任务级）**只对 `vl16`/`vl18` 生效**：`maxPixels` 从 `ocr_vlm_max_pixels`（~1.6MP）切到 `ocr_vlm_max_pixels_high`（~10MP），表格区域同步放大，耗时约 +50%。仅适用于 CAD 图纸、密集小字表格。
 
@@ -133,10 +135,10 @@ bash start.sh
 
 ### 在线配置热生效
 
-`backend/api/admin_settings_router.py` 的 `EDITABLE_SETTINGS` 是唯一白名单（超时、并发数、MinerU 参数、服务地址、数据库连接、会话时长等）：
+`backend/api/admin_settings_router.py` 的 `EDITABLE_SETTINGS` 是唯一白名单（超时、并发数、MinerU 参数、服务地址、数据库连接、会话时长、`ppocrv6_enabled` 布尔开关等）：
 
 1. 直接改 pydantic `Settings` 单例属性；
-2. `_save_to_env()` 写回项目根 `.env`；
+2. `_save_to_env()` 写回项目根 `.env`（`bool` 统一写小写 `true`/`false`）；
 3. 若改了并发数，调用 `task_engine.refresh_semaphores()` 重建信号量（注意：重建后已持有旧信号量的任务不受影响）。
 
 新增可在线配置项时，必须同时加到 `EDITABLE_SETTINGS`，前端管理面板才可见。
@@ -164,7 +166,8 @@ bash start.sh
 
 | 路由 | 说明 |
 |------|------|
-| `POST/GET /api/v1/tasks` | 提交 / 列出任务（表单字段含 `engine`、`high_precision`、`force_ocr`、`merge_pdf`、`output_formats`） |
+| `POST/GET /api/v1/tasks` | 提交 / 列出任务（表单字段含 `engine`、`high_precision`、`force_ocr`、`merge_pdf`、`output_formats`）；禁用 v6 409、非法引擎 400 |
+| `GET /api/v1/engines/capabilities` | 引擎能力（仅 `{ppocrv6_enabled}`，需登录，不含地址/token） |
 | `GET/DELETE /api/v1/tasks/{id}` | 详情（含 `result`、`result_json`、`ppocr_data`）/ 取消 |
 | `GET /api/v1/files` | 文件管理分页列表 |
 | `GET /api/v1/files/{id}/preview` | 原文件预览（图片/PDF）；DOC/DOCX 仅在预览缓存 ready 时返回 PDF，否则 409 |
@@ -188,7 +191,7 @@ bash start.sh
 - 入口 `frontend/src/main.js`：Pinia + Router + Element Plus，注册了全局 axios 401 拦截（跳 `/auth/login`）。
 - 路由只有 `/login` 和 `/`；`/` 由 `MainView.vue` 用 `activeTab` 切换子视图：`TaskWorkspace`（上传 + 任务队列）、`FileManagement`、`ApiGuide`（API 调用说明，含 DWG/DXF）、`AdminPanel`（仅管理员）。
 - 路由守卫检查 `document.cookie` 里是否有 `paddleocr_session`。
-- Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。
+- Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf、ppocrv6Enabled）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。上传区在引擎选择前显示“启用 PP-OCRv6”勾选：管理员可写全局设置，普通用户只读；关闭时 v6 选项禁用并把已选引擎复位 `mineru`，开启/关闭都不触发 ensure/load。
 - 预览组件分工：`FilePreview.vue` 负责源文件空态/图片/Office 状态文案（仅渲染，ensure 与有界轮询在 `stores/task.js`）；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。工作区卸载会停止 Office 轮询，`restoreFromApi` 在未 ready 时恢复。
 - MinerU content_list 的页带 `coordinateSpace: 'mineru-1000'`（0–1000 归一化 bbox），`pageOverlayBlocks` 对该空间固定以 1000×1000 为分母，其他引擎仍按页宽高/PDF 视口回退；MinerU 与 VL 共用块视图和 PDF 双向联动。只有全部条目都有合法 `page_idx` 才进入 blocks，部分缺失/非法时整篇 legacy 并保留 raw，避免静默丢块。表格按 caption/`table_body`/footnote 顺序保留，图片/图表保留 caption+content，均经 MarkdownIt+DOMPurify 且不伪造 `img_path` URL。
 - 任务状态排序权重在 `stores/task.js::STATUS_ORDER`（processing > queued > pending > completed > failed > cancelled）。
@@ -199,13 +202,14 @@ bash start.sh
 |------|--------|----------|
 | PaddleOCR-VL（1.8） | `OCR_SERVICE_URL` | `http://localhost:5564` |
 | ACADxPDF（DWG↔PDF/DXF） | `ACAD_SERVICE_URL` / `ACAD_SERVICE_APIKEY` | `http://192.168.0.5:5557` |
-| PP-OCRv6 | `PPOCRV6_SERVICE_URL` | `http://192.168.0.71:5561` |
+| PP-OCRv6 | `PPOCRV6_SERVICE_URL` / `PPOCRV6_ENABLED` | `http://192.168.0.71:5561` / 默认 `false` |
 | MinerU | `MINERU_SERVICE_URL` | `http://192.168.0.71:5555` |
 | OOS SSO | `YZ_LOGIN_URL` | `http://localhost:5551` |
 
 ## 注意事项
 
 - 配置文件从 `.env.example` 复制；`.env` 含密码，不要提交。
+- `PPOCRV6_ENABLED` 新安装默认 `false`。08 已在用 v6：发布 1.5.10 前必须先在 08 `.env` 写入 `PPOCRV6_ENABLED=true` 并验证 `/api/v1/engines/capabilities`，否则升级后默认关闭会阻止新的 v6 任务；部署后由管理员通过勾选决定是否停用。
 - `SECRET_KEY` 用于 session token 加密，生产环境务必更换。
 - LibreOffice 并发转换使用独立 `UserInstallation` profile 避免锁冲突；超时由 `libreoffice_timeout` 控制。
 - Docker 镜像已内置 `fonts-wqy-microhei`，并 COPY `.fonts/` 下的工程字体；`.fonts/` 不入 git。**构建镜像时 `.fonts/` 目录必须存在**，否则 `COPY .fonts/` 会直接失败。

@@ -4,6 +4,20 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.5.10] - 2026-12-13
+
+### 新增
+- 新增 `ppocrv6_enabled` 全局开关（新安装默认 `false`）：支持 `.env.example`、管理后台布尔开关与上传区“启用 PP-OCRv6”勾选；管理员可修改，普通用户只读。开启只开放新任务，不触发 ensure/load；关闭只禁止新任务，不中断在途任务，历史与已完成结果不受影响。
+- 新增 `GET /api/v1/engines/capabilities`，仅返回 `{ppocrv6_enabled}`，需登录且不暴露服务地址/token。
+- 新增公共 `validate_engine()`：`POST /api/v1/tasks` 与 `POST /api/v1/convert/markdown` 在写上传文件之前校验，禁用 v6 返回稳定 409、未知引擎返回 400，不再静默降级 MinerU。
+- PP-OCRv6 客户端复用 VL 的 503/504 指数退避重试与 `OCR_RETRY_*` 总预算，覆盖 5562 冷启动（ensure `wait_s=180`；3 次尝试与 5/10 秒退避约 555 秒，且受总预算与单次超时约束），绝不无限重试。
+
+### 部署
+- 08 已在用 v6：发布 1.5.10 前先在 08 `.env` 写入 `PPOCRV6_ENABLED=true` 并验证 capabilities，再部署，避免默认关闭阻断新的 v6 任务；部署后由管理员通过勾选决定是否停用。
+
+### 测试
+- 控制器 345 项、后端 67 项（44 subtests）、前端 113 项全部通过，前端生产构建成功；新增覆盖默认 false、管理员 bool 写入/字符串解析/非法值、普通用户只读、两个提交路由上传前拒绝、非法不降级、历史/在途不受影响、capabilities 脱敏、v6 503/504 重试与总预算、前端勾选/复位/管理后台布尔开关。
+
 ## [1.5.9] - 2026-12-12
 
 ### 新增

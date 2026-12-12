@@ -81,6 +81,18 @@
       </el-card>
 
       <el-card style="margin-top: 16px;">
+        <h3 style="margin: 0 0 16px;">引擎启用</h3>
+        <el-form label-width="200px" size="small">
+          <el-form-item v-for="(meta, key) in boolSettings" :key="key" :label="meta.label">
+            <el-switch v-model="settingsData[key].value" size="small" />
+            <span style="margin-left: 8px; color: #909399; font-size: 12px;">
+              仅影响新任务；开启不会立即加载引擎，关闭不中断在途任务
+            </span>
+          </el-form-item>
+        </el-form>
+      </el-card>
+
+      <el-card style="margin-top: 16px;">
         <h3 style="margin: 0 0 16px;">服务地址配置</h3>
         <el-form label-width="200px" size="small">
           <el-form-item v-for="(meta, key) in strSettings" :key="key" :label="meta.label">
@@ -176,6 +188,14 @@ const strSettings = computed(() => {
   const result = {}
   for (const [k, v] of Object.entries(settingsData.value)) {
     if (v.type === 'str') result[k] = v
+  }
+  return result
+})
+
+const boolSettings = computed(() => {
+  const result = {}
+  for (const [k, v] of Object.entries(settingsData.value)) {
+    if (v.type === 'bool') result[k] = v
   }
   return result
 })

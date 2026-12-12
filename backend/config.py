@@ -34,6 +34,8 @@ class Settings(BaseSettings):
 
     # PP-OCRv6 服务（零幻觉文字识别，0.71:5561）
     ppocrv6_service_url: str = "http://192.168.0.71:5561"
+    # PP-OCRv6 全局启用：新安装默认关闭；关闭只禁止新任务，不中断在途/历史
+    ppocrv6_enabled: bool = False
     # MinerU 服务（VLM 文档解析，0.71:5555）
     mineru_service_url: str = "http://192.168.0.71:5555"
     mineru_upload_timeout: int = 600   # 提交文件超时（秒），大文件上传较慢

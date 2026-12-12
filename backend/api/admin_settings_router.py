@@ -1,6 +1,6 @@
 import os
 import shutil
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from backend.api.admin_router import _require_admin
 from backend.config import get_settings
@@ -47,6 +47,8 @@ EDITABLE_SETTINGS = {
     "ocr_service_url": {"label": "OCR 服务地址", "type": "str"},
     "ocr_vl_version": {"label": "PaddleOCR-VL 版本标识", "type": "str"},
     "ppocrv6_service_url": {"label": "PP-OCRv6 服务地址", "type": "str"},
+    # 引擎启用（仅新任务；开启不会触发 ensure/load）
+    "ppocrv6_enabled": {"label": "启用 PP-OCRv6（仅新任务）", "type": "bool"},
     "mineru_service_url": {"label": "MinerU 服务地址", "type": "str"},
     "acad_service_url": {"label": "DWG→PDF/DXF 服务地址", "type": "str"},
     "acad_service_apikey": {"label": "DWG→PDF/DXF API Key", "type": "str"},
@@ -96,6 +98,13 @@ async def update_admin_settings(request: Request):
                 setattr(settings, key, value * 1024 * 1024)
                 updated[key] = value * 1024 * 1024
                 continue
+        elif meta["type"] == "bool":
+            try:
+                value = _coerce_bool(value)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail=f"配置 {key} 必须是布尔值"
+                )
         setattr(settings, key, value)
         updated[key] = value
 
@@ -111,9 +120,25 @@ async def update_admin_settings(request: Request):
     return {"message": f"已更新 {len(updated)} 项配置", "updated": updated}
 
 
-def _save_to_env(updates: dict):
-    """将配置变更持久化到 .env 文件"""
-    env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".env")
+def _coerce_bool(value) -> bool:
+    """在线写入布尔配置：接受 JSON 布尔与常见字符串/数字。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+        if normalized in ("false", "0", "no", "off"):
+            return False
+    elif isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError("not a boolean")
+
+
+def _save_to_env(updates: dict, env_path: str | None = None):
+    """将配置变更持久化到 .env 文件（布尔统一写小写）。"""
+    if env_path is None:
+        env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".env")
 
     # 读取现有 .env（包含原始启动配置）
     existing = {}
@@ -140,6 +165,8 @@ def _save_to_env(updates: dict):
 
     # 更新值
     for key, value in updates.items():
+        if isinstance(value, bool):
+            value = "true" if value else "false"
         existing[key.upper()] = str(value)
 
     # 写回

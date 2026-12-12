@@ -21,6 +21,7 @@ from backend.database import async_session
 from backend.models.task import Task
 from backend.services.office_markdown import office_to_docx, office_to_markdown
 from backend.services.task_engine import task_engine
+from backend.utils.engine_utils import validate_engine
 from backend.utils.file_utils import (
     generate_task_id,
     get_file_extension,
@@ -75,6 +76,8 @@ async def convert_to_markdown(
 ):
     """DOCX/DOC 同步返回 Markdown；PDF 转为异步任务。"""
     user_id, priority = await _get_user_id_and_priority(request)
+    # 与任务提交一致：在写上传文件之前拒绝禁用/非法引擎
+    engine = validate_engine(engine)
 
     filename = sanitize_filename(file.filename or "unnamed")
     ext = get_file_extension(filename)
@@ -87,7 +90,6 @@ async def convert_to_markdown(
     file_path, upload_dir, size = await _save_upload(file)
 
     if ext == "pdf":
-        engine = engine if engine in ("mineru", "vl16", "vl18", "ppocrv6") else "mineru"
         try:
             async with async_session() as session:
                 task = Task(

@@ -9,6 +9,7 @@ from backend.config import get_settings
 from backend.database import async_session
 from backend.models.task import Task
 from backend.services.task_engine import task_engine
+from backend.utils.engine_utils import validate_engine
 from backend.utils.file_utils import (
     generate_task_id, is_allowed_file, get_file_extension,
     get_upload_path, format_file_size, sanitize_filename, is_pdf_file,
@@ -92,6 +93,9 @@ async def create_task(
     """提交 OCR 任务"""
     user_id, priority = await _get_user_id_and_priority(request)
 
+    # 必须在写上传文件之前校验：禁用 v6=409，非法引擎=400，不静默降级
+    engine = validate_engine(engine)
+
     # 验证文件
     filename = sanitize_filename(file.filename or "unnamed")
     if not is_allowed_file(filename):
@@ -147,7 +151,7 @@ async def create_task(
             priority=priority,
             merge_pdf=1 if merge_pdf.lower() == 'true' else 0,
             high_precision=1 if high_precision.lower() == 'true' else 0,
-            engine=engine if engine in ('mineru', 'vl16', 'vl18', 'ppocrv6') else 'mineru',
+            engine=engine,
             force_ocr=1 if force_ocr.lower() == 'true' else 0,
         )
         session.add(task)
@@ -159,6 +163,13 @@ async def create_task(
     await task_engine.enqueue(task_id)
 
     return {"task_id": task_id, "message": "任务已提交"}
+
+
+@router.get("/engines/capabilities")
+async def get_engine_capabilities(request: Request):
+    """返回前端可用的引擎能力（仅布尔开关，不含地址/token）。"""
+    await _get_user_id(request)
+    return {"ppocrv6_enabled": bool(get_settings().ppocrv6_enabled)}
 
 
 @router.get("/tasks")

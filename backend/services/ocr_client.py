@@ -70,6 +70,23 @@ class OCRClient:
         if skip_image:
             # HPS 专用字段；PaddleOCR 1.8 官方 /layout-parsing 不识别（当前无调用方）
             payload["skipImage"] = True
+        return await self._post_json_with_retry(
+            f"{self.base_url}/layout-parsing",
+            payload,
+            timeout=timeout,
+            service_label="OCR",
+        )
+
+    async def _post_json_with_retry(
+        self, url: str, payload: dict, timeout: int, service_label: str,
+    ) -> dict:
+        """POST JSON，503/504 与连接错误复用同一退避重试与总预算。
+
+        VL 与 PP-OCRv6 共用：冷启动期间 5562 返回 503/504 时按
+        ``OCR_RETRY_ATTEMPTS`` / ``OCR_RETRY_BACKOFF`` 退避，
+        ``OCR_RETRY_MAX_TOTAL`` 限制额外总预算，绝不无限重试。
+        """
+        settings = get_settings()
         attempts = max(1, settings.ocr_retry_attempts)
         backoff = max(1, settings.ocr_retry_backoff)
         loop = asyncio.get_running_loop()
@@ -85,7 +102,7 @@ class OCRClient:
             try:
                 async with aiohttp.ClientSession() as client:
                     async with client.post(
-                        f"{self.base_url}/layout-parsing",
+                        url,
                         json=payload,
                         timeout=aiohttp.ClientTimeout(total=attempt_timeout),
                     ) as resp:
@@ -93,7 +110,9 @@ class OCRClient:
                             try:
                                 return await resp.json()
                             except aiohttp.ContentTypeError as exc:
-                                raise Exception(f"OCR 响应解析失败（非 JSON）: {exc}") from exc
+                                raise Exception(
+                                    f"{service_label} 响应解析失败（非 JSON）: {exc}"
+                                ) from exc
                         text = await resp.text()
                         # 503/504：网关等租约、加载引擎或暂不可达 → 退避重试
                         if resp.status in (503, 504) and attempt < attempts:
@@ -103,7 +122,9 @@ class OCRClient:
                             )
                             retry_reason = f"返回 {resp.status}: {text[:200]}"
                         else:
-                            raise Exception(f"OCR 服务返回 {resp.status}: {text[:200]}")
+                            raise Exception(
+                                f"{service_label} 服务返回 {resp.status}: {text[:200]}"
+                            )
             except asyncio.TimeoutError:
                 # 单次请求超时不重试，避免把长任务放大成多倍
                 raise
@@ -115,17 +136,19 @@ class OCRClient:
                 )
                 retry_reason = f"连接失败: {exc}"
                 if attempt >= attempts or retry_delay <= 0:
-                    raise Exception(f"OCR 服务连接失败: {exc}") from exc
+                    raise Exception(
+                        f"{service_label} 服务连接失败: {exc}"
+                    ) from exc
             # 退避在响应/会话上下文之外执行，避免长时间占用连接
             if retry_delay > 0:
                 logger.warning(
-                    "OCR 服务第 %s/%s 次失败，%ss 后重试: %s",
-                    attempt, attempts, retry_delay, retry_reason,
+                    "%s 服务第 %s/%s 次失败，%ss 后重试: %s",
+                    service_label, attempt, attempts, retry_delay, retry_reason,
                 )
                 await asyncio.sleep(retry_delay)
                 continue
-            raise Exception("OCR 服务调用失败（重试预算已用尽）")
-        raise Exception("OCR 服务调用失败（重试预算已用尽）")
+            raise Exception(f"{service_label} 服务调用失败（重试预算已用尽）")
+        raise Exception(f"{service_label} 服务调用失败（重试预算已用尽）")
 
     async def recognize_image(self, image_path: str, high_precision: bool = False) -> dict:
         """
@@ -245,16 +268,13 @@ class OCRClient:
         settings = get_settings()
         file_b64 = self._encode_file_b64(file_path)
         payload = {"file": file_b64, "fileType": 0 if is_pdf else 1}
-        async with aiohttp.ClientSession() as client:
-            async with client.post(
-                f"{settings.ppocrv6_service_url}/ocr",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=900),
-            ) as resp:
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise Exception(f"PP-OCRv6 服务返回 {resp.status}: {text[:200]}")
-                data = await resp.json()
+        # 与 VL 共用 503/504 退避重试与总预算，覆盖 5562 冷启动
+        data = await self._post_json_with_retry(
+            f"{settings.ppocrv6_service_url}/ocr",
+            payload,
+            timeout=900,
+            service_label="PP-OCRv6",
+        )
         if data.get("errorCode") != 0:
             raise Exception(f"PP-OCRv6 处理失败: {data.get('errorMsg', '未知错误')}")
 
