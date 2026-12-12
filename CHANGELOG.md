@@ -4,6 +4,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.4.0] - 2026-12-12
+
+### 新增
+- 71 完成 PaddleOCR 域控制器 DRY_RUN 部署：独立 Python 3.12 venv、systemd 服务与 watchdog timer，统一 VL/旧 v6 的只读健康管理
+- 控制器支持 `127.0.0.1:7870` 回环 API、PADDLEOCR 租约状态机、ensure/touch、5 秒队列释放、启动对账和真实 Agent 本机 IP 连接验证
+- Aster 接入文档 §十八已提供 5562 纯转发改造契约；真实 TAKEOVER 未开启
+
+### 验证
+- 控制器 277 项、后端 8 项、前端 30 项测试通过；71 只读 `docker.ps/gpu.list` 正常，watchdog 仅读 `/status`
+- 部署前后 GPU 和 VL/v6 容器状态不变，`takeover.ok` 未创建
+
 ## [1.3.21] - 2026-12-12
 
 ### 修复

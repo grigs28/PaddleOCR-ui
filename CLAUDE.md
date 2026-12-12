@@ -202,3 +202,12 @@ bash start.sh
 - 数据库连接参数修改后需要重启进程——SQLAlchemy engine 在模块导入时创建，热更新只改 `.env` 不重建连接池。
 - 开发机构建 Docker 镜像时必须传 `--secret id=tproxy_ca,src=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`（TLS 代理根 CA），否则 pip 安装会 SSL 校验失败。
 - 外部服务接口细节见 `docs/`：`PP-OCRv6部署与API说明.md`、`ACADxPDF API说明文档.md`、`API.md`；早期设计与压测记录在 `docs/superpowers/`。
+
+## 独立 PaddleOCR 域控制器（71）
+
+- 顶层 `controller/` 是独立进程，不 import `backend.*`，不进入 UI 镜像、数据库或 compose；安装 `requirements-controller.txt` 中的轻量依赖即可。
+- 71 部署目录为 `/opt/paddleocr-controller`，独立 `.venv`；控制面仅 `127.0.0.1:7870`，unit 为 `paddleocr-controller.service`，watchdog 为 `paddleocr-controller-watchdog.timer`。
+- 配置位于 `/etc/paddleocr/controller.env`（0600），默认 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`；真实接管必须另行明确授权并满足 owner 健康信号与 `takeover.ok`，禁止直接开启。
+- 控制器管理 VL 两容器与旧 v6 `paddleocr-gpu/5561`；Agent 地址为 `http://192.168.0.71:5578`，只使用本机接口字面 IP，并在实际连接上验证服务端 root 进程。
+- 队列（等待 ensure + inflight）全部完成后最多 5 秒空闲，才执行 stop→整卡 GPU 校验→release；未达标绝不放卡。
+- 控制器测试：`python -m unittest discover -s controller/tests -t . -v`。设计、计划和部署验证见 `docs/superpowers/specs/2026-12-12-paddleocr-domain-controller-design.md`、`docs/superpowers/plans/2026-12-12-paddleocr-domain-controller.md`、`docs/superpowers/2026-12-12-域控制器验证记录.md`。
