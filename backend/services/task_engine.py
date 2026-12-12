@@ -14,7 +14,7 @@ from backend.config import get_settings
 from backend.database import async_session
 from backend.models.task import Task
 from backend.services.ocr_client import ocr_client
-from backend.services.pdf_docx import generate_docx
+from backend.services.pdf_docx import generate_docx, should_use_pdf_docx_direct
 from backend.services.progress_estimator import progress_estimator
 from backend.services.doc_converter import (
     is_libreoffice_available, convert_to_pdf, is_legacy_office,
@@ -145,6 +145,7 @@ class TaskEngine:
             file_path = task.input_file_path or ""
             file_size = task.input_file_size or 0
             high_precision = bool(task.high_precision)
+            force_ocr = bool(task.force_ocr)
             engine = task.engine or "vl16"
 
             if not os.path.exists(file_path):
@@ -180,11 +181,13 @@ class TaskEngine:
                         return
 
             # 非图片型 PDF 且只要求 DOCX：直接 exactdoc 直转，跳过 OCR 引擎
+            # 强制 OCR 时禁止该前置直转，交给所选引擎生成结果
             _settings = get_settings()
-            if (
-                is_pdf_file(filename)
-                and set(output_formats) == {"docx"}
-                and _settings.pdf_docx_direct_enabled
+            if should_use_pdf_docx_direct(
+                is_pdf=is_pdf_file(filename),
+                output_formats=output_formats,
+                direct_enabled=_settings.pdf_docx_direct_enabled,
+                force_ocr=force_ocr,
             ):
                 async with sem:
                     if await self._process_pdf_docx(
@@ -479,6 +482,7 @@ class TaskEngine:
                                 _settings.pdf_docx_direct_enabled
                                 and is_pdf_file(filename)
                             ),
+                            force_ocr=force_ocr,
                             refine_rounds=_settings.pdf_docx_refine_rounds,
                             max_pages=_settings.pdf_docx_max_pages,
                             timeout_seconds=_settings.pdf_docx_timeout,
@@ -777,10 +781,13 @@ class TaskEngine:
                     json.dump(ocr_result["ocr_raw"], f, ensure_ascii=False, indent=2)
 
             # 多格式输出（txt/json/docx），复用 ExportService
+            t = None
+            force_ocr = False
             try:
                 async with async_session() as s:
                     t = (await s.execute(select(Task).where(Task.id == task_id))).scalar_one_or_none()
                     save_formats = json.loads(t.output_formats or '["markdown"]') if t else ["markdown"]
+                    force_ocr = bool(t.force_ocr) if t else False
             except Exception:
                 save_formats = ["markdown"]
 
@@ -803,6 +810,7 @@ class TaskEngine:
                         _settings.pdf_docx_direct_enabled
                         and is_pdf_file(filename)
                     ),
+                    force_ocr=force_ocr,
                     refine_rounds=_settings.pdf_docx_refine_rounds,
                     max_pages=_settings.pdf_docx_max_pages,
                     timeout_seconds=_settings.pdf_docx_timeout,

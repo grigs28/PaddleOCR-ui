@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
+import { appendTaskOptions } from '../utils/taskForm'
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024 // 1GB
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'jpg', 'jpeg', 'png', 'bmp', 'tiff', 'tif', 'webp', 'doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ods', 'csv', 'ppt', 'pptx', 'odp', 'txt', 'html', 'htm', 'dwg', 'dxf'])
@@ -20,6 +21,7 @@ export const useUploadStore = defineStore('upload', {
     singlePagePdf: true,  // DWG 默认单页 PDF
     highPrecision: true,  // 高精度模式（CAD 图纸/密集小字表格），maxPixels 提升至 ~10MP
     engine: 'mineru',  // OCR 引擎：mineru(MinerU 默认) / vl16(PaddleOCR-VL-1.8，兼容别名 vl18) / ppocrv6(PP-OCRv6)
+    forceOcr: false,   // 强制 OCR：跳过本项目 exactdoc 原生文本直转
   }),
   getters: {
     pendingFiles: (state) => state.files.filter(f => f.status === 'pending'),
@@ -102,10 +104,13 @@ export const useUploadStore = defineStore('upload', {
           const formData = new FormData()
           formData.append('file', file.raw)
           formData.append('task_type', 'ocr')
-          formData.append('output_formats', JSON.stringify(this.outputFormats))
-          formData.append('merge_pdf', this.mergePdf ? 'true' : 'false')
-          formData.append('high_precision', this.highPrecision ? 'true' : 'false')
-          formData.append('engine', this.engine)
+          appendTaskOptions(formData, {
+            outputFormats: this.outputFormats,
+            mergePdf: this.mergePdf,
+            highPrecision: this.highPrecision,
+            engine: this.engine,
+            forceOcr: this.forceOcr,
+          })
           const { data } = await axios.post('/api/v1/tasks', formData)
           file.taskId = data.task_id
           file.status = 'done'

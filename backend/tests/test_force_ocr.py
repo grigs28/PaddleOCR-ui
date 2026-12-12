@@ -7,12 +7,15 @@
    DOCX；默认 ``force_ocr=False`` 保持旧的 exactdoc 优先行为。
 """
 
+import inspect
 import itertools
 import os
 import tempfile
 import unittest
 from unittest import mock
 
+from backend.api.ocr_router import create_task
+from backend.models.task import Task
 from backend.services import pdf_docx
 from backend.services.export_service import ExportService
 
@@ -127,6 +130,20 @@ class GenerateDocxForceOcrTest(unittest.IsolatedAsyncioTestCase):
                 try_exactdoc.assert_awaited_once()
                 md_to_docx.assert_not_called()
                 self.assertEqual(result, "exactdoc")
+
+
+class ForceOcrTaskPersistenceTest(unittest.TestCase):
+    """任务模型和提交表单必须持久化 force_ocr，默认关闭。"""
+
+    def test_task_model_force_ocr_defaults_to_zero(self):
+        column = Task.__table__.columns.force_ocr
+        self.assertEqual(column.default.arg, 0)
+
+    def test_create_task_form_force_ocr_defaults_to_false_string(self):
+        params = inspect.signature(create_task).parameters
+        self.assertIn("force_ocr", params)
+        # FastAPI 的 Form(...) 参数对象把实际默认值放在 .default 上
+        self.assertEqual(params["force_ocr"].default.default, "false")
 
 
 if __name__ == "__main__":

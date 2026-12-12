@@ -30,3 +30,4 @@ class Task(Base):
     merge_pdf: Mapped[int] = mapped_column(SmallInteger, default=0)  # DWG→PDF 多页合并
     high_precision: Mapped[int] = mapped_column(SmallInteger, default=1)  # 1=高精度(10MP) 0=标准(1.6MP)
     engine: Mapped[str] = mapped_column(String(20), default="mineru")  # mineru/vl16/ppocrv6
+    force_ocr: Mapped[int] = mapped_column(SmallInteger, default=0)  # 1=强制 OCR（跳过本项目 exactdoc 直转）

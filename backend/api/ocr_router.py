@@ -86,6 +86,7 @@ async def create_task(
     merge_pdf: str = Form('false'),
     high_precision: str = Form('true'),
     engine: str = Form('mineru'),
+    force_ocr: str = Form('false'),
 ):
     """提交 OCR 任务"""
     user_id, priority = await _get_user_id_and_priority(request)
@@ -146,6 +147,7 @@ async def create_task(
             merge_pdf=1 if merge_pdf.lower() == 'true' else 0,
             high_precision=1 if high_precision.lower() == 'true' else 0,
             engine=engine if engine in ('mineru', 'vl16', 'vl18', 'ppocrv6') else 'mineru',
+            force_ocr=1 if force_ocr.lower() == 'true' else 0,
         )
         session.add(task)
         await session.commit()

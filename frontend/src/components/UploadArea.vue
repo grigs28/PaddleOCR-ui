@@ -52,6 +52,15 @@
           <el-switch v-model="uploadStore.highPrecision" size="small" />
         </div>
       </el-tooltip>
+      <!-- 强制 OCR：绕过本项目 exactdoc 直转，DOCX 改由引擎结果生成 -->
+      <el-tooltip
+        content="跳过 PDF 原生文本直转，使用所选识别引擎生成结果；耗时可能增加，DOCX 不再由 exactdoc 保留原版式。"
+        placement="top">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span style="font-size: 12px; color: #909399;">强制 OCR</span>
+          <el-switch v-model="uploadStore.forceOcr" size="small" />
+        </div>
+      </el-tooltip>
       <!-- 引擎选择（最右） -->
       <div style="display: flex; align-items: center; gap: 6px;">
         <span style="font-size: 12px; color: #909399;">引擎</span>
