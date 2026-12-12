@@ -171,12 +171,13 @@ def should_use_pdf_docx_direct(
 ) -> bool:
     """判断前置 PDF→DOCX 是否走 exactdoc 直转。
 
-    只有“PDF、恰好只请求 DOCX、直转已开启、未强制 OCR”四条同时成立时
+    只有“PDF、仅请求 DOCX、直转已开启、未强制 OCR”四条同时成立时
     才允许直转；其余情况交给 OCR 引擎生成 Markdown 再导出 DOCX。
+    格式判定沿用旧实现的 set 语义，重复的 ``docx`` 不影响结果。
     """
     return (
         is_pdf
-        and list(output_formats) == ["docx"]
+        and set(output_formats) == {"docx"}
         and direct_enabled
         and not force_ocr
     )

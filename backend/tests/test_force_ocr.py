@@ -2,7 +2,8 @@
 
 覆盖两件事：
 1. ``should_use_pdf_docx_direct`` 的真值表——只有“PDF + 仅 DOCX + 直转已开启
-   + 未强制 OCR”四条同时满足时才允许走 exactdoc 直转。
+   + 未强制 OCR”四条同时满足时才允许走 exactdoc 直转。格式判定沿用旧实现
+   的 set 语义，``["docx", "docx"]`` 仍视为“仅 DOCX”。
 2. ``generate_docx(force_ocr=True)`` 必须跳过 exactdoc，直接回退 Markdown →
    DOCX；默认 ``force_ocr=False`` 保持旧的 exactdoc 优先行为。
 """
@@ -26,13 +27,13 @@ class ShouldUsePdfDocxDirectTest(unittest.TestCase):
     def test_truth_table(self):
         for is_pdf, formats, enabled, force_ocr in itertools.product(
             (True, False),
-            (["docx"], ["markdown"], ["docx", "markdown"], []),
+            (["docx"], ["docx", "docx"], ["markdown"], ["docx", "markdown"], []),
             (True, False),
             (True, False),
         ):
             expected = (
                 is_pdf is True
-                and list(formats) == ["docx"]
+                and set(formats) == {"docx"}
                 and enabled is True
                 and force_ocr is False
             )
@@ -52,14 +53,13 @@ class ShouldUsePdfDocxDirectTest(unittest.TestCase):
                     expected,
                 )
 
-    def test_only_docx_format_required(self):
-        """必须恰好只请求 DOCX，其他格式组合（含空列表）都不走直转。"""
+    def test_mixed_and_empty_formats_are_rejected(self):
+        """只有 DOCX 的格式集合才走直转；其他组合（含空列表）都不走。"""
         for formats in (
             [],
             ["markdown"],
             ["docx", "markdown"],
             ["markdown", "docx"],
-            ["docx", "docx"],
         ):
             with self.subTest(output_formats=formats):
                 self.assertFalse(
@@ -70,6 +70,17 @@ class ShouldUsePdfDocxDirectTest(unittest.TestCase):
                         force_ocr=False,
                     )
                 )
+
+    def test_duplicate_docx_keeps_legacy_direct_behavior(self):
+        """旧实现用 set 判重，``["docx", "docx"]`` 必须继续走直转。"""
+        self.assertTrue(
+            pdf_docx.should_use_pdf_docx_direct(
+                is_pdf=True,
+                output_formats=["docx", "docx"],
+                direct_enabled=True,
+                force_ocr=False,
+            )
+        )
 
 
 class GenerateDocxForceOcrTest(unittest.IsolatedAsyncioTestCase):
