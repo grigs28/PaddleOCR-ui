@@ -57,17 +57,21 @@
   - 新增 `takeover_pending`（探针失败/`takeover.ok` 缺失/owner 未验证）：阻断 ensure/touch/release，watchdog 不得执行破坏性动作；owner 验证后的对账失败仍为 `startup_incomplete`，可按 backoff 重试。
   - `/status` 增加脱敏 `owner_verified` 布尔，仅 `_check_takeover()` 真实成功才为 true，重启/失配为 false；watchdog stop 前重新读取 `/status` 并要求 `owner_verified=true`，不能只靠环境变量。
   - watchdog 默认失败阈值改为 13 × 5 秒 = 65 秒（> startup 退避上限 60 秒），保留连续恢复、recovery lock 与 DRY_RUN 只记录；补 takeover_pending/owner_verified=false/owner_verified=true startup_incomplete/连续恢复测试。
+- Fix Round 5（startup 状态文件不可读期间禁止写盘）：
+  - `takeover_pending` 因 `StateStore.read_failed=True` 进入时，`_persist_state()` 在 startup 完成/内存 lease 接管前直接返回，不调用 `StateStore.save`、不改变原文件任何字节；成功 `load()` 后清除标记。
+  - 修复“迟到的 `touch(end)` 用无 lease 空状态原子覆盖损坏文件、下一轮误判 unleased 并 stop 引擎”的 HIGH 残留；正常 pending lease 持久化与 explicit lost 清理不受影响。
+  - 新增 `test_late_touch_end_does_not_overwrite_unreadable_state_file`：损坏状态→takeover_pending→迟到 end（save 未被调用、原字节不变）→修复文件→重读续租成功 ready、不 stop。
 
 ### 测试（本地绿）
 
-- `python -m unittest discover -s controller/tests -t .`：**342/342**（基线 280 + 新增 62），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、stored lease 暂时续租失败 pending（不 stop）与 explicit lost 受控清理、startup pending 期间探针失败/`touch(end)`/owner 字段失配均保留磁盘租约、next retry 续租恢复、takeover_pending 阻断 ensure/touch/release 且不 stop、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与 owner_verified 复位/恢复、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、startup_pending/owner_verified health/status、watchdog takeover_pending/owner_verified=false 不停容器、owner_verified=true startup_incomplete 超阈值停容器、连续恢复与 recovery lock、DRY_RUN fail-safe、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段。
+- `python -m unittest discover -s controller/tests -t .`：**345/345**（基线 280 + 新增 65），覆盖严格 5 秒边界（4.999/5.0）、ready hold、warmup_until 重算、VL 活跃/v6 回收与反向、stop/ensure 竞争、stale loaded、stop 后 touch 409、GPU busy release 重试与新请求竞争、ensure 等待 stopping 后重新 acquire、引擎启动/停止故障隔离与退避、startup GPU/探针/`docker.ps`/stop 瞬时失败重试、stored lease 暂时续租失败 pending（不 stop）与 explicit lost 受控清理、startup pending 期间探针失败/`touch(end)`/owner 字段失配均保留磁盘租约、状态文件不可读期间迟到 `touch(end)` 不写盘且原字节不变、next retry 续租恢复、takeover_pending 阻断 ensure/touch/release 且不 stop、adopted stored-lease `docker.ps` 失败退避恢复、lease_lost 受控恢复、owner_mismatch 恢复与 owner_verified 复位/恢复、release 停止前/中途 owner 失配不 stop/release、recovery_until、drain 阶段 ensure 快速拒绝与取消计数、stop retry 与 ensure 并发、load 未完成 force release、startup_pending/owner_verified health/status、watchdog takeover_pending/owner_verified=false 不停容器、owner_verified=true startup_incomplete 超阈值停容器、连续恢复与 recovery lock、DRY_RUN fail-safe、shutdown/aclose 取消派生任务、health 脱敏与 `/status` 详细字段。
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 
 ### 独立审查结论
 
 - 初次审查发现 4 Critical/3 Important；Fix Round 1 后仅剩 adopted startup 分支问题，Fix Round 2 scoped 复审为 **SPEC ✅ / QUALITY Approved**，无未决 Critical/Important。
-- 实现提交：`e4d2de1`；审查修正：`f836ecf`、`0c8123a`。发布控制器复验：控制器 324/324、前端 106/106、后端 44/44、构建成功。
+- 实现提交：`e4d2de1`；审查修正：`f836ecf`、`0c8123a`、`0438a98`、`d27b7d0`。发布控制器复验：控制器 345/345、前端 106/106、后端 44/44、构建成功；Fix Round 5 后的提交只需在本地复验，未 push/未部署。
 - 既有 Minor（tick/timer 重建、stop retry 清理、配置初始值、dead code、warmup 清理、health 刷新/文档等）记录给最终全分支审查，不作为本任务隐藏项。
 
 ### 部署（71 DRY_RUN）

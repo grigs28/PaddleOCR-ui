@@ -347,6 +347,11 @@ class ControllerService:
         # 覆盖会把它抹掉，下一轮误判为 unleased 并停掉运行中的引擎。
         self._startup_stored: dict | None = None
         self._startup_pending_lease: LeaseInfo | None = None
+        # 状态文件原始字节真实不可读（不是“字段被丢弃”）。此时磁盘 lease
+        # 内容未知，startup 完成/内存 lease 接管前禁止任何 _persist_state()
+        # 原子覆盖写，否则会把“未知”改写成“无租约”，下一轮误停引擎。
+        # 每次成功 load() 都会清除该标记。
+        self._startup_store_unreadable = False
         # 只有 _check_takeover() 真实成功（探针 + owner 三字段 + takeover.ok）
         # 才可为 True；重启/owner 失配必须为 False，watchdog 只信此标志。
         self._owner_verified = False
@@ -2132,11 +2137,14 @@ class ControllerService:
                     # 读取失败不等于“没有 stored lease”：不得继续 unleased
                     # 清理，也不得用空内存状态原子覆盖原文件。owner 未验证，
                     # 保持 takeover_pending 并退避重试，watchdog 不动作。
+                    self._startup_store_unreadable = True
                     self._owner_verified = False
                     self._state = "takeover_pending"
                     self._last_error = "state_store_error"
                     self._schedule_startup_retry()
                     raise TakeoverPendingError("状态文件不可读，启动对账重试")
+                # 成功读取（即使丢弃了非法字段）即解除“禁止写盘”保护。
+                self._startup_store_unreadable = False
                 self._startup_stored = loaded
                 if self._state_store.last_error:
                     self._last_error = self._state_store.last_error
@@ -2409,6 +2417,15 @@ class ControllerService:
 
     def _persist_state(self) -> None:
         if self._state_store is None:
+            return
+        if (
+            self._startup_store_unreadable
+            and not self._startup_done
+            and self._lease is None
+        ):
+            # 原文件不可读且尚无可靠 lease 真相：任何 save 都会把“未知”
+            # 原子覆盖成“无租约”，导致修复后重读误走 unleased 清理。
+            # 直接返回，不调用 StateStore.save，不改变原文件任何字节。
             return
         payload = {
             "state": self._state,

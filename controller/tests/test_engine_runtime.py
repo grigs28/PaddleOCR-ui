@@ -1071,6 +1071,70 @@ class StoredLeaseRenewFailureTest(EngineRuntimeTestBase):
         self.assertEqual(snapshot["lease"]["lease_id"], "lease-stored")
         self.assertEqual(self.engines.stop_calls, [])
 
+    async def test_late_touch_end_does_not_overwrite_unreadable_state_file(self):
+        store = StateStore(self.tmp_path / "state.json")
+        broken = b'{"lease_id": "lease-stored", '
+        store.path.write_bytes(broken)
+        self.agent.states = {"vl-a": "running", "vl-b": "running"}
+        self.lease.renew_queue = [
+            LeaseInfo(
+                lease_id="lease-stored",
+                epoch=7,
+                server_id="srv-71",
+                gpus=[0],
+                workers=1,
+                expires_at=self.clock.timestamp() + 3600,
+            )
+        ]
+        saved: list[dict] = []
+        original_save = store.save
+
+        def counting_save(mapping):
+            saved.append(dict(mapping))
+            return original_save(mapping)
+
+        store.save = counting_save  # type: ignore[method-assign]
+        service = self.make_service(state_store=store)
+
+        with self.assertRaises(TakeoverPendingError):
+            await service.startup_reconcile()
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "takeover_pending")
+        self.assertFalse(snapshot["owner_verified"])
+        self.assertEqual(store.path.read_bytes(), broken)
+        self.assertEqual(saved, [])
+
+        # 重启前请求的迟到 end 在 takeover_pending 下幂等放行；原文件仍
+        # 不可读，_persist_state 必须直接返回，绝不调用 save 覆盖字节。
+        result = service.touch("vl", "late-request", "end")
+        self.assertEqual(result["state"], "takeover_pending")
+        self.assertEqual(store.path.read_bytes(), broken)
+        self.assertEqual(saved, [])
+        self.assertEqual(self.engines.stop_calls, [])
+
+        # 修复状态文件后重读、续租成功并接管，不按 unleased stop 引擎。
+        original_save(
+            {
+                "lease_id": "lease-stored",
+                "epoch": 7,
+                "expires_at": self.clock.timestamp() + 1800,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+        self.clock.advance(2.0)
+        await service.tick(self.clock.now)
+        snapshot = service.snapshot()
+        self.assertTrue(service._startup_done)
+        self.assertTrue(snapshot["owner_verified"])
+        self.assertEqual(snapshot["state"], "ready")
+        self.assertEqual(snapshot["lease"]["lease_id"], "lease-stored")
+        self.assertEqual(self.lease.renew_calls[-1].lease_id, "lease-stored")
+        self.assertEqual(self.engines.stop_calls, [])
+
     async def test_takeover_pending_blocks_ensure_touch_and_release(self):
         async def probe():
             raise RuntimeError("5562 probe down")
