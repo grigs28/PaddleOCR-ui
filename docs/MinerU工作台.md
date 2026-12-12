@@ -60,3 +60,16 @@
 3. 任务完成后：中栏出现 PDF，右栏 Markdown/JSON；
 4. 滚动中栏，右栏跟随翻页；点击右栏块，PDF 出现高亮框；
 5. 切换 JSON Tab，重复第 4 步。
+
+## 构建与部署（08）
+
+```bash
+cd frontend && npm ci && npm run build
+docker build --secret id=tproxy_ca,src=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+  -t paddleocr-ui:latest -f docker/Dockerfile .
+cd docker && docker compose up -d
+```
+
+- 构建前 `.fonts/` 必须存在（可从旧镜像提取：`/usr/share/fonts/truetype/custom`）；
+- 部署前备份镜像：`docker tag paddleocr-ui:latest paddleocr-ui:pre-mineru-ws-YYYYMMDD`；
+- 回滚：把备份镜像重新 tag 为 `latest`，再 `docker compose up -d`。
