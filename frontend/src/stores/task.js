@@ -467,9 +467,10 @@ export const useTaskStore = defineStore('task', {
       const hasResult = this.selectedResult || this.selectedResultJson || this.selectedPpocrData
       if (!hasResult) pending.push(this.reloadSelectedResult())
       await Promise.allSettled(pending)
-      // 恢复期间用户可能已选择其他任务：选择代次/任务变化时，
-      // 不得解除暂停或对旧任务 ensure，否则会清掉新任务的轮询
-      if (this.selectedTaskId !== taskId || this._selectionSeq !== requestId) return
+      // 恢复期间用户可能已切换到其他任务：任务变化时不得解除暂停或对旧任务
+      // ensure；同一任务的 preserveView 刷新只递增 _selectionSeq，仍应解除
+      // 暂停并按最新 selectedTask 恢复预览。
+      if (this.selectedTaskId !== taskId) return
       // 恢复状态所有权：解除卸载暂停，再按刷新后的 completed 状态 ensure/继续轮询
       this._officePollPaused = false
       this._maybeEnsureOffice(taskId)

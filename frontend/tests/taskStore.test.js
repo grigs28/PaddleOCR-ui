@@ -1143,3 +1143,73 @@ test('恢复 A 期间选择 B：A 恢复结束不得新增 A ensure 或清 B 轮
   assert.equal(store.officePreview.status, 'ready')
   assert.equal(store._officePollTimer, null)
 })
+
+test('卸载 processing→restore 挂起→同任务 preserveView 刷新：paused 解除且只 ensure 一次', async (t) => {
+  const store = freshStore()
+  const timers = mockOfficeTimers(t)
+  let resolveRestoreMetaA = null
+  let metaACalls = 0
+  mockGetByUrl(t, async (parsed, config, url) => {
+    if (url === '/api/v1/tasks') {
+      return {
+        data: {
+          tasks: [{
+            id: 'A', input_filename: 'report.docx', status: 'completed', engine: 'vl16',
+          }],
+        },
+      }
+    }
+    if (/\/preview\/status$/.test(url)) return { data: { status: 'ready' } }
+    if (parsed.kind === 'meta' && parsed.id === 'A') {
+      metaACalls += 1
+      if (metaACalls === 1) {
+        // restore 发起的元数据请求挂起
+        return new Promise((resolve) => { resolveRestoreMetaA = resolve })
+      }
+      return metaResponseFor('A', { input_filename: 'report.docx', status: 'completed' })
+    }
+    if (parsed.kind === 'result') return resultResponseFor('A')
+    return metaResponseFor(parsed.id, { status: 'completed' })
+  })
+  const posts = mockOfficePost(t, async () => ({ data: { status: 'running' } }))
+
+  // 卸载时的选中态：processing，阅读状态已有
+  store.selectedTaskId = 'A'
+  store.selectedTask = {
+    id: 'A', input_filename: 'report.docx', status: 'processing', engine: 'vl16',
+  }
+  store.selectedPreview = { url: '/api/v1/files/A/preview', type: 'office' }
+  store.officePreview = { taskId: 'A', status: 'idle', error: 'task_not_completed' }
+  store.selectedResult = 'result-A'
+  store.currentPage = 4
+  store.activeBlockKey = '4:0:0'
+  store.stopOfficePolling()  // 模拟工作区卸载
+
+  const restoring = store.restoreFromApi()
+  await flushMicro()
+  assert.ok(resolveRestoreMetaA, 'restore 的元数据应挂起')
+
+  // 同任务 preserveView 刷新（模拟任务完成推送）；暂停期间不得 ensure
+  await store.selectTask('A', { preserveView: true })
+  await flushMicro()
+  assert.equal(store.selectedTask.status, 'completed')
+  assert.equal(posts.length, 0, '暂停期间不得 ensure')
+
+  // restore 的旧元数据请求迟到返回
+  resolveRestoreMetaA(metaResponseFor('A', {
+    input_filename: 'report.docx', status: 'completed',
+  }))
+  await restoring
+  await flushMicro()
+
+  assert.equal(store._officePollPaused, false, '同任务 preserveView 后必须解除暂停')
+  assert.equal(posts.length, 1, '恢复只允许一次 ensure')
+  assert.equal(store.officePreview.status, 'running')
+  assert.equal(store.currentPage, 4, 'restore/preserveView 不得重置页码')
+  assert.equal(store.activeBlockKey, '4:0:0')
+
+  timers.shift()()
+  await flushMicro()
+  assert.equal(store.officePreview.status, 'ready')
+  assert.equal(store._officePollTimer, null)
+})
