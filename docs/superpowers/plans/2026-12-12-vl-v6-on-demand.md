@@ -4,7 +4,7 @@
 
 **Goal:** 我方控制器统一持有域租约并按请求管理 VL/v6，引擎空闲最多 5 秒回收，v6 重启不常驻，UI 提供全局启用开关。
 
-**Architecture:** 保留 Aster 中心租约服务和 5562 ensure/touch 契约。控制器把现有域级 stop_all 拆成引擎级回收与最后的域级 release；UI/后端只控制新 v6 任务是否允许，不直接控制模型。
+**Architecture:** 保留 Aster 中心租约服务和 5562 ensure/touch。每引擎独立运行时与域租约分层，引擎故障不拖垮另一引擎；UI/后端只控制新 v6 任务是否允许。
 
 **Tech Stack:** Python asyncio、httpx、FastAPI、Pydantic Settings、Docker Agent、Vue 3、Pinia、Element Plus、unittest、Node test。
 
@@ -13,48 +13,56 @@
 
 ## Global Constraints
 
-- VL/v6 均由我方控制器管理，不采用 v6-only；不修改 Aster/MinerU 代码或配置。
+- VL/v6 均由我方管理，不采用 v6-only；不修改 Aster/MinerU 代码或配置。
 - Aster 中心租约服务保留；5562 不再持有/管理域租约，只转发和通知活动。
-- 等待 ensure + inflight 任一非零均不回收对应引擎；回收启动不晚于空闲 5 秒。
-- v6 无 sleep API，空闲走 stop；GPU 未达标绝不 release。
+- 每引擎等待 ensure + inflight 任一非零均不回收；回收启动不晚于空闲 5 秒，ensure/touch 间 ready hold 30 秒。
+- v6 无 sleep API，空闲走 stop；GPU 未达标绝不 release；引擎故障不写域级 error。
 - 启用开关默认关闭，只影响新任务，不中断在途，不代表常驻。
-- 每任务审查、测试、push、部署/验证和 docs；真实接管必须满足 §19 owner/健康/活跃任务/回滚前置条件。
+- 已核对 08 生产两个引擎地址均为 71:5562，不修改该地址。
+- 每任务审查、测试、push、部署/验证和 docs；真实接管必须满足两阶段 owner/健康/活跃任务/回滚条件。
 
 ## Review Focus
 
-- stop 与新 ensure 竞争：不能返回 ready 后立刻被旧 stop 停掉；Task 1 测试。
-- VL 活跃/v6 空闲与反向：只回收空闲引擎，域租约保持；Task 1 测试。
-- GPU busy/停止失败：保留租约并持续重试，不能卡死或强制放卡；Task 1 测试。
-- 普通用户/直接 API 绕过勾选：不能创建新 v6 任务；Task 2 测试。
-- 生产双管理：5562 未退出旧租约/容器管理前不得真实接管；Task 3 验证。
+- stop/ensure 竞争与 stale loaded：不能假 ready 或返回后被旧 stop 停掉；Task 1 测试。
+- 引擎故障隔离：v6 回收失败不得让 watchdog 停 VL；Task 1 测试。
+- ready hold、恢复宽限与严格 5 秒：ensure 后未 touch、重启长请求不能被提前回收；Task 1 测试。
+- 两个任务创建路由和 v6 冷启动：禁用不能静默降级，503/504 必须重试；Task 2 测试。
+- switch.sh 与 owner 探针循环依赖：必须两阶段，不得按旧顺序切换；Task 3 验证。
 
-### Task 1：引擎级 5 秒回收与域租约分层（1.5.9 / controller 0.2.0）
+### Task 1：引擎级 5 秒回收、故障隔离与域租约分层（1.5.9 / controller 0.2.0）
 
-**Files:** `controller/service.py`、`controller/activity.py`、`controller/engines.py`、相关 tests、`CHANGELOG.md`、`NOTICE`、验证文档。
+**Files:** `controller/service.py`、`controller/activity.py`、`controller/engines.py`、`controller/api.py`、`controller/__main__.py`、`controller/__init__.py`、`deploy/paddleocr-controller-watchdog.py`、相关 tests、`CHANGELOG.md`、`NOTICE`、验证文档。
 
-- [ ] 先写失败测试：严格 5 秒、VL 活跃/v6 stop、反向、stop/ensure 竞争、GPU busy 重试、启动失败恢复。
-- [ ] 实现每引擎 deadline 与串行 stop/start；保留共享 acquire、renew、activity 和 watchdog 契约。
-- [ ] 实现全引擎回收后的 GPU/release 分层，GPU/停止失败持续重试且不强制放卡。
-- [ ] 完整控制器/后端/前端测试与独立审查；提交 push。
-- [ ] 部署 71 DRY_RUN 并验证真实 Agent 只读、容器/GPU 不变；更新验证文档并 push。
+**Interfaces:** 每引擎 `EngineRuntime{state,loaded,waiters,inflight,last_activity,idle_deadline,stop_pending,last_error,lock,generation,stop_task,idle_timer,ready_hold_until}`。
 
-### Task 2：PP-OCRv6 全局启用勾选（1.5.10）
+- [ ] 先写失败测试：严格 5 秒、ready hold、VL 活跃/v6 stop、反向、stop/ensure 竞争、stale loaded、引擎故障隔离、GPU busy 重试、启动失败/lease lost/探针恢复、recovery_until。
+- [ ] 实现每引擎 lock/generation/timer/stop_task 和串行 stop/start；shutdown/release 取消并等待所有派生任务。
+- [ ] 实现全引擎回收后的 GPU/release 分层与 release_retry_at；失败保留租约、loaded=false/degraded，不触发全域 stop。
+- [ ] 实现 lease_lost 受控重获取、takeover 探针 backoff 和 owner 周期复核；health 按引擎脱敏，详细 lease 仅在鉴权 status。
+- [ ] 更新旧域级测试/规格替代说明，完整控制器/后端/前端测试与独立审查；提交 push。
+- [ ] 部署 71 DRY_RUN，验证真实 Agent 只读、health 脱敏、watchdog、容器/GPU 不变；更新验证文档并 push。
 
-**Files:** `backend/config.py`、`backend/api/admin_settings_router.py`、`backend/api/ocr_router.py`、capabilities 路由、`frontend/src/components/UploadArea.vue`、用户/上传 stores、测试与 docs。
+### Task 2：PP-OCRv6 全局启用勾选与冷启动重试（1.5.10）
 
-- [ ] 先写失败测试：默认 false、管理员写入、普通用户只读、直接 API 拒绝、在途/历史不受影响。
-- [ ] 实现设置和 capabilities；关闭时后端拒绝新 v6 任务。
-- [ ] 在引擎选择前加勾选；管理员可改全局配置，普通用户只读；开启不触发 ensure/load。
-- [ ] 完整测试、浏览器回归、独立审查、push、部署 08 healthy、记录回滚。
+**Files:** `backend/config.py`、`backend/api/admin_settings_router.py`、`backend/api/ocr_router.py`、`backend/api/convert_router.py`、`backend/services/ocr_client.py`、`backend/main.py`、capabilities 路由、`.env.example`、`frontend/src/components/UploadArea.vue`、`frontend/src/views/AdminPanel.vue`、用户/上传 stores、测试与 docs。
 
-### Task 3：VL/v6 真实接管与 v6 自启关闭（1.5.11）
+**Interfaces:** `GET /api/v1/engines/capabilities -> {ppocrv6_enabled:boolean}`；公共 `validate_engine()` 在写上传文件前拒绝禁用引擎。
 
-**Files:** 71 部署配置、验证文档、外部 §十九回写；不改 Aster 文件。
+- [ ] 先写失败测试：默认 false、管理员 bool 写入、普通用户只读、两个提交路由上传前拒绝、非法引擎不降级、历史/在途不受影响、v6 503/504 重试与预算。
+- [ ] 实现设置、capabilities 和公共校验；关闭时后端稳定错误，上传文件不落盘。
+- [ ] 在引擎选择前加勾选；管理员可改全局配置，普通用户只读；关闭复位 mineru，开启不触发 ensure/load；管理后台支持 bool。
+- [ ] v6 复用 503/504 退避重试与总预算，核对 5562 wait_s/启动超时。
+- [ ] 完整测试、浏览器回归、独立审查、push、部署 08 healthy、记录默认 false 与回滚。
 
-- [ ] 确认我方 Task 1/2 已发布，Aster 已提供生产 0.4.x 版本、脱敏 diff、health 和回滚证据。
-- [ ] 活跃任务为 0；确认 5562 旧 acquire/renew/release/start/stop 全部关闭，owner 三字段正确。
-- [ ] 运维创建 takeover.ok，控制器开启真实 VL/v6 接管，旧 v6 RestartPolicy=no；未满足条件不得执行。
-- [ ] 联调 VL/v6 冷/热请求、失败不转发、长请求、单引擎 stop、域租约保持/释放、GPU 达标。
-- [ ] 验证 v6 不自启配置，不以重启整台生产服务器作为验收；记录回滚与实际证据，push docs。
+### Task 3：两阶段真实接管、端口收口与 v6 自启关闭（1.5.11）
 
-**阻塞说明：** Task 3 依赖 Aster 按 §十九完成生产切换；在其未提供证据前，只能做 DRY_RUN/临时实例失败路径联调，不能宣称真实按需加载已上线。
+**Files:** 71 控制器 env/systemd/takeover.ok、v6 容器配置、验证文档、外部 §十九回写；核对但不改 08 引擎地址，不改 Aster 文件。
+
+- [ ] 确认 Task 1/2 已发布，Aster 提供 prepare/activate 或等价两阶段脚本、脱敏 diff、health 和回滚证据。
+- [ ] prepare：活跃任务为 0，停旧网关并部署 0.4.x；控制器保持 DRY_RUN，业务 fail-closed，owner 三字段正确。
+- [ ] activate：创建 takeover.ok，控制器改真实配置并重启，验证 write_operations_available；旧 v6 RestartPolicy=no。
+- [ ] 将 5561/7862/8118 收口到本机；v6 重建保留模型缓存并验证 health，禁止直连绕过 ensure。
+- [ ] 联调 VL/v6 冷/热请求、失败不转发、长请求、单引擎 stop、租约保持/释放、GPU 达标。
+- [ ] 不以重启整台服务器作为验收；记录回滚（先控制器 DRY_RUN/移除 ok，再 Aster 0.3.2）与实际证据，push docs。
+
+**阻塞说明：** Task 3 依赖 Aster 两阶段生产切换；未提供证据前只能 DRY_RUN/临时实例失败路径联调，不能宣称真实按需加载已上线。

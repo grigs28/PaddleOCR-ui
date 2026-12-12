@@ -20,6 +20,13 @@
 - 门禁实测：缺失 takeover.ok 时 `switch.sh exit=1`；还检查 token、控制器 dry_run=false/takeover=true/write_operations_available=true 和切换后 owner 三字段，失败自动回滚。
 - 外部 §19.7 与三引擎方案 §二十已记录包内容和脱敏 diff。只有我方引擎级回收与 DRY_RUN 验收完成并确定维护窗口后才执行 switch。
 
+## 实施前审查修订
+
+- 独立设计审查指出引擎故障会拖垮另一引擎、lease_lost 无恢复、stop/ensure 陈旧 loaded、tick 不满足 5 秒、探针瞬时失败永久锁死、两个任务创建路由与 v6 重试缺口等；已全部改写进设计和计划，未开始实现。
+- 每引擎必须有 lock/generation/timer/stop_task，故障只影响本引擎；ensure/touch 间 ready hold 30 秒，恢复活动从 recovery_until 起算。
+- 08 生产两个引擎 URL 已实测均为 `http://192.168.0.71:5562`，开发 `.env` 的旧直连不构生产问题，不修改 08 地址。
+- Aster switch.sh 与控制器 owner 探针存在循环依赖，外部 §19.8 已要求 prepare/activate 两阶段；未提供前不得执行现有单阶段切换。
+
 ## Task 1：引擎级 5 秒回收与域租约分层（1.5.9 / controller 0.2.0）
 
 待实施。不得用域级 stop_all 冒充引擎级回收；必须覆盖 VL 活跃/v6 回收与反向、stop/ensure 竞争和 GPU busy 重试。
