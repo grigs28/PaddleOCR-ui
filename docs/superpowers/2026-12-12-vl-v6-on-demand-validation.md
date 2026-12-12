@@ -58,9 +58,17 @@
 - 后端 `pytest backend/tests`：**44 passed（44 subtests）**。
 - 前端 `node --test tests/*.test.js`：**106/106**；`npm run build` 成功（仅既有 chunk 体积告警）。
 
+### 独立审查结论
+
+- 初次审查发现 4 Critical/3 Important；Fix Round 1 后仅剩 adopted startup 分支问题，Fix Round 2 scoped 复审为 **SPEC ✅ / QUALITY Approved**，无未决 Critical/Important。
+- 实现提交：`e4d2de1`；审查修正：`f836ecf`、`0c8123a`。发布控制器复验：控制器 324/324、前端 106/106、后端 44/44、构建成功。
+- 既有 Minor（tick/timer 重建、stop retry 清理、配置初始值、dead code、warmup 清理、health 刷新/文档等）记录给最终全分支审查，不作为本任务隐藏项。
+
 ### 部署（71 DRY_RUN）
 
-留空：本任务仅完成代码、测试与文档，未部署、未启动真实接管、未修改任何生产配置。
+- 目标：`/opt/paddleocr-controller` 升级 0.2.0，先备份 0.1.0；保持 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`，不创建 takeover.ok，不执行 acquire/start/stop/release。
+- 部署前记录 GPU、VL/v6/MinerU 容器和 5562 状态，部署后逐项比对；root 运行控制器完整测试，验证 health 脱敏、status 详情和 watchdog。
+- 部署结果待完成后填写。
 
 ## Task 2：PP-OCRv6 全局启用勾选（1.5.10）
 
