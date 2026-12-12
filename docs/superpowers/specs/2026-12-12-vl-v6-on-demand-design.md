@@ -23,12 +23,13 @@
 
 ## 引擎级运行时
 
-每引擎使用独立 `EngineRuntime`：`state/loaded/waiters/inflight/last_activity/idle_deadline/stop_pending/last_error/lock/generation/stop_task/idle_timer/ready_hold_until`。
+每引擎使用独立 `EngineRuntime`：`state/loaded/waiters/inflight/last_activity/idle_deadline/stop_pending/last_error/lock/generation/stop_task/idle_timer/ready_hold_until/warmup_until`。
 
 - ensure(target) 先获得/复用域租约，再只加载 target；新 ensure/touch 取消该引擎 idle timer 并递增 generation。
-- 空闲基准为 `max(last_activity,last_waiter_left,load_done,recovery_until)`，deadline=基准+5 秒；使用每引擎 asyncio timer，到期在锁内复核，不能依赖 1 秒 tick。
-- ensure 成功到 touch(start) 之间设置短暂 ready hold（30 秒）；hold 内不得 stop，touch(start) 清除 hold，touch(end) 重新起算。
+- 空闲基准为 `max(last_activity,last_waiter_left,load_done,recovery_until,warmup_until)`，deadline=基准+5 秒；使用每引擎 asyncio timer 和可注入 sleep/clock 的绝对 deadline 循环，到期在锁内复核，不能依赖 1 秒 tick 或裸 call_later。warmup 设置时取消/重算 timer。
+- ensure 成功到 touch(start) 之间设置不超过 **5 秒**的 ready hold；hold 是请求预留，不得形成额外 30 秒占卡。touch(start) 清除 hold，touch(end) 重新起算。
 - 每引擎 `asyncio.Lock + generation` 串行 stop/start。ensure 看到 stop_pending 时等待 stop 完成再 docker.ps+health+start；stop 在锁内二次校验 activity/generation。
+- `touch(start|heartbeat)` 在 loaded=false 或 stop_pending 时返回 409/503，让 5562 重新 ensure，不得在活动已停引擎上静默登记；`touch(end)` 始终幂等 no-op。
 - stop 部分失败不得保留陈旧 loaded=true：置 loaded=false/degraded、保留域租约并退避重试；后续 ensure 必须重新对账，不能返回假 ready。
 - 引擎启动/停止失败只写该引擎 error/degraded，不写域级 error，不阻断另一引擎 ensure/touch，watchdog 不得因此 stop 全部引擎。
 - 重启采用既有活动时每引擎 last_activity 至少取 recovery_until，恢复宽限期内不回收。
@@ -38,8 +39,8 @@
 
 - 域级 error 仅用于 lease_lost、启动对账失败等致命状态；普通 GPU busy 不进入会触发全域停止的 error。
 - lease_lost 后仅当 lease 为空、无 cleanup_pending、受管引擎已停且 GPU 达标时，ensure 可受控重置 idle 并重新 acquire；否则继续 fail-closed。
-- takeover 探针瞬时失败不得设置 startup_done 永久锁死；按 backoff 重试并继续拒绝写操作。
-- 接管期间周期性复核 5562 owner 三字段，发现回退到双管理即 fail-closed。
+- takeover 探针瞬时失败不得设置 startup_done 永久锁死；按 backoff 重试并继续拒绝写操作。startup GPU busy 复用退避重试与告警/runbook，不作为永久人工终态。
+- 接管期间周期性复核 5562 owner 三字段。失配时进入 owner_mismatch：拒绝所有新 ensure/start/容器动作，不 release、不自动 stop（避免与旧网关双管理），保留必要续租和告警，等待运维按回滚流程处理；watchdog 不得将其当普通 error 停全部引擎。
 
 ## 空闲与域租约释放
 
@@ -47,6 +48,7 @@
 - 某引擎 waiters+inflight 为 0 且 ready hold 到期后最多 5 秒启动回收；新活动取消回收。
 - 仅当 VL/v6 waiters/inflight 全为 0、所有 loaded 引擎完成回收、整卡 GPU `used_mb<=1024` 时 release。
 - stop 后给显存释放留稳定窗口；GPU busy 使用 release_retry_at 持续退避重查、保留租约并告警，不强制 release。非受管残留长期超过阈值时进入 runbook，而不是停止 MinerU。
+- release_retry_at 尚未进入 stopping 时，新 ensure/touch 取消重试并复用租约；若域 release 已开始 stopping，新 ensure 等待该操作结束后重新 acquire，touch 返回 503 让网关重 ensure，绝不能把在途引擎停掉。
 
 ## 健康、API 与启用开关
 
@@ -57,14 +59,15 @@
 - 上传区“引擎”前显示勾选：管理员可修改全局配置，普通用户只读；关闭时 v6 选项禁用并复位到 mineru。
 - 公共 `validate_engine()` 在写上传文件之前调用；`ocr_router.py` 与 `convert_router.py` 对禁用 v6 均返回 409/400 稳定错误，不能静默降级 MinerU。
 - v6 客户端复用 VL 的 503/504 退避重试与总预算，覆盖冷启动；核对 5562 wait_s、引擎启动超时和 UI 总预算。
-- 切换只影响新任务，在途完成并正常 touch(end)，历史结果不受影响。发布默认 false 时必须在发布说明中提示管理员按需开启。
+- 切换只影响新任务，在途完成并正常 touch(end)，历史结果不受影响。新安装默认 false；08 已在使用 v6，发布 1.5.10 前先写入 `PPOCRV6_ENABLED=true` 并验证 capabilities，避免无意停机，之后由管理员通过勾选决定是否停用。
 
 ## 网络、自启与两阶段切换
 
 - 旧 v6 RestartPolicy 改为 `no`，manual ensure 仍可 start；不以重启整台生产服务器作为验收。
 - 5561、7862、8118 必须仅本机可达，防止绕过 5562/ensure；v6 容器重建时保留模型缓存并验证 health。
+- 业务 5562 只发 `engine=vl|v6`；`both` 仅限 warmup/运维，必须分别记录两个 waiter、ready hold 与部分失败状态，不得用 both 拉起无关引擎。
 - Aster 当前 switch.sh 先要求控制器真实接管，而控制器启动又需要新 5562 owner 健康，存在循环依赖。采用维护窗口两阶段（由 Aster 提供 prepare/activate 或等价脚本）：
-  1. prepare：活跃任务为 0，停旧网关，部署 0.4.x；控制器仍 DRY_RUN，业务 fail-closed，但 `/health` owner 三字段正确。
+  1. prepare：活跃任务为 0，停旧网关，部署 0.4.x；控制器仍 DRY_RUN，业务 fail-closed，但 `/health` owner 三字段正确。**在此阶段完成 5561/7862/8118 本机收口和 v6 重建**，创建 takeover.ok 前用 `ss -ltn`/防火墙证据确认无直连绕过。
   2. activate：创建 takeover.ok，控制器改真实配置并重启，验证 write_operations_available、VL/v6 冷/热请求和回收，随后开放业务。
 - 回滚反向：控制器先 DRY_RUN/TAKEOVER=0 并重启、移除 takeover.ok，再恢复 Aster 0.3.2 与旧自启策略；不得双管理。
 

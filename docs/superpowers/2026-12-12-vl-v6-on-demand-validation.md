@@ -25,7 +25,7 @@
 - 独立设计审查指出引擎故障会拖垮另一引擎、lease_lost 无恢复、stop/ensure 陈旧 loaded、tick 不满足 5 秒、探针瞬时失败永久锁死、两个任务创建路由与 v6 重试缺口等；已全部改写进设计和计划，未开始实现。
 - 每引擎必须有 lock/generation/timer/stop_task，故障只影响本引擎；ensure/touch 间 ready hold 30 秒，恢复活动从 recovery_until 起算。
 - 08 生产两个引擎 URL 已实测均为 `http://192.168.0.71:5562`，开发 `.env` 的旧直连不构生产问题，不修改 08 地址。
-- Aster switch.sh 与控制器 owner 探针存在循环依赖，外部 §19.8 已要求 prepare/activate 两阶段；未提供前不得执行现有单阶段切换。
+- 复审确认架构可行、无新增 Critical；剩余 8 个实施细节已写死：ready hold≤5 秒、warmup_until、stop 后 touch 拒绝、release retry 与新请求竞争、prepare 端口收口、08 先置 PPOCRV6_ENABLED=true 保持连续、startup GPU busy 重试、owner_mismatch 不 release/不自动 stop。`both` 仅限 warmup/运维，timer 使用可注入 clock。
 
 ## Task 1：引擎级 5 秒回收与域租约分层（1.5.9 / controller 0.2.0）
 
