@@ -76,9 +76,22 @@
 
 ### 部署（71 DRY_RUN）
 
-- 目标：`/opt/paddleocr-controller` 升级 0.2.0，已备份 0.1.0 至 `/opt/paddleocr-controller-backup-0.1.0-20261213`；保持 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`，未创建 takeover.ok，未执行 acquire/start/stop/release。
-- 首轮部署已验证：版本 0.2.0、health 脱敏、status 详情、watchdog active、真实 Agent `docker.ps/gpu.list` 只读、GPU/容器前后一致、root 控制器测试通过；5562 仍为 0.3.2。
-- Round 3-5 安全修正后将再次覆盖部署并复验；生产 env 的 watchdog failure threshold 同步为 13（65 秒），真实接管仍不开启。
+- 目标：`/opt/paddleocr-controller` 升级 0.2.0，已备份 0.1.0 至 `/opt/paddleocr-controller-backup-0.1.0-20261213`，后续安全修正另备份至 `/opt/paddleocr-controller-backup-0.2.0-pre-round5`；保持 `ENABLED=1,DRY_RUN=1,TAKEOVER=0`，未创建 takeover.ok，未执行 acquire/start/stop/release。
+- 首轮部署曾发现包只含 `controller/`、漏掉 `deploy/` 导致旧 watchdog，补齐完整包后重新运行全部测试；该环境问题未伪装成代码通过。
+- 最终验证：版本 0.2.0、health 脱敏、`startup_pending=false`、status 含 `owner_verified=false`（DRY_RUN 未验证，符合预期）、watchdog active 且日志 `controller status OK`。
+- 真实 Agent `docker.ps/gpu.list` 只读正常：VL 两容器 exited、旧 v6 running、MinerU running；GPU used 7046MiB，部署前后 GPU 与容器状态一致，5562 仍为 0.3.2。
+- root 控制器完整测试 **345/345**；watchdog failure threshold 已从旧值 3 同步为 **13（65 秒）**，env 备份位于 `/opt/paddleocr-controller-backup-0.2.0-pre-round5/controller.env`。
+- 71 回滚：恢复上述备份中的源码与 env 后 `systemctl restart paddleocr-controller`；真实接管从未开启。
+
+### 部署（08）
+
+- 目标镜像：`paddleocr-ui:1.5.9`；回滚镜像：`paddleocr-ui:1.5.8`。部署前活跃任务为 0。
+- `GET /api/version` → `1.5.9 / PaddleOCR-VL-1.8-0.9B`；`GET /health` → ok，Docker health 等待至 healthy；新容器后端回归 `44/44`，UI 镜像不包含 `/app/controller`，`/app/static/pdfjs` 存在。
+- 回滚命令：
+
+```bash
+ssh 192.168.0.8 'docker tag paddleocr-ui:1.5.8 paddleocr-ui:latest && cd /opt/webapp/PaddleOCR-ui/docker && docker compose up -d --force-recreate paddleocr-ui'
+```
 
 ## Task 2：PP-OCRv6 全局启用勾选（1.5.10）
 
