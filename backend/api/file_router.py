@@ -179,11 +179,9 @@ async def list_result_assets(file_id: int, request: Request):
     return {"files": sorted(files)}
 
 
-@router.get("/{file_id}/asset")
-async def get_result_asset(file_id: int, request: Request, path: str = Query(...)):
-    """读取结果目录内的单个文件（Markdown/JSON/图片），限制在 result_path 内。"""
-    task = await _load_completed_task(file_id, request)
-    base = os.path.realpath(task.result_path)
+def resolve_result_asset(result_path: str, path: str) -> str:
+    """把相对路径解析到 result_path 内，拒绝穿越与不支持的类型。"""
+    base = os.path.realpath(result_path)
     target = os.path.realpath(os.path.join(base, path))
     if target != base and not target.startswith(base + os.sep):
         raise HTTPException(status_code=403, detail="禁止的路径")
@@ -192,6 +190,15 @@ async def get_result_asset(file_id: int, request: Request, path: str = Query(...
     ext = os.path.splitext(target)[1].lower()
     if ext not in _RESULT_SERVE_EXTS:
         raise HTTPException(status_code=400, detail="不支持的文件类型")
+    return target
+
+
+@router.get("/{file_id}/asset")
+async def get_result_asset(file_id: int, request: Request, path: str = Query(...)):
+    """读取结果目录内的单个文件（Markdown/JSON/图片），限制在 result_path 内。"""
+    task = await _load_completed_task(file_id, request)
+    target = resolve_result_asset(task.result_path, path)
+    ext = os.path.splitext(target)[1].lower()
     if ext == ".json":
         media_type = "application/json"
     elif ext == ".md":
