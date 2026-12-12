@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import httpx
 
@@ -24,6 +25,10 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ACQUIRE_WAIT_S = 600
 # acquire 长轮询的逐请求 timeout 至少为 wait_s + 该网络余量。
 ACQUIRE_TIMEOUT_MARGIN_S = 30.0
+# datetime.fromtimestamp 可安全表示的最大 Unix 秒（9999-12-31 23:59:59 UTC）。
+MAX_EXPIRES_AT = datetime(
+    9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc
+).timestamp()
 
 
 class LeaseError(Exception):
@@ -401,7 +406,11 @@ class LeaseClient:
         # expires_at 必须由中心本次响应明确给出；renew 缺字段不能沿用旧值。
         # 上游真实返回浮点 Unix 秒，接受有限 int/float，拒绝 bool/非有限值。
         expires_at = payload.get("expires_at")
-        if not _is_finite_number(expires_at) or expires_at <= 0:
+        if (
+            not _is_finite_number(expires_at)
+            or expires_at <= 0
+            or expires_at > MAX_EXPIRES_AT
+        ):
             raise LeaseProtocolError(
                 "中心响应缺少有效 expires_at（Unix 秒）",
                 status=response.status_code,

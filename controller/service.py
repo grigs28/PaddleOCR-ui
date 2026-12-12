@@ -33,7 +33,13 @@ from controller.engines import (
     VL_CONTAINERS,
     EngineStartTimeout,
 )
-from controller.lease import LeaseError, LeaseInfo, LeaseProtocolError, LeaseWaitTimeout
+from controller.lease import (
+    MAX_EXPIRES_AT,
+    LeaseError,
+    LeaseInfo,
+    LeaseProtocolError,
+    LeaseWaitTimeout,
+)
 
 DEFAULT_CONTAINERS = {
     "vl": tuple(VL_CONTAINERS),
@@ -229,7 +235,6 @@ class ControllerService:
         self._startup_done = False
         self._startup_task: asyncio.Task | None = None
         self._acquire_task: asyncio.Task | None = None
-        self._acquire_error: Exception | None = None
         self._acquire_backoff_s = renew_backoff_base_s
         self._load_tasks: dict[str, asyncio.Task] = {}
         self._renew_at: datetime | None = None
@@ -379,7 +384,6 @@ class ControllerService:
     def _start_acquire(self) -> None:
         if self._acquire_task is not None and not self._acquire_task.done():
             return
-        self._acquire_error = None
         self._acquire_backoff_s = self._renew_backoff_base_s
         if self._state in ("idle", "ready", "acquiring"):
             self._state = "acquiring"
@@ -397,31 +401,25 @@ class ControllerService:
                 return
             now = self._now()
             if now >= deadline:
-                self._acquire_error = ServiceError(
-                    "租约等待总预算耗尽", code="lease_wait_budget_exhausted"
-                )
                 return
             try:
                 lease = await self._lease_client.acquire(
                     self.settings.lease_wait_chunk_s
                 )
-            except LeaseWaitTimeout as exc:
-                self._acquire_error = exc
+            except LeaseWaitTimeout:
                 if self._now() >= deadline:
                     return
                 await self._sleep(self._poll_interval_s)
                 continue
             except asyncio.CancelledError:
                 raise
-            except LeaseError as exc:
-                self._acquire_error = exc
+            except LeaseError:
                 await self._sleep(self._acquire_backoff_s)
                 self._acquire_backoff_s = min(
                     self._acquire_backoff_s * 2, self._renew_backoff_max_s
                 )
                 continue
-            except Exception as exc:  # noqa: BLE001 - 可重试异常，退避后继续
-                self._acquire_error = exc
+            except Exception:  # noqa: BLE001 - 可重试异常，退避后继续
                 await self._sleep(self._acquire_backoff_s)
                 self._acquire_backoff_s = min(
                     self._acquire_backoff_s * 2, self._renew_backoff_max_s
@@ -429,16 +427,12 @@ class ControllerService:
                 continue
 
             if lease is None:
-                self._acquire_error = ServiceError(
-                    "中心未返回租约", code="lease_unavailable"
-                )
                 return
             self._adopt_lease(lease)
             return
 
     def _adopt_lease(self, lease: LeaseInfo) -> None:
         self._lease = lease
-        self._acquire_error = None
         self._renew_failed = False
         self._renew_attempt = 0
         self._renew_not_before = self._now()
@@ -1278,6 +1272,8 @@ class ControllerService:
         except (OverflowError, ValueError):
             expiry_is_finite = False
         if not expiry_is_finite or expires_at <= now.timestamp():
+            return None
+        if expires_at > MAX_EXPIRES_AT:
             return None
         if domain != self.settings.domain:
             return None

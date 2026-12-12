@@ -322,6 +322,24 @@ class RenewReleaseContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(renewed.workers, 1)
         self.assertEqual(renewed.expires_at, 1765503600)
 
+    async def test_renew_rejects_out_of_range_expires_at(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/renew"):
+                return httpx.Response(
+                    200, json={"ok": True, "expires_at": 1e300}
+                )
+            return httpx.Response(200, json=LEASE_PAYLOAD)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http:
+            client = LeaseClient(
+                make_settings(), "https://center.example", client=http
+            )
+            lease = await client.acquire(600)
+            with self.assertRaises(LeaseProtocolError):
+                await client.renew(lease)
+
     async def test_renew_accepts_float_expires_at(self):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/renew"):
@@ -471,6 +489,7 @@ class ResponseValidationTest(unittest.IsolatedAsyncioTestCase):
             float("nan"),
             float("inf"),
             float("-inf"),
+            1e300,
         ):
             with self.subTest(value=repr(value)):
                 with self.assertRaises(LeaseProtocolError):

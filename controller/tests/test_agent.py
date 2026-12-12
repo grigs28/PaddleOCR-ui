@@ -107,6 +107,24 @@ class AgentExecContractTest(unittest.IsolatedAsyncioTestCase):
             data, {"accepted": True, "name": "paddle-vl18"}
         )
 
+    async def test_non_object_data_is_protocol_error_for_docker_ps(self):
+        for data in ([{"name": "vl", "state": "running"}], "running", 1):
+            with self.subTest(data=data):
+                calls, handler = recording_handler(
+                    lambda op, body, value=data: httpx.Response(
+                        200, json={"ok": True, "data": value}
+                    )
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler)
+                ) as http:
+                    client = AgentClient(
+                        make_settings(), "http://71:5578", client=http
+                    )
+                    with self.assertRaises(AgentProtocolError):
+                        await client.container_states()
+                self.assertEqual(calls, [("docker.ps", {})])
+
     async def test_top_level_gpu_and_docker_ps_fields_are_parsed(self):
         def handler(request: httpx.Request) -> httpx.Response:
             op = json.loads(request.content)["op"]

@@ -47,7 +47,7 @@ class AgentError(Exception):
 
 
 class AgentProtocolError(AgentError):
-    """Agent 响应不是约定的 ``{ok,error,data}`` 结构。"""
+    """Agent 响应不是约定的顶层 ``{ok,error,...}`` 结构。"""
 
 
 class AgentPayloadTooLarge(AgentError):
@@ -115,7 +115,7 @@ class AgentClient:
         return headers
 
     async def exec(self, op: str, **params) -> dict:
-        """执行白名单 op，返回 ``data`` 对象；写 op 先经过统一闸门。"""
+        """执行白名单 op，返回顶层成功字段；写 op 先经过统一闸门。"""
 
         if not isinstance(op, str) or not op:
             raise AgentProtocolError("Agent op 必须是非空字符串")
@@ -177,6 +177,11 @@ class AgentClient:
             raise AgentError(detail, error=detail)
 
         data = payload.get("data")
+        if "data" in payload and not isinstance(data, dict):
+            raise AgentProtocolError(
+                "Agent 响应 data 必须是 JSON 对象",
+                status=response.status_code,
+            )
         if isinstance(data, dict):
             # 兼容早期 data 包装；真实 Agent 直接返回顶层字段。
             return data

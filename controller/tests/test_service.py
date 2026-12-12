@@ -356,15 +356,14 @@ class EnsureTest(ServiceTestBase):
         await service.ensure("v6", "r2", 30)
         self.assertIn("v6", self.engines.start_calls)
 
-    async def test_stale_acquire_error_does_not_poison_next_ensure(self):
+    async def test_completed_acquire_task_does_not_poison_next_ensure(self):
         service = self.make_service()
         await service.startup_reconcile()
 
-        async def already_failed():
+        async def already_finished():
             return None
 
-        service._acquire_error = RuntimeError("previous budget exhausted")
-        service._acquire_task = asyncio.create_task(already_failed())
+        service._acquire_task = asyncio.create_task(already_finished())
         await service._acquire_task
 
         result = await service.ensure("vl", "r1", 30)
@@ -1491,6 +1490,30 @@ class StartupReconcileTest(ServiceTestBase):
             self.clock.timestamp() + 3600.5,
         )
         self.assertTrue(snapshot["engines"]["vl"]["loaded"])
+
+    async def test_startup_reconcile_rejects_out_of_range_stored_expiry(
+        self,
+    ):
+        store = StateStore(self.tmp_path / "state.json")
+        store.save(
+            {
+                "lease_id": "lease-overflow",
+                "epoch": 7,
+                "expires_at": 1e300,
+                "domain": "PADDLEOCR",
+                "server_id": "srv-71",
+                "engines": ["vl"],
+                "state": "ready",
+                "updated_at": self.clock.now.isoformat(),
+            }
+        )
+
+        service = self.make_service(state_store=store)
+        snapshot = await service.startup_reconcile()
+
+        self.assertEqual(self.lease.renew_calls, [])
+        self.assertIsNone(snapshot["lease"])
+        self.assertNotEqual(snapshot["state"], "error")
 
     async def test_startup_adopted_lease_requires_health_for_loaded(self):
         store = StateStore(self.tmp_path / "state.json")
