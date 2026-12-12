@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.3.20
+PaddleOCR Web UI v1.3.21
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -56,3 +56,5 @@ Copyright (c) 2026 grigs28
            验证，不执行生产接管，无新增第三方依赖。
 2026-12-12  v1.3.20 实现控制器回环 API 与 systemd/watchdog 部署单元；
            默认 DRY_RUN，不执行生产接管，无新增第三方依赖。
+2026-12-12  v1.3.21 对齐真实 Agent/中心租约契约并修复恢复语义；
+           未执行生产接管，无新增第三方依赖。
