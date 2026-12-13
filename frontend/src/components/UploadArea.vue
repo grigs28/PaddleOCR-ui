@@ -233,8 +233,13 @@ const submitDisabled = computed(() => (
 const submittingIds = ref(new Set())
 const handleSubmit = async () => {
   submittingIds.value = new Set(uploadStore.pendingFiles.map(f => f.id))
-  const result = await uploadStore.startUpload()
-  emit('submitted', result)
+  try {
+    const result = await uploadStore.startUpload()
+    emit('submitted', result)
+  } catch (e) {
+    // startUpload 已在 finally 复位 uploading；这里兜底提示，避免未捕获异常
+    ElMessage.error('提交失败: ' + (e.response?.data?.detail || e.message || '未知错误'))
+  }
 }
 
 const submitProgressText = computed(() => {

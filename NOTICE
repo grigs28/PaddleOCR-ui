@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.7.3
+PaddleOCR Web UI v1.7.4
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.7.4 新建解析整页收尾：提交增加 try/finally 与异常提示，
+           缺 task_id 的响应按失败处理并保留文件，清理无引用的上传块死
+           CSS；OCR 逻辑、API、后端、权限与依赖版本不变；本版本未 push、
+           未部署。
 2026-12-13  v1.6.6 双主题最终清扫：修复深色 Tooltip 反相、plain 主按钮
            hover 对比度、radio/checkbox 选中态与浅色 PDF 渲染徽章；顶部
            导航实际应用刀隶体；表格/输入框底色收回墨蓝面板；删除死 token；

@@ -415,13 +415,6 @@ html {
   overflow: hidden;
 }
 
-.ocr-upload-block {
-  flex: 0 1 auto;
-  max-height: 54%;
-  overflow-y: auto;
-  border-bottom: 1px solid var(--ocr-border);
-}
-
 .ocr-source-body,
 .ocr-result-body {
   display: flex;
@@ -493,13 +486,6 @@ html {
 
   .ocr-queue-pane-body { flex-direction: row; }
 
-  .ocr-upload-block {
-    flex: 0 0 300px;
-    max-height: none;
-    border-right: 1px solid var(--ocr-border);
-    border-bottom: 0;
-  }
-
   /* 折叠后队列栏变为顶部一条窄展开条，中右两栏等宽并释放垂直空间 */
   .ocr-workbench.is-left-collapsed {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -554,13 +540,6 @@ html {
   .ocr-queue-pane { height: 72vh; }
 
   .ocr-queue-pane-body { flex-direction: column; }
-
-  .ocr-upload-block {
-    flex: 0 1 auto;
-    max-height: 48%;
-    border-right: 0;
-    border-bottom: 1px solid var(--ocr-border);
-  }
 
   /* 单栏下折叠左栏只保留 44px 高的展开条，不占 72vh */
   .ocr-workbench.is-left-collapsed {

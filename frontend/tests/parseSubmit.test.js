@@ -108,7 +108,7 @@ test('混合 DWG/PDF：保持错误提示，返回空结果且不发请求', asy
   assert.match(error.mock.calls[0].arguments[0], /不能同时上传 DWG 和 PDF/)
 })
 
-test('UploadArea 等待提交结果后 emit submitted，并只声明 close/submitted 两个事件', () => {
+test('UploadArea 等待提交结果后 emit submitted，异常时提示并只声明 close/submitted 两个事件', () => {
   assert.match(uploadAreaSource, /defineEmits\(\['close', 'submitted'\]\)/)
   const handler = /const handleSubmit = async \(\) => \{([\s\S]*?)\n\}/.exec(uploadAreaSource)
   assert.ok(handler, '提交处理器必须为 async 并等待 startUpload')
@@ -118,7 +118,36 @@ test('UploadArea 等待提交结果后 emit submitted，并只声明 close/submi
     body.indexOf('await uploadStore.startUpload()') < body.indexOf("emit('submitted', result)"),
     '必须先等待提交结果再 emit',
   )
+  assert.match(body, /try\s*\{/, '提交必须包在 try 中，异常不能冒泡成未捕获错误')
+  assert.match(body, /catch\s*\(/, '提交必须捕获异常，避免按钮永久 loading')
+  assert.match(body, /ElMessage\.error/, '提交异常必须提示用户')
   assert.match(workspaceTemplate, /<UploadArea[^>]*@submitted="onParseSubmitted"/)
+})
+
+test('响应缺少 task_id 按失败处理：保留文件并显示错误，不计入 submitted 与任务队列', async (t) => {
+  const { upload, task } = setup([{ name: 'a.pdf' }])
+  const ids = upload.files.map((file) => file.id)
+
+  t.mock.method(axios, 'post', async () => ({ data: {} }))
+
+  const result = await upload.startUpload()
+
+  assert.deepEqual(result, { submitted: [], failed: ids })
+  assert.equal(upload.uploading, false)
+  assert.equal(upload.files.length, 1, '缺 task_id 的文件必须保留')
+  assert.equal(upload.files[0].status, 'error')
+  assert.match(upload.files[0].errorMsg, /任务 ID|task_id/)
+  assert.equal(task.activeTasks.length, 0, '没有任务 ID 不得进入任务队列')
+})
+
+test('入队阶段意外异常也会复位 uploading（try/finally 兜底）', async (t) => {
+  const { upload, task } = setup([{ name: 'a.pdf' }])
+
+  t.mock.method(axios, 'post', async () => ({ data: { task_id: 'task-x' } }))
+  t.mock.method(task, 'addActiveTask', () => { throw new Error('queue boom') })
+
+  await assert.rejects(upload.startUpload(), /queue boom/)
+  assert.equal(upload.uploading, false, '异常后必须复位 uploading，避免按钮永久 loading')
 })
 
 test('onParseSubmitted 仅在全部成功时关闭解析页并选中首个任务', () => {

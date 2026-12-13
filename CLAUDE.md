@@ -190,7 +190,9 @@ bash start.sh
 ## 前端
 
 - 入口 `frontend/src/main.js`：Pinia + Router + Element Plus，注册了全局 axios 401 拦截（跳 `/auth/login`）。
-- 路由只有 `/login` 和 `/`；`/` 由 `MainView.vue` 用 `activeTab` 切换子视图：`TaskWorkspace`（上传 + 任务队列）、`FileManagement`、`ApiGuide`（API 调用说明，含 DWG/DXF）、`AdminPanel`（仅管理员）。
+- 路由只有 `/login` 和 `/`；`/` 由 `MainView.vue` 用 `activeTab` 切换子视图：`TaskWorkspace`（任务队列 + 整页解析）、`FileManagement`、`ApiGuide`（API 调用说明，含 DWG/DXF）、`AdminPanel`（仅管理员）。
+- 整页解析不是独立路由：顶栏“＋ 新建解析”先切到工作区，再置 `uploadStore.parseOpen`；`TaskWorkspace` 在 `parseOpen` 为真时整页渲染 `UploadArea`，否则渲染三栏工作台，WebSocket 与已选任务/页码不因切换丢失。左栏只保留 `TaskQueue`，标题/折叠标签均为“任务队列”，不再挂载上传区。
+- 解析页提交走 `uploadStore.startUpload()`：`try/finally` 保证 `uploading` 复位；返回 `{ submitted, failed }`（成功按待提交顺序，失败为文件内部 id）。只有带 `task_id` 的响应才算成功并进入队列；全部成功才关闭解析页并选中首个新任务，部分/全部失败留在页面并保留失败文件与错误。
 - 路由守卫检查 `document.cookie` 里是否有 `paddleocr_session`。
 - Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf、ppocrv6Enabled）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。上传区在引擎选择前显示“启用 PP-OCRv6”勾选：管理员可写全局设置，普通用户只读；关闭时 v6 选项禁用并把已选引擎复位 `mineru`，开启/关闭都不触发 ensure/load。
 - 预览组件分工：`FilePreview.vue` 负责源文件空态/图片/Office 状态文案（仅渲染，ensure 与有界轮询在 `stores/task.js`）；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。工作区卸载会停止 Office 轮询，`restoreFromApi` 在未 ready 时恢复。
@@ -205,6 +207,8 @@ bash start.sh
 - PDF canvas 与原始图片不反色；白纸固定 `--ocr-pdf-page`，热点使用独立的 `--ocr-pdf-overlay-*` 深青绿 token，不随深色外壳变亮。
 - 展示字体仅用于品牌名和顶部主导航（`.app-brand`、`.app-nav .el-tabs__item`），正文/表格/表单/代码保持 `--ocr-font-sans`/`--ocr-font-mono`。
 - 字体构建注入：`frontend/scripts/copy-theme-font.mjs` 在 `predev`/`prebuild` 执行；源用 `PADDLEOCR_UI_FONT`，目标目录用 `PADDLEOCR_UI_FONT_DIR`（默认 `frontend/public/fonts`）。源缺失时打印警告、删除旧目标并保持退出码 0，确保真正回退系统字体；字体二进制不入库。
+- 解析页字体与颜色同样只走 `--ocr-font-*` / `--ocr-*` token，不新增硬编码浅色；深色主文字 `#ffffff`、次要 `#cfd9e8`、弱文字 `#b6c4d8`，浅色三值保持不变。
+- 前端测试：`cd frontend && node --test tests/*.test.js`（`node:test` 源码与 store 契约，含 `parseEntry` / `parsePage` / `parseSubmit`）；真实浏览器验收用 Playwright 对 `frontend/dist` 生产构建 + mock API 执行，截图与脚本放临时目录、不入库。
 - `prefers-reduced-motion: reduce` 下全局收敛动画/过渡时长。
 
 ## 关键外部依赖

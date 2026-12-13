@@ -131,46 +131,59 @@ export const useUploadStore = defineStore('upload', {
         return { submitted: [], failed: [] }
       }
       this.uploading = true
-      const { useTaskStore } = await import('./task.js')
-      const taskStore = useTaskStore()
+      try {
+        const { useTaskStore } = await import('./task.js')
+        const taskStore = useTaskStore()
 
-      const pending = this.files.filter(f => f.status === 'pending')
+        const pending = this.files.filter(f => f.status === 'pending')
 
-      // 阶段1: 并行上传全部文件
-      await Promise.all(pending.map(async (file) => {
-        file.status = 'uploading'
-        try {
-          const formData = new FormData()
-          formData.append('file', file.raw)
-          formData.append('task_type', 'ocr')
-          appendTaskOptions(formData, {
-            outputFormats: this.outputFormats,
-            mergePdf: this.mergePdf,
-            highPrecision: this.highPrecision,
-            engine: this.engine,
-            forceOcr: this.forceOcr,
-          })
-          const { data } = await axios.post('/api/v1/tasks', formData)
-          file.taskId = data.task_id
-          file.status = 'done'
-        } catch (e) {
-          file.status = 'error'
-          file.errorMsg = e.response?.data?.detail || '上传失败'
+        // 阶段1: 并行上传全部文件
+        await Promise.all(pending.map(async (file) => {
+          file.status = 'uploading'
+          try {
+            const formData = new FormData()
+            formData.append('file', file.raw)
+            formData.append('task_type', 'ocr')
+            appendTaskOptions(formData, {
+              outputFormats: this.outputFormats,
+              mergePdf: this.mergePdf,
+              highPrecision: this.highPrecision,
+              engine: this.engine,
+              forceOcr: this.forceOcr,
+            })
+            const { data } = await axios.post('/api/v1/tasks', formData)
+            if (!data?.task_id) {
+              // 缺 task_id 视为失败：关闭解析页后将没有可选中任务
+              file.taskId = null
+              file.status = 'error'
+              file.errorMsg = '提交失败：服务端未返回任务 ID'
+              return
+            }
+            file.taskId = data.task_id
+            file.status = 'done'
+          } catch (e) {
+            file.status = 'error'
+            file.errorMsg = e.response?.data?.detail || '上传失败'
+          }
+        }))
+
+        // 阶段2: 全部上传完成后，统一加入任务列表（触发并发处理）
+        // 只有真正拿到 task_id 的成功文件才计入 submitted / 任务队列
+        const succeeded = pending.filter(f => f.status === 'done' && f.taskId)
+        for (const file of succeeded) {
+          taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0, engine: this.engine })
         }
-      }))
 
-      // 阶段2: 全部上传完成后，统一加入任务列表（触发并发处理）
-      for (const file of pending.filter(f => f.status === 'done')) {
-        taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0, engine: this.engine })
+        // 按待提交顺序收集结果，不受并行请求完成顺序影响
+        const submitted = succeeded.map(f => f.taskId)
+        const failed = pending.filter(f => f.status === 'error').map(f => f.id)
+
+        this.files = this.files.filter(f => f.status === 'pending' || f.status === 'error')
+        return { submitted, failed }
+      } finally {
+        // 无论并行上传、动态导入还是入队异常，都不能让提交按钮永久 loading
+        this.uploading = false
       }
-
-      // 按待提交顺序收集结果，不受并行请求完成顺序影响
-      const submitted = pending.filter(f => f.status === 'done').map(f => f.taskId)
-      const failed = pending.filter(f => f.status === 'error').map(f => f.id)
-
-      this.uploading = false
-      this.files = this.files.filter(f => f.status === 'pending' || f.status === 'error')
-      return { submitted, failed }
     },
     toggleFormat(format) {
       const idx = this.outputFormats.indexOf(format)
