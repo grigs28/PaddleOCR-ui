@@ -1,5 +1,5 @@
 <template>
-  <UploadArea v-if="uploadStore.parseOpen" @close="uploadStore.closeParse()" />
+  <UploadArea v-if="uploadStore.parseOpen" @close="uploadStore.closeParse()" @submitted="onParseSubmitted" />
   <div v-else class="ocr-workbench" :class="{ 'is-left-collapsed': leftCollapsed }">
     <!-- 左栏：任务队列（可折叠为窄展开栏） -->
     <aside id="ocr-left-pane" class="ocr-pane ocr-queue-pane">
@@ -170,6 +170,15 @@ function onTextBlockSelect(key, pageNumber) {
 }
 function onPdfPageSize(size) {
   taskStore.setPdfPageSize(size)
+}
+
+// 全部成功才回队列并选中首个新任务；部分/全部失败留在解析页，失败文件仍可见
+async function onParseSubmitted(result) {
+  const submitted = result?.submitted || []
+  const failed = result?.failed || []
+  if (submitted.length === 0 || failed.length > 0) return
+  uploadStore.closeParse()
+  await taskStore.selectTask(submitted[0])
 }
 
 // Office 预览状态只取当前任务，避免 A→B 切换时串状态

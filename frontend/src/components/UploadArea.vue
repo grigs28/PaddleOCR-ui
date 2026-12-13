@@ -185,7 +185,7 @@ import { useUserStore } from '../stores/user'
 import { canEditPpocrv6 as roleCanEditPpocrv6 } from '../utils/engineCapabilities'
 import { formatSize } from '../utils/format'
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'submitted'])
 
 const uploadStore = useUploadStore()
 const userStore = useUserStore()
@@ -231,9 +231,10 @@ const submitDisabled = computed(() => (
 
 // 提交进度只统计本次点击时已 pending 的文件，不受历史已提交项影响
 const submittingIds = ref(new Set())
-const handleSubmit = () => {
+const handleSubmit = async () => {
   submittingIds.value = new Set(uploadStore.pendingFiles.map(f => f.id))
-  uploadStore.startUpload()
+  const result = await uploadStore.startUpload()
+  emit('submitted', result)
 }
 
 const submitProgressText = computed(() => {

@@ -4,6 +4,20 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.7.3] - 2026-12-13
+
+### 变更
+- `uploadStore.startUpload()` 返回 `{ submitted, failed }`：`submitted` 为本次成功创建的任务 ID（按待提交文件顺序），`failed` 为失败文件的 `id`；混合 DWG/PDF 仍提示错误并返回 `{ submitted: [], failed: [] }`。
+- 整页解析提交完成后 `UploadArea` emit `submitted`；全部成功时关闭解析页、回到任务队列并选中本次首个任务。
+- 部分失败或全部失败时留在解析页：失败文件保留并显示错误，成功文件从列表移除，已成功任务照常进入队列。
+- `TaskWorkspace` 接入 `onParseSubmitted`；未修改 OCR API、任务模型、权限、上传规则、参数语义与中右栏联动。
+
+### 测试
+- 前端 `node --test tests/*.test.js`：186 项通过（新增 6 项 `parseSubmit` 契约：部分失败结果与文件保留、全部失败、全部成功顺序、混合 DWG/PDF、`UploadArea` emit、`onParseSubmitted` 全成功守卫）。
+- 生产构建成功。
+- 真实 Chrome（Playwright + mock API）1440×900：全成功回队列并选中 `a.txt`、队列 3 项；部分失败留在解析页且仅 `b.txt` 显示错误；全部失败留在解析页且 3 个文件均显示错误；三条路径均无未捕获异常。截图与脚本见 `/tmp/ocr-parse-task4/`。
+- 本任务未 push、未部署 08、未合并 master。
+
 ## [1.7.2] - 2026-12-13
 
 ### 变更

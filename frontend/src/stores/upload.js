@@ -128,7 +128,7 @@ export const useUploadStore = defineStore('upload', {
     async startUpload() {
       if (this.hasMixedCadPdf) {
         ElMessage.error('不能同时上传 DWG 和 PDF 文件')
-        return
+        return { submitted: [], failed: [] }
       }
       this.uploading = true
       const { useTaskStore } = await import('./task.js')
@@ -164,8 +164,13 @@ export const useUploadStore = defineStore('upload', {
         taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0, engine: this.engine })
       }
 
+      // 按待提交顺序收集结果，不受并行请求完成顺序影响
+      const submitted = pending.filter(f => f.status === 'done').map(f => f.taskId)
+      const failed = pending.filter(f => f.status === 'error').map(f => f.id)
+
       this.uploading = false
       this.files = this.files.filter(f => f.status === 'pending' || f.status === 'error')
+      return { submitted, failed }
     },
     toggleFormat(format) {
       const idx = this.outputFormats.indexOf(format)

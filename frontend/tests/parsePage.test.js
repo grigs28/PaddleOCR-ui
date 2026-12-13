@@ -32,11 +32,10 @@ test('解析页根布局与两栏类名齐全', () => {
   )
 })
 
-test('顶部返回按钮与标题，只声明 close 事件', () => {
+test('顶部返回按钮与标题，声明 close/submitted 事件', () => {
   assert.match(TEMPLATE, /返回任务队列/)
   assert.match(TEMPLATE, /@click="emit\('close'\)"/)
-  assert.match(source, /defineEmits\(\['close'\]\)/)
-  assert.doesNotMatch(source, /'submitted'|"submitted"/, 'Task 2 只产出 close，不得引入 submitted 占位')
+  assert.match(source, /defineEmits\(\['close', 'submitted'\]\)/)
 })
 
 test('左列包含介绍、拖拽区、混合格式错误与文件列表', () => {
@@ -72,7 +71,7 @@ test('右列包含文件摘要、选择文件与全部解析参数', () => {
   assert.match(SETTINGS, /uploadStore\.toggleFormat/)
   assert.match(SETTINGS, /togglePpocrv6/)
   assert.match(SETTINGS, /@click="handleSubmit"/)
-  assert.match(source, /const handleSubmit = \(\) => \{[\s\S]*?uploadStore\.startUpload\(\)/)
+  assert.match(source, /const handleSubmit = async \(\) => \{[\s\S]*?await uploadStore\.startUpload\(\)/)
 })
 
 test('右侧选择文件复用 el-upload 的同一文件输入，不新增第二套输入或文件数组', () => {

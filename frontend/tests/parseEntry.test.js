@@ -99,8 +99,8 @@ test('左栏只保留任务队列，不再挂载上传区', () => {
 test('parseOpen 为真时整页渲染 UploadArea，否则渲染三栏工作台', () => {
   assert.match(
     workspaceTemplate,
-    /<UploadArea v-if="uploadStore\.parseOpen" @close="uploadStore\.closeParse\(\)" \/>/,
-    '解析页整页分支必须只接 @close',
+    /<UploadArea v-if="uploadStore\.parseOpen" @close="uploadStore\.closeParse\(\)" @submitted="onParseSubmitted" \/>/,
+    '解析页整页分支必须接 @close 与 @submitted',
   )
   assert.match(workspaceTemplate, /<div v-else class="ocr-workbench"/, '工作台必须走 v-else 分支')
   assert.ok(
@@ -112,7 +112,7 @@ test('parseOpen 为真时整页渲染 UploadArea，否则渲染三栏工作台',
     1,
     '模板只允许一个整页 UploadArea',
   )
-  assert.doesNotMatch(workspaceSource, /submitted|onParseSubmitted/, 'Task 3 不接入 submitted 事件')
+  assert.match(workspaceSource, /async function onParseSubmitted\(result\)/, 'Task 4 接入提交结果处理器')
 })
 
 test('TaskWorkspace 从 upload store 读取 parseOpen', () => {
