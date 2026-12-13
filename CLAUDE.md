@@ -208,7 +208,7 @@ bash start.sh
 - 展示字体仅用于品牌名和顶部主导航（`.app-brand`、`.app-nav .el-tabs__item`），正文/表格/表单/代码保持 `--ocr-font-sans`/`--ocr-font-mono`。
 - 字体构建注入：`frontend/scripts/copy-theme-font.mjs` 在 `predev`/`prebuild` 执行；源用 `PADDLEOCR_UI_FONT`，目标目录用 `PADDLEOCR_UI_FONT_DIR`（默认 `frontend/public/fonts`）。源缺失时打印警告、删除旧目标并保持退出码 0，确保真正回退系统字体；字体二进制不入库。
 - 解析页字体与颜色同样只走 `--ocr-font-*` / `--ocr-*` token，不新增硬编码浅色；深色主文字 `#ffffff`、次要 `#cfd9e8`、弱文字 `#b6c4d8`，浅色三值保持不变。
-- 前端测试：`cd frontend && node --test tests/*.test.js`（`node:test` 源码与 store 契约，含 `parseEntry` / `parsePage` / `parseSubmit`）；真实浏览器验收用 Playwright 对 `frontend/dist` 生产构建 + mock API 执行，截图与脚本放临时目录、不入库。
+- 前端测试：`cd frontend && node --test tests/*.test.js`（`node:test` 源码与 store 契约，含 `parseEntry` / `parsePage` / `parseSubmit`）；真实浏览器验收用 Playwright 对 `frontend/dist` 生产构建 + mock API 执行，截图与脚本放临时目录、不入库。Playwright 是开发机环境工具，仓库未声明/锁定该依赖，CI 中不可假定存在。
 - `prefers-reduced-motion: reduce` 下全局收敛动画/过渡时长。
 
 ## 关键外部依赖

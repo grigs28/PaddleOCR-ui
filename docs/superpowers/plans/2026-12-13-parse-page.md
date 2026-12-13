@@ -121,14 +121,15 @@
 - Modify: `CHANGELOG.md`（1.7.3）、`NOTICE`、验证记录
 
 **Interfaces:**
-- `startUpload()` 返回 `Promise<{ submitted: string[], failed: string[] }>`：
+- `startUpload()` 返回 `Promise<{ submitted: string[], failed: (string|number)[] }>`：
   - `submitted` 为成功创建的任务 ID；
-  - `failed` 为失败文件的 `id` 字符串；
+  - `failed` 为失败文件的 `id`（数字，与 `removeFile(id)` 身份一致）；
+  - 提交范围包含 `pending` 与上次失败的 `error` 文件，再次提交即重试失败项；
   - 混合 DWG/PDF 直接返回 `{ submitted: [], failed: [] }` 并保持现有错误提示。
 - `UploadArea` 在 `startUpload()` 完成后 `emit('submitted', result)`；全部成功或部分成功都 emit，由 `TaskWorkspace` 决定关闭与选中。
-- `onParseSubmitted` 规则：
-  - `submitted.length > 0`：关闭解析页并选中 `submitted[0]`；
-  - `submitted.length === 0`：保留解析页，不关闭。
+- `onParseSubmitted` 规则（以已批准设计 §5.4 为准）：
+  - `submitted.length > 0 && failed.length === 0`：关闭解析页并选中 `submitted[0]`；
+  - 否则：保留解析页，失败文件可见且可直接再次提交重试。
 
 - [ ] **Step 1: 写失败测试**：mock axios，构造 3 个文件，其中 1 个 POST 失败；断言返回 `submitted` 两个任务 ID、`failed` 一个文件 ID，失败文件保留在 `files`，成功文件移除；全部失败时 `submitted=[]`。
 - [ ] **Step 2: 运行确认失败**。
@@ -136,7 +137,7 @@
 - [ ] **Step 4: `UploadArea` submit 处理器等待结果并 emit**；部分失败显示错误，不自动关闭。
 - [ ] **Step 5: `TaskWorkspace.onParseSubmitted`** 按上述规则关闭与选中；全部失败留在页面。
 - [ ] **Step 6: 全量测试与构建**。
-- [ ] **Step 7: 浏览器验证**：mock 全成功回队列并选中首个；mock 部分失败留在页面、失败文件可见；全部失败不返回。
+- [ ] **Step 7: 浏览器验证**：mock 全成功回队列并选中首个；mock 部分失败留在页面、失败文件可见；全部失败不返回；部分失败后再次提交失败项成功并回队列选中。
 - [ ] **Step 8: 独立审查、提交、push、部署 1.7.3、更新 docs**。
 
 ---

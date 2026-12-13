@@ -34,6 +34,8 @@ export const useUploadStore = defineStore('upload', {
   }),
   getters: {
     pendingFiles: (state) => state.files.filter(f => f.status === 'pending'),
+    // 可提交集合包含上次失败的文件：再次点击“开始解析”即可重试失败项
+    submittableFiles: (state) => state.files.filter(f => f.status === 'pending' || f.status === 'error'),
     hasFiles: (state) => state.files.length > 0,
     availableFormats: () => [
       { value: 'markdown', label: 'Markdown' },
@@ -126,6 +128,8 @@ export const useUploadStore = defineStore('upload', {
       }
     },
     async startUpload() {
+      // 程序化并发调用直接忽略，避免第二次调用把在途文件过滤掉
+      if (this.uploading) return { submitted: [], failed: [] }
       if (this.hasMixedCadPdf) {
         ElMessage.error('不能同时上传 DWG 和 PDF 文件')
         return { submitted: [], failed: [] }
@@ -135,11 +139,14 @@ export const useUploadStore = defineStore('upload', {
         const { useTaskStore } = await import('./task.js')
         const taskStore = useTaskStore()
 
-        const pending = this.files.filter(f => f.status === 'pending')
+        // 提交范围包含 pending 与上次失败（error）的文件：再次提交即重试失败项
+        const candidates = this.files.filter(f => f.status === 'pending' || f.status === 'error')
 
-        // 阶段1: 并行上传全部文件
-        await Promise.all(pending.map(async (file) => {
+        // 阶段1: 并行上传全部文件；失败项先复位再重新 POST
+        await Promise.all(candidates.map(async (file) => {
           file.status = 'uploading'
+          file.taskId = null
+          file.errorMsg = null
           try {
             const formData = new FormData()
             formData.append('file', file.raw)
@@ -152,7 +159,8 @@ export const useUploadStore = defineStore('upload', {
               forceOcr: this.forceOcr,
             })
             const { data } = await axios.post('/api/v1/tasks', formData)
-            if (!data?.task_id) {
+            // 仅 null/undefined 视为缺失；数字 0 也是合法任务 ID
+            if (data?.task_id == null) {
               // 缺 task_id 视为失败：关闭解析页后将没有可选中任务
               file.taskId = null
               file.status = 'error'
@@ -167,18 +175,20 @@ export const useUploadStore = defineStore('upload', {
           }
         }))
 
-        // 阶段2: 全部上传完成后，统一加入任务列表（触发并发处理）
         // 只有真正拿到 task_id 的成功文件才计入 submitted / 任务队列
-        const succeeded = pending.filter(f => f.status === 'done' && f.taskId)
+        const succeeded = candidates.filter(f => f.status === 'done' && f.taskId != null)
+        // 先移除成功文件再入队：入队抛错也不会留下不可移除的 done 项
+        this.files = this.files.filter(f => f.status === 'pending' || f.status === 'error')
+
+        // 阶段2: 全部上传完成后，统一加入任务列表（触发并发处理）
         for (const file of succeeded) {
           taskStore.addActiveTask({ id: file.taskId, input_filename: file.name, input_file_size: file.size, status: 'queued', progress: 0, engine: this.engine })
         }
 
         // 按待提交顺序收集结果，不受并行请求完成顺序影响
         const submitted = succeeded.map(f => f.taskId)
-        const failed = pending.filter(f => f.status === 'error').map(f => f.id)
+        const failed = candidates.filter(f => f.status === 'error').map(f => f.id)
 
-        this.files = this.files.filter(f => f.status === 'pending' || f.status === 'error')
         return { submitted, failed }
       } finally {
         // 无论并行上传、动态导入还是入队异常，都不能让提交按钮永久 loading

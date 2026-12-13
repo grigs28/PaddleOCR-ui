@@ -140,6 +140,62 @@ test('响应缺少 task_id 按失败处理：保留文件并显示错误，不�
   assert.equal(task.activeTasks.length, 0, '没有任务 ID 不得进入任务队列')
 })
 
+test('部分失败后再次提交只重试失败文件并成功返回', async (t) => {
+  const { upload, task } = setup([{ name: 'a.pdf' }, { name: 'b.pdf' }])
+  const ids = upload.files.map((file) => file.id)
+  let call = 0
+
+  const post = t.mock.method(axios, 'post', async () => {
+    const index = call++
+    // 第一次提交：第 2 个文件失败；第二次提交：只有失败文件被重试
+    if (index === 1) throw uploadFailure('第一次失败')
+    return { data: { task_id: `task-${index}` } }
+  })
+
+  const first = await upload.startUpload()
+  assert.deepEqual(first.submitted, ['task-0'])
+  assert.deepEqual(first.failed, [ids[1]])
+  assert.deepEqual(upload.submittableFiles.map((file) => file.name), ['b.pdf'],
+    '失败文件必须留在可提交集合中，按钮才可再次点击')
+
+  const second = await upload.startUpload()
+
+  assert.deepEqual(second, { submitted: ['task-2'], failed: [] }, '再次提交必须重试失败文件')
+  assert.equal(post.mock.callCount(), 3, '失败文件应重新 POST，成功文件不重复提交')
+  assert.equal(upload.files.length, 0)
+  assert.deepEqual(task.activeTasks.map((item) => item.id).sort(), ['task-0', 'task-2'])
+  assert.equal(upload.files.some((file) => file.status === 'error'), false, '重试成功后不得残留错误文件')
+})
+
+test('uploading 为真时并发调用直接返回，不重复 POST', async (t) => {
+  const { upload } = setup([{ name: 'a.pdf' }])
+  upload.uploading = true
+  const post = t.mock.method(axios, 'post', async () => ({ data: { task_id: 'nope' } }))
+
+  const result = await upload.startUpload()
+
+  assert.deepEqual(result, { submitted: [], failed: [] })
+  assert.equal(post.mock.callCount(), 0)
+})
+
+test('task_id 为数字 0 仍视为成功', async (t) => {
+  const { upload, task } = setup([{ name: 'a.pdf' }])
+  t.mock.method(axios, 'post', async () => ({ data: { task_id: 0 } }))
+
+  const result = await upload.startUpload()
+
+  assert.deepEqual(result, { submitted: [0], failed: [] })
+  assert.equal(upload.files.length, 0)
+  assert.deepEqual(task.activeTasks.map((item) => item.id), [0])
+})
+
+test('失败文件计入按钮计数与提交进度，错误文案允许换行', () => {
+  assert.match(uploadAreaSource, /const submitDisabled = computed\(\(\) => \([\s\S]*?submittableFiles\.length === 0/)
+  assert.match(uploadAreaSource, /开始解析（\$\{uploadStore\.submittableFiles\.length\}）/)
+  assert.match(uploadAreaSource, /new Set\(uploadStore\.submittableFiles\.map\(f => f\.id\)\)/)
+  assert.match(uploadAreaSource, /\.ocr-file-state\.is-error\s*\{[\s\S]*?white-space:\s*normal/)
+})
+
 test('入队阶段意外异常也会复位 uploading（try/finally 兜底）', async (t) => {
   const { upload, task } = setup([{ name: 'a.pdf' }])
 

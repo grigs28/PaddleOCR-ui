@@ -44,7 +44,7 @@
         <section class="ocr-parse-files">
           <div class="ocr-section-head">
             <span>已选文件（{{ uploadStore.files.length }}）</span>
-            <span class="ocr-section-note">待转换 {{ uploadStore.pendingFiles.length }}</span>
+            <span class="ocr-section-note">待处理 {{ uploadStore.submittableFiles.length }}</span>
           </div>
           <p v-if="!uploadStore.files.length" class="ocr-parse-empty">
             还没有选择文件，拖拽到上方区域或使用右侧「选择文件」添加。
@@ -70,7 +70,7 @@
         <section class="ocr-settings-card">
           <header class="ocr-settings-head">
             <h2 class="ocr-settings-title">解析设置</h2>
-            <span class="ocr-file-meta">共 {{ uploadStore.files.length }} 个文件 · 待转换 {{ uploadStore.pendingFiles.length }}</span>
+            <span class="ocr-file-meta">共 {{ uploadStore.files.length }} 个文件 · 待处理 {{ uploadStore.submittableFiles.length }}</span>
           </header>
 
           <div class="ocr-file-summary">
@@ -166,7 +166,7 @@
               @click="handleSubmit"
               :loading="uploadStore.uploading"
               :disabled="submitDisabled">
-              {{ uploadStore.uploading ? submitProgressText : `开始解析（${uploadStore.pendingFiles.length}）` }}
+              {{ uploadStore.uploading ? submitProgressText : `开始解析（${uploadStore.submittableFiles.length}）` }}
             </el-button>
             <el-button size="small" :disabled="uploadStore.uploading" @click="uploadStore.clearCompleted()">清除已完成</el-button>
           </div>
@@ -224,21 +224,21 @@ const cadOptionsDisabled = computed(() => (
 ))
 
 const submitDisabled = computed(() => (
-  uploadStore.pendingFiles.length === 0
+  uploadStore.submittableFiles.length === 0
   || (!uploadStore.hasCadFiles && uploadStore.outputFormats.length === 0)
   || uploadStore.hasMixedCadPdf
 ))
 
-// 提交进度只统计本次点击时已 pending 的文件，不受历史已提交项影响
+// 提交进度只统计本次点击时的可提交文件（pending + error），不受历史已提交项影响
 const submittingIds = ref(new Set())
 const handleSubmit = async () => {
-  submittingIds.value = new Set(uploadStore.pendingFiles.map(f => f.id))
+  submittingIds.value = new Set(uploadStore.submittableFiles.map(f => f.id))
   try {
     const result = await uploadStore.startUpload()
     emit('submitted', result)
   } catch (e) {
     // startUpload 已在 finally 复位 uploading；这里兜底提示，避免未捕获异常
-    ElMessage.error('提交失败: ' + (e.response?.data?.detail || e.message || '未知错误'))
+    ElMessage.error('提交失败: ' + (e?.response?.data?.detail || e?.message || '未知错误'))
   }
 }
 
@@ -665,7 +665,18 @@ const fileStateText = (f) => {
 
 .ocr-file-state.is-uploading { color: var(--ocr-warning-text); background: var(--ocr-warning-bg); }
 .ocr-file-state.is-done { color: var(--ocr-success); background: var(--ocr-success-bg); }
-.ocr-file-state.is-error { color: var(--ocr-danger); background: var(--ocr-danger-bg); }
+/* 失败原因可能较长：允许换行并放宽宽度，触屏也能看到完整文案 */
+.ocr-file-state.is-error {
+  max-width: 220px;
+  overflow: visible;
+  color: var(--ocr-danger);
+  background: var(--ocr-danger-bg);
+  line-height: 1.4;
+  text-align: right;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .ocr-file-remove {
   flex: 0 0 auto;

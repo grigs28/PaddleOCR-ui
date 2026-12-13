@@ -7,16 +7,18 @@
 ## [1.7.4] - 2026-12-13
 
 ### 变更
-- `uploadStore.startUpload()` 用 `try/finally` 包裹提交全过程，任何异常都会复位 `uploading`，提交按钮不再可能永久 loading；`UploadArea.handleSubmit` 捕获异常并用 `ElMessage.error` 提示。
-- 上传响应只有在包含 `task_id` 时才计入成功并进入任务队列；缺少 `task_id` 的文件按失败处理，保留在解析页并显示“提交失败：服务端未返回任务 ID”，避免全成功关闭解析页后没有可选中任务。
+- 失败文件可直接重试：提交范围改为 `pending + error`，按钮计数与提交进度使用可提交集合；`startUpload()` 开始时复位失败项并重新 POST。部分失败后无需移除重选，再次点击“开始解析”即可只重试失败文件。
+- `uploadStore.startUpload()` 用 `try/finally` 包裹提交全过程，任何异常都会复位 `uploading`，提交按钮不再可能永久 loading；入口增加 `uploading` 防并发守卫；`UploadArea.handleSubmit` 捕获异常并用 `ElMessage.error` 提示（可选链兜底）。
+- 上传响应只有在 `task_id` 不为 `null/undefined`（数字 0 合法）时才计入成功并进入任务队列；缺少 `task_id` 的文件按失败处理，保留在解析页并显示“提交失败：服务端未返回任务 ID”。成功文件先移出列表再入队，入队异常不会残留不可移除的 done 项。
+- 失败文件错误文案允许换行并放宽到 220px，触屏也能看到完整原因。
 - 清理 `style.css` 中已无任何引用的 `.ocr-upload-block` 死规则（含 1180px、820px 两个媒体查询内的定义）；左栏保持纯任务队列。
-- 新增前端契约：缺 `task_id` 按失败处理、入队异常复位 `uploading`、提交处理器 try/catch。未修改 OCR 逻辑、后端、API、权限、上传规则、参数语义与依赖版本。
+- 未修改 OCR 逻辑、后端、API、权限、上传规则、参数语义与依赖版本。
 
 ### 测试
-- 前端 `node --test tests/*.test.js`：188 项通过（新增 2 项 store 契约并扩展 1 项组件契约）。
+- 前端 `node --test tests/*.test.js`：192 项通过（新增 6 项 store/组件契约并扩展 2 项：失败重试、并发守卫、`task_id=0`、缺 `task_id`、错误文案换行、入队异常复位）。
 - 后端 `python -m unittest discover -s backend/tests -v`：78 项通过（1 项跳过）。
 - 生产构建 `npm run build` 成功。
-- 真实 Chrome（Playwright + 生产构建 dist + mock API）：深色首次/浅色持久化、左栏纯队列、整页解析、桌面两栏与 760px 单列、选择与拖拽文件、右侧参数、全部成功回队列选中首个、部分失败/全部失败留在页面、缺少 `task_id` 留在页面、主题切换、文字提亮 computed color、无横向滚动、无意外控制台错误，共 77 项断言通过；截图为本地临时验证产物，不入库。
+- 真实 Chrome（Playwright + 生产构建 dist + mock API）：深色首次/浅色持久化、左栏纯队列、整页解析、桌面两栏与 760px 单列、选择与拖拽文件、右侧参数、全部成功回队列选中首个、部分失败/全部失败留在页面、部分失败后重试成功回队列选中、缺少 `task_id` 留在页面、主题切换、文字提亮 computed color、无横向滚动、无意外控制台错误，共 87 项断言通过；截图为本地临时验证产物，不入库。
 - 本任务未 push、未部署 08、未合并 master。
 
 ## [1.7.3] - 2026-12-13
