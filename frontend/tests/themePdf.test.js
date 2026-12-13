@@ -49,7 +49,7 @@ test('PdfViewer 舞台、工具栏、白纸与阴影使用语义 token', () => {
   )
 
   for (const legacy of ['#eef2f5', '#ffffff', '#d7dee7', '#33475f', '#5d6b7e', '#b7c2cd', '#8a97a6', '#b4544f', '#0d7377', '#e6f2f1']) {
-    assert.equal(source.includes(legacy), false, `PdfViewer.vue 仍包含旧硬编码颜色 ${legacy}`)
+    assert.equal(source.toLowerCase().includes(legacy), false, `PdfViewer.vue 仍包含旧硬编码颜色 ${legacy}`)
   }
 })
 

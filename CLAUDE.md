@@ -201,7 +201,7 @@ bash start.sh
 
 - 默认深色，显式切换写入 `localStorage['paddleocr.uiTheme']`（仅 `dark`/`light`）；`frontend/index.html` 的 `<head>` 内联脚本在首帧前同步设置 `data-theme`、`html.dark` 与 `color-scheme`，`main.js::initTheme()` 挂载前再次归一化。主题不进 Pinia/后端。
 - 样式顺序固定：`element-plus/dist/index.css` → `element-plus/theme-chalk/dark/css-vars.css` → `style.css`。项目 token 用 `html[data-theme='dark']`，Element Plus 深色用 `html.dark`，二者由同一主题函数同步。
-- 颜色统一走 `style.css` 的 `--ocr-*` token；Teleport 浮层（Select/Dropdown/Dialog/MessageBox/Tooltip）必须从根主题继承或显式映射。深色 `.el-popper.is-dark` 单独覆盖为深色面板（EP 默认会用浅色 text-primary 作底而反相），plain 主按钮 hover/focus/active 文字用 `--ocr-on-accent`。
+- 颜色统一走 `style.css` 的 `--ocr-*` token；Teleport 浮层（Select/Dropdown/Dialog/MessageBox/Tooltip）必须从根主题继承或显式映射。深色 `.el-popper.is-dark` 单独覆盖为深色面板（EP 默认会用浅色 text-primary 作底而反相），plain 主按钮仅 hover/active 文字用 `--ocr-on-accent`；`:focus` 不改背景，保留主色文字与 focus-visible 焦点环。
 - PDF canvas 与原始图片不反色；白纸固定 `--ocr-pdf-page`，热点使用独立的 `--ocr-pdf-overlay-*` 深青绿 token，不随深色外壳变亮。
 - 展示字体仅用于品牌名和顶部主导航（`.app-brand`、`.app-nav .el-tabs__item`），正文/表格/表单/代码保持 `--ocr-font-sans`/`--ocr-font-mono`。
 - 字体构建注入：`frontend/scripts/copy-theme-font.mjs` 在 `predev`/`prebuild` 执行；源用 `PADDLEOCR_UI_FONT`，目标目录用 `PADDLEOCR_UI_FONT_DIR`（默认 `frontend/public/fonts`）。源缺失时打印警告、删除旧目标并保持退出码 0，确保真正回退系统字体；字体二进制不入库。

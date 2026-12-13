@@ -212,26 +212,28 @@ test('style.css 提供双主题 token 与 Element Plus 根映射', () => {
 
 test('深色 Tooltip 不反相：深色面板 + 浅色文字', () => {
   const css = readSource('../src/style.css')
+  // 深色块内必须提供语义 token 的实际取值。
+  const darkStart = css.indexOf("html[data-theme='dark']")
+  const darkBlock = css.slice(darkStart, css.indexOf('}', darkStart))
+  assert.match(darkBlock, /--ocr-panel-sub:\s*#1b2638/, '深色 panel-sub 必须为 #1b2638')
+  assert.match(darkBlock, /--ocr-border:\s*rgba\(148, 163, 184, 0\.22\)/, '深色边框必须为 rgba(148,163,184,.22)')
+
   const rule = css.match(/html\[data-theme='dark'\] \.el-popper\.is-dark\s*\{([^}]*)\}/)
   assert.ok(rule, '缺少深色 Tooltip 覆盖规则')
-  assert.match(rule[1], /background:\s*#1b2638/, '深色 Tooltip 背景必须为 #1b2638')
+  assert.match(rule[1], /background:\s*var\(--ocr-panel-sub\)/, '深色 Tooltip 背景必须使用 var(--ocr-panel-sub)')
   assert.match(rule[1], /color:\s*var\(--ocr-text\)/, '深色 Tooltip 文字必须为 var(--ocr-text)')
   assert.match(
     rule[1],
-    /border:\s*1px solid rgba\(148,\s*163,\s*184,\s*0\.22\)/,
-    '深色 Tooltip 边框必须为 rgba(148,163,184,.22)',
+    /border:\s*1px solid var\(--ocr-border\)/,
+    '深色 Tooltip 边框必须使用 var(--ocr-border)',
   )
 
   const arrow = css.match(
     /html\[data-theme='dark'\] \.el-popper\.is-dark\s*>\s*\.el-popper__arrow::before\s*\{([^}]*)\}/,
   )
   assert.ok(arrow, '缺少深色 Tooltip 箭头覆盖规则')
-  assert.match(arrow[1], /background:\s*#1b2638/, '箭头背景必须跟随 Tooltip 面板色')
-  assert.match(
-    arrow[1],
-    /border-color:\s*rgba\(148,\s*163,\s*184,\s*0\.22\)/,
-    '箭头边框必须跟随 Tooltip 边框色',
-  )
+  assert.match(arrow[1], /background:\s*var\(--ocr-panel-sub\)/, '箭头背景必须跟随 Tooltip 面板 token')
+  assert.match(arrow[1], /border-color:\s*var\(--ocr-border\)/, '箭头边框必须跟随 Tooltip 边框 token')
 
   // 浅色主题不覆盖默认浅色 Tooltip。
   assert.equal(
@@ -241,13 +243,20 @@ test('深色 Tooltip 不反相：深色面板 + 浅色文字', () => {
   )
 })
 
-test('深色 plain 主按钮 hover/focus/active 文字切到 on-accent', () => {
+test('深色 plain 主按钮只在 hover/active 切 on-accent，:focus 保留主色文字', () => {
   const css = readSource('../src/style.css')
   const rule = css.match(
-    /html\[data-theme='dark'\] \.el-button--primary\.is-plain:hover,\s*html\[data-theme='dark'\] \.el-button--primary\.is-plain:focus,\s*html\[data-theme='dark'\] \.el-button--primary\.is-plain:active\s*\{([^}]*)\}/,
+    /html\[data-theme='dark'\] \.el-button--primary\.is-plain:hover,\s*html\[data-theme='dark'\] \.el-button--primary\.is-plain:active\s*\{([^}]*)\}/,
   )
-  assert.ok(rule, '缺少深色 plain 主按钮 hover/focus/active 规则')
-  assert.match(rule[1], /color:\s*var\(--ocr-on-accent\)/, 'hover/focus/active 文字必须为 var(--ocr-on-accent)')
+  assert.ok(rule, '缺少深色 plain 主按钮 hover/active 规则')
+  assert.match(rule[1], /color:\s*var\(--ocr-on-accent\)/, 'hover/active 文字必须为 var(--ocr-on-accent)')
+
+  // :focus 不改变背景（primary-light-9），若也切 on-accent 会形成约 1.8:1 的低对比度。
+  assert.equal(
+    /html\[data-theme='dark'\] \.el-button--primary\.is-plain:focus\b/.test(css),
+    false,
+    ':focus 不得加入 on-accent 规则',
+  )
 
   // 默认态仍由 Element Plus 的 --el-button-text-color: var(--el-color-primary) 提供；
   // 任务级覆盖不得写死默认态颜色。

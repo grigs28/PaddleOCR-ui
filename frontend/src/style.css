@@ -140,10 +140,10 @@ html[data-theme='dark'] .el-button--primary:not(.is-text):not(.is-plain):not(.is
   --el-button-disabled-text-color: var(--ocr-on-accent);
 }
 
-/* 深色 plain 主按钮默认态保留主色文字；hover/focus/active 底色变亮青绿，
-   文字切到 on-accent，避免白字落在 #2dd4bf 上对比度不足。 */
+/* 深色 plain 主按钮默认态保留主色文字；只有 hover/active 底色变亮青绿时才切到
+   on-accent。:focus 不改背景，保留默认主色文字与 focus-visible 焦点环，
+   否则键盘聚焦时会出现 on-accent 落在 primary-light-9 上的低对比度。 */
 html[data-theme='dark'] .el-button--primary.is-plain:hover,
-html[data-theme='dark'] .el-button--primary.is-plain:focus,
 html[data-theme='dark'] .el-button--primary.is-plain:active {
   color: var(--ocr-on-accent);
 }
@@ -152,13 +152,13 @@ html[data-theme='dark'] .el-button--primary.is-plain:active {
    深色 bg-color 作字，在深色主题下反相。这里改为深色面板 + 浅色文字。 */
 html[data-theme='dark'] .el-popper.is-dark {
   color: var(--ocr-text);
-  background: #1b2638;
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: var(--ocr-panel-sub);
+  border: 1px solid var(--ocr-border);
 }
 
 html[data-theme='dark'] .el-popper.is-dark > .el-popper__arrow::before {
-  background: #1b2638;
-  border-color: rgba(148, 163, 184, 0.22);
+  background: var(--ocr-panel-sub);
+  border-color: var(--ocr-border);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
