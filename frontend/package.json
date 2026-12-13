@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "predev": "node scripts/prepare-pdfjs.mjs",
+    "predev": "node scripts/prepare-pdfjs.mjs && node scripts/copy-theme-font.mjs",
     "build": "vite build",
-    "prebuild": "node scripts/prepare-pdfjs.mjs",
+    "prebuild": "node scripts/prepare-pdfjs.mjs && node scripts/copy-theme-font.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

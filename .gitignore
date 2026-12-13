@@ -16,6 +16,7 @@ data/
 frontend/dist/
 frontend/node_modules/
 frontend/public/pdfjs/
+frontend/public/fonts/
 node_modules/
 static/
 

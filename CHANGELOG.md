@@ -4,6 +4,16 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.5] - 2026-12-13
+
+### 变更
+- 品牌名与顶部导航使用阿里妈妈刀隶体（Alimama DaoLiTi）：新增构建期脚本 `frontend/scripts/copy-theme-font.mjs`，在 `predev` / `prebuild` 于 PDF.js 资源同步之后，把受控目录中的 `AlimamaDaoLiTi-Regular.woff2` 注入 `frontend/public/fonts/`。
+- 字体源路径由 `PADDLEOCR_UI_FONT` 覆盖，默认 `/opt/webapp/ai_ops/static/css/AlimamaDaoLiTi-Regular.woff2`；源不存在时打印警告并以 0 退出，构建继续且品牌名回退系统字体。
+- `.gitignore` 新增 `frontend/public/fonts/`；字体二进制不入库。`--ocr-font-display` 仍只作用于品牌名与顶部导航，正文、表格、表单排版不变。
+
+### 测试
+- 新增前端 `themeFont.test.js`（6 项契约：脚本环境变量/默认源/目标路径、predev/prebuild 顺序、gitignore、缺失源 fail-open、存在源按字节复制、品牌类 token 且未扩散）；前端全部测试通过，生产构建成功，`dist/fonts/AlimamaDaoLiTi-Regular.woff2` 与源 sha256 一致。
+
 ## [1.6.4] - 2026-12-13
 
 ### 变更
