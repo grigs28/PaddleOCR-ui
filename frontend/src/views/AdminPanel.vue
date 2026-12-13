@@ -46,7 +46,7 @@
                   <el-button text type="danger" size="small">吊销</el-button>
                 </template>
               </el-popconfirm>
-              <span v-else style="color: #c0c4cc;">-</span>
+              <span v-else class="admin-key-muted">-</span>
             </template>
           </el-table-column>
         </el-table>
@@ -75,7 +75,7 @@
         <el-form label-width="200px" size="small">
           <el-form-item v-for="(meta, key) in intSettings" :key="key" :label="meta.label">
             <el-input-number v-model="settingsData[key].value" :min="meta.min" :max="meta.max" :step="1" />
-            <span style="margin-left: 8px; color: #909399; font-size: 12px;">范围: {{ meta.min }} ~ {{ meta.max }}</span>
+            <span class="admin-setting-hint">范围: {{ meta.min }} ~ {{ meta.max }}</span>
           </el-form-item>
         </el-form>
       </el-card>
@@ -85,7 +85,7 @@
         <el-form label-width="200px" size="small">
           <el-form-item v-for="(meta, key) in boolSettings" :key="key" :label="meta.label">
             <el-switch v-model="settingsData[key].value" size="small" />
-            <span style="margin-left: 8px; color: #909399; font-size: 12px;">
+            <span class="admin-setting-hint">
               仅影响新任务；开启不会立即加载引擎，关闭不中断在途任务
             </span>
           </el-form-item>
@@ -114,7 +114,7 @@
             </div>
           </el-form-item>
         </el-form>
-        <div v-if="testResult" :style="{ color: testResult.ok ? '#67c23a' : '#f56c6c', fontSize: '12px', marginTop: '8px' }">
+        <div v-if="testResult" class="admin-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'">
           {{ testResult.message }}
         </div>
       </el-card>
@@ -134,17 +134,15 @@
               <el-radio-button value="WARNING">WARNING</el-radio-button>
               <el-radio-button value="ERROR">ERROR</el-radio-button>
             </el-radio-group>
-            <span style="font-size: 12px; color: #909399;">显示行数:</span>
+            <span class="admin-log-lines-label">显示行数:</span>
             <el-input-number v-model="logLines" :min="50" :max="2000" :step="50" size="small" style="width: 120px;" />
             <el-checkbox v-model="logAutoRefresh" size="small">自动刷新</el-checkbox>
             <el-button size="small" @click="fetchLogs">刷新</el-button>
           </div>
         </div>
-        <div ref="logContainer" @scroll="onLogScroll" style="background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 4px;
-          font-family: 'Consolas', 'Monaco', monospace; font-size: 12px; line-height: 1.6;
-          max-height: 500px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; position: relative;">
-          <div v-for="(line, i) in filteredLogData" :key="i" :style="{ color: logColor(line) }">{{ line }}</div>
-          <div v-if="filteredLogData.length === 0" style="color: #666;">暂无日志</div>
+        <div ref="logContainer" @scroll="onLogScroll" class="admin-log-console">
+          <div v-for="(line, i) in filteredLogData" :key="i" :class="['admin-log-line', logClass(line)]">{{ line }}</div>
+          <div v-if="filteredLogData.length === 0" class="admin-log-empty">暂无日志</div>
         </div>
         <div v-if="logUserScrolledUp" style="margin-top: 6px; text-align: right;">
           <el-button size="small" type="primary" plain @click="scrollLogToBottom">↓ 回到底部（查看最新）</el-button>
@@ -276,11 +274,11 @@ const fetchLogs = async () => {
   } catch {}
 }
 
-const logColor = (line) => {
-  if (line.includes(' ERROR ')) return '#f56c6c'
-  if (line.includes(' WARNING ')) return '#e6a23c'
-  if (line.includes(' INFO ')) return '#67c23a'
-  return '#d4d4d4'
+const logClass = (line) => {
+  if (line.includes(' ERROR ')) return 'is-error'
+  if (line.includes(' WARNING ')) return 'is-warning'
+  if (line.includes(' INFO ')) return 'is-info'
+  return ''
 }
 
 watch(logAutoRefresh, (v) => {
@@ -352,3 +350,51 @@ const copyText = (text) => {
 
 onMounted(fetchKeys)
 </script>
+
+<style scoped>
+.admin-key-muted {
+  color: var(--ocr-muted-weak);
+}
+
+.admin-setting-hint {
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--ocr-muted);
+}
+
+.admin-test-result {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.admin-test-result.is-ok { color: var(--ocr-success); }
+.admin-test-result.is-error { color: var(--ocr-danger); }
+
+.admin-log-lines-label {
+  font-size: 12px;
+  color: var(--ocr-muted);
+}
+
+/* 日志控制台保留深色终端语义，两种主题下一致 */
+.admin-log-console {
+  padding: 12px;
+  border-radius: 4px;
+  background: #1e1e1e;
+  color: #d4d4d4;
+  font-family: 'Consolas', 'Monaco', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 500px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  position: relative;
+}
+
+.admin-log-line { color: #d4d4d4; }
+.admin-log-line.is-error { color: #f56c6c; }
+.admin-log-line.is-warning { color: #e6a23c; }
+.admin-log-line.is-info { color: #67c23a; }
+
+.admin-log-empty { color: #666; }
+</style>

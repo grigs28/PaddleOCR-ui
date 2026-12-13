@@ -229,30 +229,30 @@ const copy = async (text) => {
 .guide-head h2 {
   margin: 0 0 6px;
   font-size: 20px;
-  color: #303133;
+  color: var(--ocr-text);
 }
 .sub {
   margin: 0;
-  color: #606266;
+  color: var(--ocr-muted);
   font-size: 13px;
 }
 .section {
   margin-bottom: 14px;
-  border: 1px solid #e4e7ed;
+  border: 1px solid var(--ocr-border);
 }
 .section h3 {
   margin: 0;
   font-size: 15px;
-  color: #303133;
+  color: var(--ocr-text);
 }
 .section h4 {
   margin: 16px 0 8px;
   font-size: 13px;
-  color: #606266;
+  color: var(--ocr-muted);
 }
 .desc {
   margin: 0 0 12px;
-  color: #606266;
+  color: var(--ocr-muted);
   font-size: 13px;
 }
 .mb {
@@ -261,7 +261,7 @@ const copy = async (text) => {
 .steps {
   margin: 0 0 12px;
   padding-left: 20px;
-  color: #606266;
+  color: var(--ocr-muted);
   line-height: 1.9;
   font-size: 13px;
 }
@@ -287,7 +287,10 @@ const copy = async (text) => {
   overflow-x: auto;
 }
 .code-block code {
+  background: transparent;
   color: #d4d4d4;
+  padding: 0;
+  border-radius: 0;
   font-family: Consolas, Monaco, monospace;
   font-size: 12px;
   line-height: 1.7;
@@ -296,21 +299,21 @@ const copy = async (text) => {
 .notes {
   margin: 4px 0 0;
   padding-left: 20px;
-  color: #606266;
+  color: var(--ocr-muted);
   font-size: 13px;
   line-height: 1.9;
 }
 .footer {
-  color: #909399;
+  color: var(--ocr-muted-weak);
   font-size: 12px;
   text-align: center;
   margin-top: 16px;
 }
 code {
-  background: #f4f4f5;
+  background: var(--ocr-inline-code-bg);
   padding: 1px 5px;
   border-radius: 3px;
-  color: #c7254e;
+  color: var(--ocr-inline-code-text);
   font-size: 12px;
 }
 </style>

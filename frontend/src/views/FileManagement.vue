@@ -39,10 +39,10 @@
       <el-table-column v-if="showUserCol" prop="username" label="用户" width="120" />
       <el-table-column label="用时" width="100">
         <template #default="{ row }">
-          <span v-if="row.processing_time" style="font-size: 12px; color: #909399;">
+          <span v-if="row.processing_time" class="file-duration">
             {{ formatDuration(row.processing_time) }}
           </span>
-          <span v-else style="color: #c0c4cc;">-</span>
+          <span v-else class="file-duration is-empty">-</span>
         </template>
       </el-table-column>
       <el-table-column label="上传时间" width="170">
@@ -152,5 +152,14 @@ const formatDuration = (seconds) => {
 :deep(.soft-deleted-row) {
   opacity: 0.45;
   text-decoration: line-through;
+}
+
+.file-duration {
+  font-size: 12px;
+  color: var(--ocr-muted);
+}
+
+.file-duration.is-empty {
+  color: var(--ocr-muted-weak);
 }
 </style>

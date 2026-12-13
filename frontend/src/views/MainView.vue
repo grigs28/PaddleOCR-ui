@@ -105,7 +105,7 @@ const showChangelog = async () => {
       const { data } = await axios.get('/api/changelog')
       changelogHtml.value = md.render(data.content || '')
     } catch {
-      changelogHtml.value = '<p style="color:#f56c6c">加载失败</p>'
+      changelogHtml.value = '<p class="changelog-error">加载失败</p>'
     }
   }
 }
@@ -218,4 +218,5 @@ const handleLogout = async () => {
 .changelog-body :deep(h3) { font-size: 15px; margin: 14px 0 6px; }
 .changelog-body :deep(ul) { padding-left: 20px; margin: 6px 0; }
 .changelog-body :deep(a) { color: var(--ocr-accent); }
+.changelog-body :deep(.changelog-error) { color: var(--ocr-danger); }
 </style>

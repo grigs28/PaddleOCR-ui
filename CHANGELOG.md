@@ -4,6 +4,19 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.4] - 2026-12-13
+
+### 变更
+- 文件管理、API 说明、管理后台接入双主题：文件用时列、页面标题/说明/页脚、卡片边框改用 `--ocr-*` 语义 token；管理后台连接测试结果、设置提示、空占位与日志行数标签改用 class/token。
+- API 说明行内代码改用 `--ocr-inline-code-bg` / `--ocr-inline-code-text`，代码块内 `code` 不再继承行内代码浅色底；深色代码控制台配色保持不变。
+- 管理后台日志控制台由内联样式收敛为 `.admin-log-console` class，日志级别 ERROR/WARNING/INFO 继续按原配色着色（`logClass` 返回 class 名）。
+- 顶栏更新日志加载失败提示改用 `--ocr-danger`，并通过 `:deep()` 命中 v-html 注入内容。
+- 未修改表格列、分页、设置保存、日志接口、权限判断或任何 store/后端逻辑。
+
+### 测试
+- 新增前端 `themePages.test.js`（7 项源码契约，含 frontend/src 全域浅色字面量扫描）；前端 149 项全部通过，生产构建成功。
+- 本机 Chrome 生产预览 + mock 文件/设置/日志：深浅两主题下文件表格、分页、标签、API 卡片/行内代码、管理后台卡片/日志控制台、对话框与 MessageBox 均按语义切换；日志控制台两主题固定 `rgb(30, 30, 30)`。截图 `/tmp/ocr-theme-task5/`。
+
 ## [1.6.3] - 2026-12-13
 
 ### 变更

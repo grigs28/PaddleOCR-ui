@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.6.3
+PaddleOCR Web UI v1.6.4
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.6.4 文件管理、API 说明与管理后台接入双主题：用时列、提示
+           文字、卡片边框与连接测试结果改用语义 token；行内代码换 token，
+           代码块内 code 不再继承浅色底；日志控制台收敛为 class 且级别着色
+           不变；表格列、分页、设置保存、日志接口与权限判断均未改动。
 2026-12-13  v1.6.3 Markdown 与 JSON 结果区接入双主题：v-html 子元素规则
            改用 :deep() 修复 scoped 命中，结果区/表格/代码/引用/分页器
            改用语义 token；JSON 截断警告使用 warning 语义；图片不反色，
