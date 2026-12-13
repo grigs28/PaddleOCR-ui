@@ -94,17 +94,17 @@
   - `parseOpen: false`
   - `openParse()`：`parseOpen = true`
   - `closeParse()`：`parseOpen = false`
-- `TaskWorkspace` 在 `parseOpen` 时渲染 `<UploadArea @close="uploadStore.closeParse()" @submitted="onParseSubmitted" />`，否则渲染现有三栏工作台。
-- `onParseSubmitted(payload)`：关闭解析页；若 `payload.submitted.length > 0`，调用 `taskStore.selectTask(payload.submitted[0])`。
+- `TaskWorkspace` 在 `parseOpen` 时渲染 `<UploadArea @close="uploadStore.closeParse()" />`，否则渲染现有三栏工作台。
+- `onParseSubmitted(payload)` 与提交选中逻辑留到 Task 4 接入，本任务不引入未使用处理器。
 - MainView 按钮：切到 `activeTab='workspace'` 后 `uploadStore.openParse()`。
 
 - [ ] **Step 1: 写失败测试**：
   - upload store 的 `openParse/closeParse` 状态切换。
-  - `TaskWorkspace.vue` 不再包含 `<UploadArea />` 于左栏，左栏标题为“任务队列”，存在 `parseOpen` 分支和 `onParseSubmitted`。
+  - `TaskWorkspace.vue` 不再包含 `<UploadArea />` 于左栏，左栏标题为“任务队列”，存在 `parseOpen` 分支。
   - `MainView.vue` 顶栏含“新建解析”，点击处理器先切 workspace 再 `openParse`。
 - [ ] **Step 2: 运行确认失败**：`node --test tests/parseEntry.test.js`。
 - [ ] **Step 3: 实现 store 状态与动作**。
-- [ ] **Step 4: 改 `TaskWorkspace.vue`**：删除左栏上传块；标题/折叠标签改“任务队列”；解析页作为整页分支；实现 `onParseSubmitted`。
+- [ ] **Step 4: 改 `TaskWorkspace.vue`**：删除左栏上传块；标题/折叠标签改“任务队列”；解析页作为整页分支，只接 `@close`；提交处理器留到 Task 4。
 - [ ] **Step 5: 改 `MainView.vue`**：主题按钮左侧加入主按钮“＋ 新建解析”；无上传权限差异，所有登录用户可用。
 - [ ] **Step 6: 全量测试与构建**。
 - [ ] **Step 7: 浏览器验证**：打开/返回不丢选中任务；左栏无上传框；窄屏正常。
