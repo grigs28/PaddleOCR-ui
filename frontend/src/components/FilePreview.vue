@@ -53,17 +53,14 @@
 import { computed, defineAsyncComponent, h } from 'vue'
 import { Document } from '@element-plus/icons-vue'
 
-const centeredStyle = 'flex:1 1 auto;display:flex;align-items:center;justify-content:center;'
-  + 'padding:16px;color:#8a97a6;font-size:13px;text-align:center;'
-
 const PdfViewerLoading = {
   name: 'PdfViewerLoading',
-  render: () => h('div', { style: centeredStyle }, 'PDF 查看器加载中…'),
+  render: () => h('div', { class: 'ocr-preview-loading' }, 'PDF 查看器加载中…'),
 }
 
 const PdfViewerError = {
   name: 'PdfViewerError',
-  render: () => h('div', { style: `${centeredStyle}color:#b4544f;` }, 'PDF 查看器加载失败，请刷新页面重试'),
+  render: () => h('div', { class: 'ocr-preview-error' }, 'PDF 查看器加载失败，请刷新页面重试'),
 }
 
 // PDF.js 体积较大，只在真正预览 PDF 时加载
@@ -122,7 +119,7 @@ const officeErrorText = computed(() => (
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: #c0c4cc;
+  color: var(--ocr-muted-weak);
   text-align: center;
 }
 
@@ -131,7 +128,7 @@ const officeErrorText = computed(() => (
 }
 
 .file-preview-unsupported {
-  color: #909399;
+  color: var(--ocr-muted);
 }
 
 .file-preview-image {
@@ -149,7 +146,7 @@ const officeErrorText = computed(() => (
   justify-content: center;
   gap: 10px;
   padding: 16px;
-  color: #606266;
+  color: var(--ocr-text);
   text-align: center;
 }
 
@@ -160,7 +157,7 @@ const officeErrorText = computed(() => (
 
 .file-preview-office-hint {
   font-size: 12px;
-  color: #909399;
+  color: var(--ocr-muted);
 }
 
 .file-preview-office-actions {
@@ -172,12 +169,32 @@ const officeErrorText = computed(() => (
 
 .file-preview-office-download {
   font-size: 12px;
-  color: #409eff;
+  color: var(--ocr-accent);
   text-decoration: none;
 }
 
 .file-preview-office-download:hover {
   text-decoration: underline;
+}
+
+/* PdfViewer 异步 loading/error 的根节点会继承本组件的 scoped 属性 */
+.ocr-preview-loading,
+.ocr-preview-error {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.ocr-preview-loading {
+  color: var(--ocr-muted);
+}
+
+.ocr-preview-error {
+  color: var(--ocr-danger);
 }
 
 .file-preview-pdf {

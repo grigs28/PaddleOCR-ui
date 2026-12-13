@@ -214,7 +214,7 @@ const fileStateText = (f) => {
 
 .ocr-uploader :deep(.el-upload-dragger) {
   padding: 14px 10px;
-  border: 1px dashed #b9c7c8;
+  border: 1px dashed var(--ocr-border-strong);
   border-radius: var(--ocr-radius-control);
   background: var(--ocr-panel-sub);
   transition: border-color 0.15s, background 0.15s;
@@ -222,7 +222,7 @@ const fileStateText = (f) => {
 
 .ocr-uploader :deep(.el-upload-dragger:hover) {
   border-color: var(--ocr-accent);
-  background: #e8f3f2;
+  background: var(--ocr-accent-soft);
 }
 
 .ocr-dropzone {
@@ -415,7 +415,7 @@ const fileStateText = (f) => {
 }
 
 .ocr-switch-row.is-disabled .ocr-switch-title,
-.ocr-switch-row.is-disabled .ocr-switch-desc { color: #9aa7b4; }
+.ocr-switch-row.is-disabled .ocr-switch-desc { color: var(--ocr-muted-weak); }
 
 .ocr-upload-actions {
   display: flex;
@@ -447,7 +447,7 @@ const fileStateText = (f) => {
   padding: 6px 8px;
   border: 1px solid var(--ocr-border);
   border-radius: var(--ocr-radius-item);
-  background: #fbfcfd;
+  background: var(--ocr-panel-sub);
   scroll-margin-bottom: 76px;
 }
 
@@ -499,9 +499,9 @@ const fileStateText = (f) => {
   white-space: nowrap;
 }
 
-.ocr-file-state.is-uploading { color: var(--ocr-warning); background: #fbf3df; }
-.ocr-file-state.is-done { color: var(--ocr-success); background: #e7f4ef; }
-.ocr-file-state.is-error { color: var(--ocr-danger); background: #fbecec; }
+.ocr-file-state.is-uploading { color: var(--ocr-warning-text); background: var(--ocr-warning-bg); }
+.ocr-file-state.is-done { color: var(--ocr-success); background: var(--ocr-success-bg); }
+.ocr-file-state.is-error { color: var(--ocr-danger); background: var(--ocr-danger-bg); }
 
 .ocr-file-remove {
   flex: 0 0 auto;
@@ -515,7 +515,7 @@ const fileStateText = (f) => {
 }
 
 .ocr-file-remove:hover {
-  background: #fbecec;
+  background: var(--ocr-danger-bg);
   color: var(--ocr-danger);
 }
 </style>

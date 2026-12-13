@@ -253,12 +253,12 @@ const phaseText = (task) => {
 }
 
 .ocr-task-item:hover {
-  border-color: #b9c7c8;
-  border-left-color: #b9c7c8;
+  border-color: var(--ocr-border-strong);
+  border-left-color: var(--ocr-border-strong);
 }
 
 .ocr-task-item.is-selected {
-  border-color: #b7d8d6;
+  border-color: var(--ocr-accent);
   border-left-color: var(--ocr-accent);
   background: var(--ocr-accent-soft);
 }
@@ -316,7 +316,7 @@ const phaseText = (task) => {
 
 .ocr-task-progress { margin-top: 2px; }
 
-.ocr-task-progress :deep(.el-progress-bar__outer) { background: #e3e9ef; }
+.ocr-task-progress :deep(.el-progress-bar__outer) { background: var(--ocr-progress-track); }
 .ocr-task-progress :deep(.el-progress-bar__inner) { background: var(--ocr-accent); }
 
 .ocr-task-remove {
@@ -330,12 +330,12 @@ const phaseText = (task) => {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #9aa7b4;
+  color: var(--ocr-muted-weak);
   cursor: pointer;
 }
 
 .ocr-task-remove:hover {
-  background: #fbecec;
+  background: var(--ocr-danger-bg);
   color: var(--ocr-danger);
 }
 

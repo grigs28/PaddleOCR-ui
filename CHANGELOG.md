@@ -4,6 +4,16 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.1] - 2026-12-13
+
+### 变更
+- 左栏上传、任务队列与文件预览空态纳入双主题：拖拽区边框/悬停底色、文件项背景、上传状态 chip、移除按钮悬停、任务项悬停与选中边框、进度槽、删除按钮、空态与 Office 文案、下载链接全部改用 `--ocr-*` 语义 token，深色下不再残留浅色底或不可读文字。
+- 上传状态 chip 前景/背景成对使用 success/danger/warning 语义 token，保证两套主题下的可读性。
+- `FilePreview.vue` 的异步 PDF 查看器 loading/error 由 JS 内联样式改为 `ocr-preview-loading` / `ocr-preview-error` class；上传、队列选择、Office ensure/轮询、WebSocket 与 store 逻辑均未改变。
+
+### 测试
+- 新增前端 `themeLeftPane.test.js`（4 项源码契约，锁定旧浅色字面量与异步 class 化）；前端 129 项全部通过，生产构建成功。
+
 ## [1.6.0] - 2026-12-13
 
 ### 新增
