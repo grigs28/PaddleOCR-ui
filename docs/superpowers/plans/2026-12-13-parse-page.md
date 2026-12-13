@@ -76,7 +76,7 @@
 - [ ] **Step 4: 右侧“选择文件”复用同一输入**：用一个隐藏 `<input type="file" multiple>` 或调用现有 upload 的输入，`change` 后走 `uploadStore.addFiles`；不得复制文件数组。
 - [ ] **Step 5: 样式**：桌面 `grid-template-columns: minmax(0,1fr) 360px`；右列 sticky 提交；窄屏 `max-width: 1000px` 单列；沿用主题 token。
 - [ ] **Step 6: 全量测试与构建**。
-- [ ] **Step 7: 独立审查、提交、push、部署 1.7.1、更新 docs**。此任务尚未挂载入口，部署后界面不变。
+- [ ] **Step 7: 独立审查、提交、push、更新 docs**。本任务不改左栏挂载点，单独部署会在 280px 左栏内显示两栏页；**1.7.1 不单独部署**，等 Task 3 接入整页入口后随 1.7.2 发布。
 
 ---
 
