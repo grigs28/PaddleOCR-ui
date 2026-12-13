@@ -67,7 +67,7 @@
 - Consumes `useUploadStore()` 现有字段：`files`、`outputFormats`、`engine`、`highPrecision`、`forceOcr`、`mergePdf`、`singlePagePdf`、`ppocrv6Enabled`、`pendingFiles`、`hasCadFiles`、`hasMixedCadPdf`、`uploading`；动作 `addFiles`、`removeFile`、`toggleFormat`、`startUpload`、`setPpocrv6Enabled`、`fetchEngineCapabilities`。
 - Produces 组件事件：
   - `close`：用户点击“返回任务队列”。
-  - `submitted(payload)`：提交结束，`payload = { submitted: string[], failed: string[] }`，字符串为任务 ID 或文件标识，由 Task 4 最终确定。
+  - `submitted` 事件与提交结果 payload 留到 Task 4 接入，避免本任务引入占位数据。
 - 组件根类名 `.ocr-parse-page`；左列 `.ocr-parse-main`；右列 `.ocr-parse-settings`。
 
 - [ ] **Step 1: 写失败测试**：源码契约断言根布局含 `.ocr-parse-page`、`.ocr-parse-main`、`.ocr-parse-settings`；右侧含引擎、PP-OCRv6、高精度、强制 OCR、合并/单页 PDF、导出格式、开始解析；左侧含拖拽区和文件列表；不再有旧的纵向“吸底条 + 设置折叠”结构；`@media` 窄屏规则为单列。
