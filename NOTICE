@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.6.1
+PaddleOCR Web UI v1.6.2
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,9 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.6.2 PDF 查看器与 PP-OCRv6 文字层接入双主题：舞台、工具栏、
+           白纸阴影、渲染徽章与错误遮罩改用语义 token；OCR 热点与文字行
+           hover/选中统一固定深青绿；PDF.js 参数、热点几何与联动不变。
 2026-12-13  v1.6.1 左栏上传、任务队列与文件预览空态接入双主题：状态 chip
            使用前景/背景语义 token，异步预览 loading/error 收敛为 class；
            上传、队列、预览轮询逻辑与外部 API 不变，无新增依赖。

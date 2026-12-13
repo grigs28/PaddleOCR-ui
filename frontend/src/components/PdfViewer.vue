@@ -514,7 +514,7 @@ onBeforeUnmount(() => {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  background: #eef2f5;
+  background: var(--ocr-pdf-stage);
 }
 
 .pdf-toolbar {
@@ -524,8 +524,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px;
-  border-bottom: 1px solid #d7dee7;
-  background: #ffffff;
+  border-bottom: 1px solid var(--ocr-border);
+  background: var(--ocr-pdf-toolbar);
 }
 
 .pdf-nav,
@@ -545,19 +545,19 @@ onBeforeUnmount(() => {
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
-  color: #33475f;
+  color: var(--ocr-muted);
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
 }
 
 .pdf-icon-btn:hover:not(:disabled) {
-  background: #eef4f4;
-  color: #0d7377;
+  background: var(--ocr-accent-soft);
+  color: var(--ocr-accent);
 }
 
 .pdf-icon-btn:disabled {
-  color: #b7c2cd;
+  color: var(--ocr-muted-weak);
   cursor: not-allowed;
 }
 
@@ -566,10 +566,10 @@ onBeforeUnmount(() => {
   width: 44px;
   height: 24px;
   padding: 0 4px;
-  border: 1px solid #d7dee7;
+  border: 1px solid var(--ocr-border);
   border-radius: 6px;
-  background: #ffffff;
-  color: #16283f;
+  background: var(--ocr-pdf-toolbar);
+  color: var(--ocr-text);
   font-family: var(--ocr-font-mono, ui-monospace, monospace);
   font-size: 12px;
   text-align: center;
@@ -585,7 +585,7 @@ onBeforeUnmount(() => {
 
 .pdf-page-total,
 .pdf-zoom-unit {
-  color: #5d6b7e;
+  color: var(--ocr-muted);
   font-family: var(--ocr-font-mono, ui-monospace, monospace);
   font-size: 11.5px;
   white-space: nowrap;
@@ -595,27 +595,27 @@ onBeforeUnmount(() => {
   height: 24px;
   margin-left: 2px;
   padding: 0 8px;
-  border: 1px solid #d7dee7;
+  border: 1px solid var(--ocr-border);
   border-radius: 6px;
-  background: #ffffff;
-  color: #33475f;
+  background: var(--ocr-pdf-toolbar);
+  color: var(--ocr-muted);
   font-size: 11.5px;
   cursor: pointer;
 }
 
 .pdf-fit-btn:hover:not(:disabled) {
-  border-color: #0d7377;
-  color: #0d7377;
+  border-color: var(--ocr-accent);
+  color: var(--ocr-accent);
 }
 
 .pdf-fit-btn.is-active {
-  border-color: #0d7377;
-  background: #e6f2f1;
-  color: #0d7377;
+  border-color: var(--ocr-accent);
+  background: var(--ocr-accent-soft);
+  color: var(--ocr-accent);
 }
 
 .pdf-fit-btn:disabled {
-  color: #b7c2cd;
+  color: var(--ocr-muted-weak);
   cursor: not-allowed;
 }
 
@@ -624,13 +624,14 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 12px;
   overflow: auto;
+  background: var(--ocr-pdf-stage);
 }
 
 .pdf-page {
   position: relative;
   margin: 0 auto;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(22, 40, 63, 0.18);
+  background: var(--ocr-pdf-page);
+  box-shadow: var(--ocr-shadow-page);
 }
 
 .pdf-canvas {
@@ -648,22 +649,22 @@ onBeforeUnmount(() => {
 .pdf-hotspot {
   position: absolute;
   padding: 0;
-  border: 1px solid rgba(13, 115, 119, 0.35);
+  border: 1px solid var(--ocr-pdf-overlay-border);
   border-radius: 2px;
-  background: rgba(13, 115, 119, 0.05);
+  background: var(--ocr-pdf-overlay);
   cursor: pointer;
   pointer-events: auto;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
 .pdf-hotspot:hover {
-  background: rgba(13, 115, 119, 0.14);
+  background: var(--ocr-pdf-overlay-hover);
 }
 
 .pdf-hotspot.is-active {
-  border-color: #0d7377;
-  background: rgba(13, 115, 119, 0.18);
-  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.55);
+  border-color: var(--ocr-pdf-overlay-border);
+  background: var(--ocr-pdf-overlay-active);
+  box-shadow: inset 0 0 0 1px var(--ocr-pdf-overlay-border);
 }
 
 .pdf-placeholder {
@@ -674,28 +675,28 @@ onBeforeUnmount(() => {
   gap: 10px;
   height: 100%;
   min-height: 160px;
-  color: #8a97a6;
+  color: var(--ocr-muted);
   font-size: 13px;
   text-align: center;
 }
 
 .pdf-placeholder.is-error {
-  color: #b4544f;
+  color: var(--ocr-danger);
 }
 
 .pdf-retry {
   padding: 4px 12px;
-  border: 1px solid #d7dee7;
+  border: 1px solid var(--ocr-border);
   border-radius: 6px;
-  background: #ffffff;
-  color: #33475f;
+  background: var(--ocr-pdf-toolbar);
+  color: var(--ocr-muted);
   font-size: 12px;
   cursor: pointer;
 }
 
 .pdf-retry:hover {
-  border-color: #0d7377;
-  color: #0d7377;
+  border-color: var(--ocr-accent);
+  color: var(--ocr-accent);
 }
 
 .pdf-rendering {
@@ -704,8 +705,8 @@ onBeforeUnmount(() => {
   right: 8px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(22, 40, 63, 0.7);
-  color: #ffffff;
+  background: var(--ocr-backdrop);
+  color: var(--ocr-text);
   font-size: 11px;
   pointer-events: none;
 }
@@ -720,8 +721,8 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 10px;
   padding: 16px;
-  background: rgba(255, 255, 255, 0.9);
-  color: #b4544f;
+  background: var(--ocr-backdrop);
+  color: var(--ocr-danger);
   font-size: 13px;
   text-align: center;
 }

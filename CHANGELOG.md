@@ -4,6 +4,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.2] - 2026-12-13
+
+### 变更
+- PDF 查看器与 PP-OCRv6 文字层接入双主题：舞台、工具栏、输入框、按钮、白纸阴影、渲染徽章与页错误遮罩全部改用 `--ocr-*` 语义 token；深色下外壳为深色，`.pdf-page` 与 PP-OCR 白纸面板保持纯白，不使用 `filter: invert/brightness` 反向处理纸张。
+- OCR 热点与 PP-OCR 文字行的普通/hover/选中统一使用固定深青绿 `--ocr-pdf-overlay` / `--ocr-pdf-overlay-hover` / `--ocr-pdf-overlay-active` 与 `--ocr-pdf-overlay-border`，深色外壳不替换为亮青绿。
+- PDF.js 参数、页面获取与渲染、缩放/翻页、bbox、坐标空间、热点几何以及 PDF 与文本双向联动事件均未改变。
+
+### 测试
+- 新增前端 `themePdf.test.js`（7 项源码契约）；前端 136 项全部通过，生产构建成功。
+- 本机 Chrome 生产预览 + mock PDF 任务：深浅两主题下 `.pdf-page` 均为 `rgb(255, 255, 255)`、canvas 像素非空、热点矩形逐像素一致；300% 缩放热点几何等比放大且联动高亮不变；PP-OCR 白纸面板与固定 overlay 双主题一致。截图 `/tmp/ocr-theme-task3/`。
+
 ## [1.6.1] - 2026-12-13
 
 ### 变更

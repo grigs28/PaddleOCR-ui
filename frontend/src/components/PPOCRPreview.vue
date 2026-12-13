@@ -165,9 +165,9 @@ watch(
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-bottom: 1px solid #d7dee7;
-  background: #ffffff;
-  color: #5d6b7e;
+  border-bottom: 1px solid var(--ocr-border);
+  background: var(--ocr-pdf-toolbar);
+  color: var(--ocr-muted);
   font-size: 12px;
 }
 
@@ -175,22 +175,22 @@ watch(
   width: 24px;
   height: 24px;
   padding: 0;
-  border: 1px solid #d7dee7;
+  border: 1px solid var(--ocr-border);
   border-radius: 6px;
-  background: #ffffff;
-  color: #33475f;
+  background: var(--ocr-pdf-toolbar);
+  color: var(--ocr-muted);
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
 }
 
 .ppocr-nav:hover:not(:disabled) {
-  border-color: #0d7377;
-  color: #0d7377;
+  border-color: var(--ocr-accent);
+  color: var(--ocr-accent);
 }
 
 .ppocr-nav:disabled {
-  color: #b7c2cd;
+  color: var(--ocr-muted-weak);
   cursor: not-allowed;
 }
 
@@ -207,15 +207,15 @@ watch(
   min-height: 0;
   padding: 16px;
   overflow: auto;
-  background: #fafafa;
+  background: var(--ocr-pdf-stage);
 }
 
 .ppocr-panel {
   position: relative;
   flex-shrink: 0;
   align-self: flex-start;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+  background: var(--ocr-pdf-page);
+  box-shadow: var(--ocr-shadow-page);
 }
 
 .ppocr-line {
@@ -225,6 +225,7 @@ watch(
   justify-content: center;
   overflow: hidden;
   border-radius: 2px;
+  /* 白纸在深浅主题下都保持白色，文字固定用深色 */
   color: #303133;
   white-space: nowrap;
   cursor: pointer;
@@ -232,20 +233,20 @@ watch(
 }
 
 .ppocr-line:hover {
-  background: rgba(13, 115, 119, 0.12);
+  background: var(--ocr-pdf-overlay);
   z-index: 1;
 }
 
 .ppocr-line.is-active {
-  background: rgba(13, 115, 119, 0.22);
-  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.7);
+  background: var(--ocr-pdf-overlay-active);
+  box-shadow: inset 0 0 0 1px var(--ocr-pdf-overlay-border);
   z-index: 2;
 }
 
 .ppocr-empty,
 .ppocr-empty-page {
   padding: 40px 16px;
-  color: #c0c4cc;
+  color: var(--ocr-muted-weak);
   font-size: 13px;
   text-align: center;
 }
