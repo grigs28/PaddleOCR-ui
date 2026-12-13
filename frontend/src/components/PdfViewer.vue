@@ -704,8 +704,9 @@ onBeforeUnmount(() => {
   top: 8px;
   right: 8px;
   padding: 2px 8px;
+  border: 1px solid var(--ocr-border);
   border-radius: 999px;
-  background: var(--ocr-backdrop);
+  background: var(--ocr-panel);
   color: var(--ocr-text);
   font-size: 11px;
   pointer-events: none;

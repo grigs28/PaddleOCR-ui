@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.6.5
+PaddleOCR Web UI v1.6.6
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,10 +32,15 @@ Copyright (c) 2026 grigs28
 
 8. 阿里妈妈刀隶体（Alimama DaoLiTi）
    来源：阿里妈妈官方发布字体，构建期从受控目录注入，字体文件不入库
-   用途：仅品牌名与顶部导航（`--ocr-font-display`），正文、表格与表单不使用
+   用途：仅品牌名与顶部主导航（`--ocr-font-display`），正文、表格与表单不使用
 
 变更记录：
 
+2026-12-13  v1.6.6 双主题最终清扫：修复深色 Tooltip 反相、plain 主按钮
+           hover 对比度与浅色 PDF 渲染徽章；顶部导航实际应用刀隶体；字体
+           注入源缺失时清理旧目标并保持退出码 0，支持 PADDLEOCR_UI_FONT_DIR
+           临时目标；补充 prefers-reduced-motion 与 Node >=20.12 声明。
+           OCR 逻辑、store、API、后端任务行为与依赖版本不变；本版本未部署。
 2026-12-13  v1.6.5 品牌名与顶部导航改用阿里妈妈刀隶体：构建期从受控
            目录注入 woff2 到 frontend/public/fonts，源缺失时打印警告
            并以 0 退出（回退系统字体）；字体文件不入库，正文/表格/

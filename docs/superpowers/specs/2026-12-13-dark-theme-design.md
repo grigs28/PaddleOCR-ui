@@ -1,7 +1,7 @@
 # PaddleOCR 默认深色双主题设计
 
 **日期：** 2026-12-13  
-**状态：** 待用户批准  
+**状态：** 已实施（Task 1–7 完成，UI 1.6.0–1.6.6；1.6.6 尚未部署 08）  
 **目标分支：** `feature/preview-performance`  
 **参考实现：** `/opt/BiaoShu/client/src/web/`（只读，不修改参考项目）
 

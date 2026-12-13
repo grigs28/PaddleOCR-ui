@@ -83,13 +83,24 @@ test('PdfViewer OCR 热点普通/hover/选中使用固定 overlay token', () => 
   )
 })
 
-test('PdfViewer 渲染徽章与页错误遮罩使用 backdrop token', () => {
+test('PdfViewer 渲染徽章使用面板 token，页错误遮罩使用 backdrop token', () => {
   const source = readComponent('PdfViewer.vue')
 
+  // 浅色下 --ocr-backdrop 接近白纸，徽章几乎不可见；改用面板底色 + 边框。
   assert.match(
     source,
-    /\.pdf-rendering\s*\{[^}]*background:\s*var\(--ocr-backdrop\)/,
-    '渲染徽章背景必须使用 var(--ocr-backdrop)',
+    /\.pdf-rendering\s*\{[^}]*background:\s*var\(--ocr-panel\)/,
+    '渲染徽章背景必须使用 var(--ocr-panel)',
+  )
+  assert.match(
+    source,
+    /\.pdf-rendering\s*\{[^}]*color:\s*var\(--ocr-text\)/,
+    '渲染徽章文字必须使用 var(--ocr-text)',
+  )
+  assert.match(
+    source,
+    /\.pdf-rendering\s*\{[^}]*border:\s*1px solid var\(--ocr-border\)/,
+    '渲染徽章必须有 var(--ocr-border) 边框',
   )
   assert.match(
     source,

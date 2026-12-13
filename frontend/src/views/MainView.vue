@@ -45,7 +45,7 @@
         <span v-if="versionInfo" class="version-link app-version" @click="showChangelog">
           v{{ versionInfo.ui_version }}<template v-if="versionInfo.engine_version !== '未知'"> · {{ versionInfo.engine_version }}</template>
         </span>
-        <el-tabs v-model="activeTab" style="margin-bottom: -1px;">
+        <el-tabs v-model="activeTab" class="app-nav" style="margin-bottom: -1px;">
           <el-tab-pane label="上传任务" name="workspace" />
           <el-tab-pane label="文件管理" name="files" />
           <el-tab-pane label="API 说明" name="api" />
@@ -151,6 +151,11 @@ const handleLogout = async () => {
   font-size: 18px;
   font-weight: 400;
   color: var(--ocr-text);
+}
+
+.app-nav :deep(.el-tabs__item) {
+  font-family: var(--ocr-font-display);
+  font-weight: 400;
 }
 
 .app-main {

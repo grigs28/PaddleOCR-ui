@@ -28,7 +28,7 @@ cd docker && docker compose up -d
 bash start.sh
 ```
 
-**没有测试套件**：仓库不包含单元测试、lint 或类型检查配置；`.test/` 目录只是临时试算脚本（且被 `.gitignore` 排除）。验证改动只能手动运行服务。
+**测试**：`cd frontend && node --test tests/*.test.js`（Node `node:test`，覆盖主题 token、PDF 几何、结果归一化、store 与组件源码契约）；`python -m unittest discover -s backend/tests -v`。仓库无 lint/类型检查配置；`.test/` 目录只是临时试算脚本（被 `.gitignore` 排除），真实浏览器验收需另行用 Playwright 对生产构建执行。
 
 ## 运行硬约束
 
@@ -196,6 +196,16 @@ bash start.sh
 - 预览组件分工：`FilePreview.vue` 负责源文件空态/图片/Office 状态文案（仅渲染，ensure 与有界轮询在 `stores/task.js`）；`PdfViewer.vue` 负责 PDF.js 单页渲染、缩放、坐标 overlay 和滚动定位；`MarkdownPreview.vue` 渲染识别结果并处理页码/块联动；`ResultJsonView.vue` 负责按需、按页 JSON；`PPOCRPreview.vue` 负责 PP-OCRv6 文字行。工作区卸载会停止 Office 轮询，`restoreFromApi` 在未 ready 时恢复。
 - MinerU content_list 的页带 `coordinateSpace: 'mineru-1000'`（0–1000 归一化 bbox），`pageOverlayBlocks` 对该空间固定以 1000×1000 为分母，其他引擎仍按页宽高/PDF 视口回退；MinerU 与 VL 共用块视图和 PDF 双向联动。只有全部条目都有合法 `page_idx` 才进入 blocks，部分缺失/非法时整篇 legacy 并保留 raw，避免静默丢块。表格按 caption/`table_body`/footnote 顺序保留，图片/图表保留 caption+content，均经 MarkdownIt+DOMPurify 且不伪造 `img_path` URL。
 - 任务状态排序权重在 `stores/task.js::STATUS_ORDER`（processing > queued > pending > completed > failed > cancelled）。
+
+### 双主题与字体
+
+- 默认深色，显式切换写入 `localStorage['paddleocr.uiTheme']`（仅 `dark`/`light`）；`frontend/index.html` 的 `<head>` 内联脚本在首帧前同步设置 `data-theme`、`html.dark` 与 `color-scheme`，`main.js::initTheme()` 挂载前再次归一化。主题不进 Pinia/后端。
+- 样式顺序固定：`element-plus/dist/index.css` → `element-plus/theme-chalk/dark/css-vars.css` → `style.css`。项目 token 用 `html[data-theme='dark']`，Element Plus 深色用 `html.dark`，二者由同一主题函数同步。
+- 颜色统一走 `style.css` 的 `--ocr-*` token；Teleport 浮层（Select/Dropdown/Dialog/MessageBox/Tooltip）必须从根主题继承或显式映射。深色 `.el-popper.is-dark` 单独覆盖为深色面板（EP 默认会用浅色 text-primary 作底而反相），plain 主按钮 hover/focus/active 文字用 `--ocr-on-accent`。
+- PDF canvas 与原始图片不反色；白纸固定 `--ocr-pdf-page`，热点使用独立的 `--ocr-pdf-overlay-*` 深青绿 token，不随深色外壳变亮。
+- 展示字体仅用于品牌名和顶部主导航（`.app-brand`、`.app-nav .el-tabs__item`），正文/表格/表单/代码保持 `--ocr-font-sans`/`--ocr-font-mono`。
+- 字体构建注入：`frontend/scripts/copy-theme-font.mjs` 在 `predev`/`prebuild` 执行；源用 `PADDLEOCR_UI_FONT`，目标目录用 `PADDLEOCR_UI_FONT_DIR`（默认 `frontend/public/fonts`）。源缺失时打印警告、删除旧目标并保持退出码 0，确保真正回退系统字体；字体二进制不入库。
+- `prefers-reduced-motion: reduce` 下全局收敛动画/过渡时长。
 
 ## 关键外部依赖
 

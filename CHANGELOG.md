@@ -4,6 +4,26 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.6] - 2026-12-13
+
+### 修复
+- 深色 Tooltip 反相：Element Plus `.el-popper.is-dark` 在深色主题下原本用浅色 `text-color-primary` 作背景、深色 `bg-color` 作文字；现覆盖为 `#1b2638` 面板、`rgba(148,163,184,.22)` 边框和 `--ocr-text` 文字，箭头同步，浅色保持默认。
+- 顶部主导航实际使用刀隶体：`MainView.vue` 的 `el-tabs` 增加 `app-nav` class，`.app-nav .el-tabs__item` 使用 `--ocr-font-display` 且 `font-weight: 400`，与品牌名范围一致。
+- 深色 plain 主按钮对比度：hover/focus/active 文字由白色改为 `--ocr-on-accent`，避免白字落在亮青绿上；默认态仍为主色。
+- 浅色 PDF 渲染徽章接近白纸：`.pdf-rendering` 改用 `--ocr-panel` 背景、`--ocr-text` 文字和 `--ocr-border` 1px 边框；页错误遮罩仍用 `--ocr-backdrop`。
+- 字体注入脚本源缺失时删除旧目标字体，确保品牌名真正回退系统字体；退出改为 `process.exitCode = 0`，不再提前终止模块。
+- 字体脚本支持 `PADDLEOCR_UI_FONT_DIR` 覆盖目标目录，测试使用临时目录，不再写真实 `frontend/public/fonts`。
+- 全局补齐 `prefers-reduced-motion: reduce`，主题切换与状态过渡不再执行长动画。
+
+### 变更
+- `frontend/package.json` 声明 Node `>=20.12`（测试使用 `Dirent.parentPath`）。
+
+### 测试
+- 前端 `node --test tests/*.test.js`：159 项通过（新增/更新深色 Tooltip、plain 按钮 hover、主导航字体、PDF 徽章、字体脚本清理与临时目录、减弱动效契约）。
+- 后端 `python -m unittest discover -s backend/tests -v`：78 项通过、1 skip。
+- 生产构建成功；真实 Chrome（Playwright + mock API）双主题矩阵 125 项断言全部通过，22 张截图，无意外控制台错误。
+- 未修改 OCR 逻辑、store、API、后端任务行为或依赖版本；本版本未 push、未部署 08、未合并 master。
+
 ## [1.6.5] - 2026-12-13
 
 ### 变更

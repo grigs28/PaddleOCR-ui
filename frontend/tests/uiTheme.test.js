@@ -210,6 +210,68 @@ test('style.css 提供双主题 token 与 Element Plus 根映射', () => {
   assert.ok(!darkBlock.includes('--ocr-pdf-overlay'), 'PDF 热点色不应被深色块覆盖')
 })
 
+test('深色 Tooltip 不反相：深色面板 + 浅色文字', () => {
+  const css = readSource('../src/style.css')
+  const rule = css.match(/html\[data-theme='dark'\] \.el-popper\.is-dark\s*\{([^}]*)\}/)
+  assert.ok(rule, '缺少深色 Tooltip 覆盖规则')
+  assert.match(rule[1], /background:\s*#1b2638/, '深色 Tooltip 背景必须为 #1b2638')
+  assert.match(rule[1], /color:\s*var\(--ocr-text\)/, '深色 Tooltip 文字必须为 var(--ocr-text)')
+  assert.match(
+    rule[1],
+    /border:\s*1px solid rgba\(148,\s*163,\s*184,\s*0\.22\)/,
+    '深色 Tooltip 边框必须为 rgba(148,163,184,.22)',
+  )
+
+  const arrow = css.match(
+    /html\[data-theme='dark'\] \.el-popper\.is-dark\s*>\s*\.el-popper__arrow::before\s*\{([^}]*)\}/,
+  )
+  assert.ok(arrow, '缺少深色 Tooltip 箭头覆盖规则')
+  assert.match(arrow[1], /background:\s*#1b2638/, '箭头背景必须跟随 Tooltip 面板色')
+  assert.match(
+    arrow[1],
+    /border-color:\s*rgba\(148,\s*163,\s*184,\s*0\.22\)/,
+    '箭头边框必须跟随 Tooltip 边框色',
+  )
+
+  // 浅色主题不覆盖默认浅色 Tooltip。
+  assert.equal(
+    /html\[data-theme='light'\][^{]*\.el-popper\.is-dark/.test(css),
+    false,
+    '浅色主题不应覆盖 Tooltip 默认样式',
+  )
+})
+
+test('深色 plain 主按钮 hover/focus/active 文字切到 on-accent', () => {
+  const css = readSource('../src/style.css')
+  const rule = css.match(
+    /html\[data-theme='dark'\] \.el-button--primary\.is-plain:hover,\s*html\[data-theme='dark'\] \.el-button--primary\.is-plain:focus,\s*html\[data-theme='dark'\] \.el-button--primary\.is-plain:active\s*\{([^}]*)\}/,
+  )
+  assert.ok(rule, '缺少深色 plain 主按钮 hover/focus/active 规则')
+  assert.match(rule[1], /color:\s*var\(--ocr-on-accent\)/, 'hover/focus/active 文字必须为 var(--ocr-on-accent)')
+
+  // 默认态仍由 Element Plus 的 --el-button-text-color: var(--el-color-primary) 提供；
+  // 任务级覆盖不得写死默认态颜色。
+  assert.equal(
+    /html\[data-theme='dark'\] \.el-button--primary\.is-plain\s*\{/.test(css),
+    false,
+    '不应覆盖 plain 主按钮默认态',
+  )
+})
+
+test('style.css 尊重 prefers-reduced-motion', () => {
+  const css = readSource('../src/style.css')
+  assert.match(
+    css,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?transition-duration:\s*0\.01ms\s*!important/,
+    '减弱动效下必须收敛 transition-duration',
+  )
+  assert.match(
+    css,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?animation-duration:\s*0\.01ms\s*!important/,
+    '减弱动效下必须收敛 animation-duration',
+  )
+})
+
 test('深色主按钮文字规则只作用于实心按钮变体', () => {
   const css = readSource('../src/style.css')
   assert.ok(

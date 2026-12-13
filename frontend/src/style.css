@@ -140,6 +140,27 @@ html[data-theme='dark'] .el-button--primary:not(.is-text):not(.is-plain):not(.is
   --el-button-disabled-text-color: var(--ocr-on-accent);
 }
 
+/* 深色 plain 主按钮默认态保留主色文字；hover/focus/active 底色变亮青绿，
+   文字切到 on-accent，避免白字落在 #2dd4bf 上对比度不足。 */
+html[data-theme='dark'] .el-button--primary.is-plain:hover,
+html[data-theme='dark'] .el-button--primary.is-plain:focus,
+html[data-theme='dark'] .el-button--primary.is-plain:active {
+  color: var(--ocr-on-accent);
+}
+
+/* 深色 Tooltip：Element Plus 的 .el-popper.is-dark 默认以浅色 text-primary 作底、
+   深色 bg-color 作字，在深色主题下反相。这里改为深色面板 + 浅色文字。 */
+html[data-theme='dark'] .el-popper.is-dark {
+  color: var(--ocr-text);
+  background: #1b2638;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+html[data-theme='dark'] .el-popper.is-dark > .el-popper__arrow::before {
+  background: #1b2638;
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 html, body, #app {
@@ -540,5 +561,17 @@ html {
     height: 44px;
     min-height: 44px;
     max-height: 44px;
+  }
+}
+
+/* 尊重系统减弱动效偏好：主题切换与状态过渡不做长动画 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
