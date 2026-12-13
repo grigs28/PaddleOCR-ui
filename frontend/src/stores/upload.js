@@ -60,15 +60,16 @@ export const useUploadStore = defineStore('upload', {
       this.parseOpen = false
     },
     async fetchEngineCapabilities() {
+      // 能力只需成功加载一次：解析页按需挂载后重复打开不得重复请求
+      if (this.ppocrv6Loaded) return
       try {
         const { data } = await axios.get('/api/v1/engines/capabilities')
         this.ppocrv6Enabled = isPpocrv6Enabled(data)
+        this.ppocrv6Loaded = true
+        this.engine = resolveEngineSelection(this.engine, this.ppocrv6Enabled)
       } catch {
-        // 读取失败按默认关闭处理，避免新任务误用未启用引擎
-        this.ppocrv6Enabled = false
+        // 弱网失败不改写开关，也不重置已选引擎；不标记 loaded，下次打开解析页重试
       }
-      this.ppocrv6Loaded = true
-      this.engine = resolveEngineSelection(this.engine, this.ppocrv6Enabled)
     },
     async setPpocrv6Enabled(enabled) {
       const next = Boolean(enabled)

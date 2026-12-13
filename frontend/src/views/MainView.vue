@@ -3,7 +3,7 @@
     <el-header class="app-header">
       <div class="app-header-start">
         <h2 class="app-brand">PaddleOCR</h2>
-        <el-button type="primary" class="parse-entry" @click="openParsePage">＋ 新建解析</el-button>
+        <el-button type="primary" @click="openParsePage">＋ 新建解析</el-button>
         <button
           type="button"
           class="theme-toggle"

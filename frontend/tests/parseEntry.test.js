@@ -4,6 +4,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { createPinia, setActivePinia } from 'pinia'
+import axios from 'axios'
 
 import { useUploadStore } from '../src/stores/upload.js'
 
@@ -33,6 +34,50 @@ test('upload store 的 parseOpen 默认关闭，openParse/closeParse 切换状�
   assert.equal(store.parseOpen, true)
   store.closeParse()
   assert.equal(store.parseOpen, false)
+})
+
+test('能力已加载后再次打开解析页不重复请求，也不重置引擎', async (t) => {
+  setActivePinia(createPinia())
+  const store = useUploadStore()
+  const get = t.mock.method(axios, 'get', async () => ({
+    data: { ppocrv6_enabled: true },
+  }))
+
+  await store.fetchEngineCapabilities()
+  assert.equal(get.mock.callCount(), 1)
+  assert.equal(store.ppocrv6Loaded, true)
+
+  store.engine = 'ppocrv6'
+  await store.fetchEngineCapabilities()
+
+  assert.equal(get.mock.callCount(), 1, '已加载后不得重复请求能力接口')
+  assert.equal(store.ppocrv6Enabled, true)
+  assert.equal(store.engine, 'ppocrv6', '不得静默把已选引擎重置为 mineru')
+})
+
+test('能力请求失败不改写开关或引擎，且下次打开会重试', async (t) => {
+  setActivePinia(createPinia())
+  const store = useUploadStore()
+  store.engine = 'ppocrv6'
+  let mode = 'fail'
+  const get = t.mock.method(axios, 'get', async () => {
+    if (mode === 'fail') throw new Error('network down')
+    return { data: { ppocrv6_enabled: true } }
+  })
+
+  await store.fetchEngineCapabilities()
+
+  assert.equal(store.ppocrv6Loaded, false, '失败不得标记已加载，否则后续无法重试')
+  assert.equal(store.ppocrv6Enabled, false)
+  assert.equal(store.engine, 'ppocrv6', '弱网失败不得静默重置已选引擎')
+
+  mode = 'ok'
+  await store.fetchEngineCapabilities()
+
+  assert.equal(get.mock.callCount(), 2, '首次失败后再次打开应重试')
+  assert.equal(store.ppocrv6Loaded, true)
+  assert.equal(store.ppocrv6Enabled, true)
+  assert.equal(store.engine, 'ppocrv6')
 })
 
 test('左栏只保留任务队列，不再挂载上传区', () => {
