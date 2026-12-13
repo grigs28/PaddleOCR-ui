@@ -71,7 +71,8 @@ test('右列包含文件摘要、选择文件与全部解析参数', () => {
   assert.match(SETTINGS, /uploadStore\.outputFormats/)
   assert.match(SETTINGS, /uploadStore\.toggleFormat/)
   assert.match(SETTINGS, /togglePpocrv6/)
-  assert.match(SETTINGS, /uploadStore\.startUpload\(\)/)
+  assert.match(SETTINGS, /@click="handleSubmit"/)
+  assert.match(source, /const handleSubmit = \(\) => \{[\s\S]*?uploadStore\.startUpload\(\)/)
 })
 
 test('右侧选择文件复用 el-upload 的同一文件输入，不新增第二套输入或文件数组', () => {
@@ -84,6 +85,14 @@ test('右侧选择文件复用 el-upload 的同一文件输入，不新增第二
   assert.equal(TEMPLATE.includes('type="file"'), false, '模板不得再写第二个 file input')
   assert.match(source, /uploadStore\.addFiles\(\[uploadFile\.raw\]\)/)
   assert.equal(/files:\s*\[\]/.test(source), false, '组件不得维护自己的文件数组')
+})
+
+test('选择文件前复位 input.value，移除后可重选同一文件', () => {
+  assert.match(
+    source,
+    /const chooseFiles = \(\) => \{[\s\S]*?input\.value = ''[\s\S]*?input\.click\(\)/,
+    'chooseFiles 必须先复位 input.value 再 click，否则移除后重选同一文件不触发 change',
+  )
 })
 
 test('不再保留旧的纵向吸底条与设置折叠结构', () => {

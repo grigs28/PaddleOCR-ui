@@ -49,7 +49,7 @@
           <p v-if="!uploadStore.files.length" class="ocr-parse-empty">
             还没有选择文件，拖拽到上方区域或使用右侧「选择文件」添加。
           </p>
-          <div v-else class="ocr-file-list">
+          <div v-else ref="fileListRef" class="ocr-file-list">
             <div v-for="f in uploadStore.files" :key="f.id" class="ocr-file-item">
               <div class="ocr-file-main">
                 <span class="ocr-file-name" :title="f.name">{{ f.name }}</span>
@@ -163,7 +163,7 @@
 
           <div class="ocr-parse-actions">
             <el-button type="primary" size="small" class="ocr-submit-button"
-              @click="uploadStore.startUpload()"
+              @click="handleSubmit"
               :loading="uploadStore.uploading"
               :disabled="submitDisabled">
               {{ uploadStore.uploading ? submitProgressText : `开始解析（${uploadStore.pendingFiles.length}）` }}
@@ -177,7 +177,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, UploadFilled } from '@element-plus/icons-vue'
 import { useUploadStore } from '../stores/upload'
@@ -208,7 +208,10 @@ const togglePpocrv6 = async (value) => {
 // 右侧“选择文件”复用 el-upload 内部同一个 file input，不新增第二套文件状态
 const chooseFiles = () => {
   const input = uploadRef.value?.$el?.querySelector('input[type="file"]')
-  input?.click()
+  if (!input) return
+  // 选择后主动复位：移除文件再选同一个文件时仍能触发 change
+  input.value = ''
+  input.click()
 }
 
 const fileSummary = computed(() => (
@@ -226,10 +229,17 @@ const submitDisabled = computed(() => (
   || uploadStore.hasMixedCadPdf
 ))
 
+// 提交进度只统计本次点击时已 pending 的文件，不受历史已提交项影响
+const submittingIds = ref(new Set())
+const handleSubmit = () => {
+  submittingIds.value = new Set(uploadStore.pendingFiles.map(f => f.id))
+  uploadStore.startUpload()
+}
+
 const submitProgressText = computed(() => {
-  const active = uploadStore.files.filter(f => ['pending', 'uploading', 'done'].includes(f.status))
-  const done = active.filter(f => f.status === 'done').length
-  return `正在提交 ${done}/${active.length}…`
+  const ids = submittingIds.value
+  const done = uploadStore.files.filter(f => ids.has(f.id) && f.status === 'done').length
+  return `正在提交 ${done}/${ids.size}…`
 })
 
 const forceOcrTip = computed(() => uploadStore.hasPdfFiles
@@ -242,6 +252,15 @@ const forceOcrDesc = computed(() => uploadStore.hasPdfFiles
 const handleFiles = (uploadFile) => {
   uploadStore.addFiles([uploadFile.raw])
 }
+
+// 新文件加入后滚到列表末尾，文件多时也能看到刚添加的项
+const fileListRef = ref(null)
+watch(() => uploadStore.files.length, async (next, prev) => {
+  if (next <= prev) return
+  await nextTick()
+  const items = fileListRef.value?.querySelectorAll('.ocr-file-item')
+  items?.[items.length - 1]?.scrollIntoView({ block: 'end', behavior: 'smooth' })
+})
 
 const fileStateText = (f) => {
   if (f.status === 'uploading') return '上传中'

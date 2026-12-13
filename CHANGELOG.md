@@ -9,12 +9,13 @@
 ### 变更
 - `UploadArea.vue` 重构为整页解析视图：根布局 `.ocr-parse-page`，顶部“返回任务队列”与标题；桌面左列 `.ocr-parse-main`（介绍、拖拽区、混合格式错误、已选文件列表），右列 `.ocr-parse-settings`（文件摘要与“选择文件”、引擎、PP-OCRv6、高精度、强制 OCR、合并/单页 PDF、导出格式、开始解析）。
 - 桌面两栏宽度为 `minmax(0, 1fr) 360px`，右列提交区 sticky；窄屏 `max-width: 1000px` 降为单列，设置面板落在上传区下方，无横向滚动。
-- 右侧“选择文件”复用 `el-upload` 的同一个 file input，与左侧拖拽区共用 upload store，不新增第二套文件数组。
+- 右侧“选择文件”复用 `el-upload` 的同一个 file input，与左侧拖拽区共用 upload store，不新增第二套文件数组；打开选择器前复位 `input.value`，移除文件后可重新选择同一文件。
+- 提交按钮的进度只统计本次提交的 pending 文件；新文件加入后自动滚动到文件列表末尾。
 - 新增 `close` 事件“返回任务队列”；`submitted` 事件与提交结果接线留到后续任务，本版本不引入占位 payload。
 - 合并/单页 PDF 始终显示，无 CAD 文件或选中 DWG 时禁用；文件校验、PP-OCRv6 权限、参数语义与提交逻辑保持不变，提交暂时仍直接调用 `uploadStore.startUpload()`。
 
 ### 测试
-- 前端 `node --test tests/*.test.js`：170 项通过（新增 8 项解析页契约：两栏类名、右列参数、同一 file input、旧折叠结构移除、1000px 单列、主题 token）。
+- 前端 `node --test tests/*.test.js`：171 项通过（新增 9 项解析页契约：两栏类名、右列参数、同一 file input、选择前复位 `input.value`、旧折叠结构移除、1000px 单列、主题 token）。
 - 生产构建成功。
 - 真实 Chrome（Playwright + 临时预览入口）1440×900：两栏 `940px 360px`、右列提交 sticky；深色标题/主文字 `rgb(255, 255, 255)`、次要文字 `rgb(207, 217, 232)`，浅色 `rgb(22, 40, 63)` / `rgb(93, 107, 126)` 不变。760×1000：单列 736px，设置面板在上传区下方；桌面与窄屏均无横向滚动、无页面异常。
 - 本任务未 push、未部署 08、未合并 master。
