@@ -14,7 +14,8 @@
 - 登录页与 SSO 回调成功中间页纳入主题呈现：默认深色，合法浅色选择可恢复；认证、Cookie 与跳转语义逐字保持不变。
 
 ### 测试
-- 新增前端 `uiTheme.test.js`（11 项）与后端 `test_auth_callback_theme.py`（5 项）；前端 124 项、后端 78 项（1 skip）全部通过，生产构建成功。
+- 新增前端 `uiTheme.test.js`（12 项）与后端 `test_auth_callback_theme.py`（5 项）；前端 125 项、后端 78 项（1 skip）全部通过，生产构建成功。
+- 深色主按钮文字规则仅作用于实心按钮，`text`/`plain`/`link` 变体继续使用主色文字；首屏内联脚本对存储值先 `trim` + 小写归一化，避免 `LIGHT` 等写法首帧与初始化不一致。
 - 本机 Chrome 生产预览冒烟：无存储首帧深色（页面背景 `rgb(11, 18, 32)`）、`light` 刷新保持浅色、按钮切换同步存储与三个根标志、Element Plus Select/Dialog 深色表面、`localStorage` 禁用时无未捕获异常。
 - 刀隶体 `@font-face` 与 `--ocr-font-display` 已就位，字体文件注入与品牌排版由后续任务接线；当前回退现有中文黑体栈。
 

@@ -171,6 +171,10 @@ test('index.html 首帧默认深色并内联主题引导', () => {
   assert.match(html, /<script>/)
   assert.ok(html.includes(THEME_STORAGE_KEY))
   assert.match(html, /localStorage\.getItem/)
+  assert.ok(
+    html.includes("String(window.localStorage.getItem('paddleocr.uiTheme')).trim().toLowerCase()"),
+    '首屏脚本必须先 trim + 小写归一化存储值',
+  )
   assert.match(html, /colorScheme/)
 })
 
@@ -204,4 +208,18 @@ test('style.css 提供双主题 token 与 Element Plus 根映射', () => {
   const darkBlock = css.slice(darkStart, css.indexOf('}', darkStart))
   assert.ok(darkBlock.includes('--ocr-page: #0b1220'))
   assert.ok(!darkBlock.includes('--ocr-pdf-overlay'), 'PDF 热点色不应被深色块覆盖')
+})
+
+test('深色主按钮文字规则只作用于实心按钮变体', () => {
+  const css = readSource('../src/style.css')
+  assert.ok(
+    css.includes(
+      "html[data-theme='dark'] .el-button--primary:not(.is-text):not(.is-plain):not(.is-link)",
+    ),
+    '必须排除 text/plain/link 变体，避免透明底按钮被深色文字覆盖',
+  )
+  assert.ok(
+    !/(^|\n)html\[data-theme='dark'\] \.el-button--primary\s*\{/.test(css),
+    '不应存在未限定变体的深色主按钮规则',
+  )
 })

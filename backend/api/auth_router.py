@@ -70,7 +70,7 @@ body {{
 (function () {{
   var theme = 'dark';
   try {{
-    var stored = window.localStorage.getItem('paddleocr.uiTheme');
+    var stored = String(window.localStorage.getItem('paddleocr.uiTheme')).trim().toLowerCase();
     if (stored === 'light' || stored === 'dark') {{
       theme = stored;
     }}

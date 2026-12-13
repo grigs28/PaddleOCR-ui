@@ -24,6 +24,10 @@ class CallbackThemeTest(unittest.TestCase):
 
     def test_boot_script_reads_theme_key_and_sets_three_flags(self):
         self.assertIn('paddleocr.uiTheme', self.html)
+        self.assertIn(
+            "String(window.localStorage.getItem('paddleocr.uiTheme')).trim().toLowerCase()",
+            self.html,
+        )
         self.assertIn("stored === 'light' || stored === 'dark'", self.html)
         self.assertIn("setAttribute('data-theme', theme)", self.html)
         self.assertIn("classList.toggle('dark', theme === 'dark')", self.html)

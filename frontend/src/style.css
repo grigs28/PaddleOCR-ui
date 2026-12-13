@@ -132,8 +132,8 @@ html[data-theme='dark'] {
   --el-box-shadow-light: var(--ocr-shadow-float);
 }
 
-/* 深色主按钮文字使用深色 on-accent，避免白字落在亮青绿上对比不足 */
-html[data-theme='dark'] .el-button--primary {
+/* 仅实心主按钮使用深色 on-accent 文字；text/plain/link 变体保留主色文字 */
+html[data-theme='dark'] .el-button--primary:not(.is-text):not(.is-plain):not(.is-link) {
   --el-button-text-color: var(--ocr-on-accent);
   --el-button-hover-text-color: var(--ocr-on-accent);
   --el-button-active-text-color: var(--ocr-on-accent);
