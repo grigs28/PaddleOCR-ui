@@ -23,6 +23,74 @@ settings = get_settings()
 _COOKIE_NAME = settings.session_cookie_name
 
 
+def build_callback_html(session_id: str, max_age: int) -> str:
+    """SSO 回调成功中间页：默认深色，仅静态呈现，不参与认证逻辑。"""
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录成功</title>
+<style>
+:root {{
+  color-scheme: dark;
+  --page: #0b1220;
+  --ink: #e6edf7;
+  --panel: #131c2e;
+  --muted: #93a4bd;
+  --border: rgba(148, 163, 184, 0.22);
+}}
+html[data-theme='light'] {{
+  color-scheme: light;
+  --page: #f5f7fa;
+  --ink: #16283f;
+  --panel: #ffffff;
+  --muted: #5d6b7e;
+  --border: #d7dee7;
+}}
+html, body {{ height: 100%; margin: 0; }}
+body {{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--page);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}}
+.login-notice {{
+  padding: 28px 36px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+}}
+.login-notice p {{ margin: 0; color: var(--muted); }}
+</style>
+<script>
+(function () {{
+  var theme = 'dark';
+  try {{
+    var stored = window.localStorage.getItem('paddleocr.uiTheme');
+    if (stored === 'light' || stored === 'dark') {{
+      theme = stored;
+    }}
+  }} catch (error) {{}}
+  var root = document.documentElement;
+  root.setAttribute('data-theme', theme);
+  root.classList.toggle('dark', theme === 'dark');
+  root.style.colorScheme = theme;
+}})();
+</script>
+</head>
+<body>
+<div class="login-notice"><p>登录成功，正在跳转...</p></div>
+<script>
+document.cookie = "{_COOKIE_NAME}={session_id}; path=/; max-age={max_age}; SameSite=Lax";
+window.location.href = "/";
+</script>
+</body></html>"""
+
+
 def get_current_user(request: Request) -> dict:
     session_id = request.cookies.get(_COOKIE_NAME)
     if not session_id:
@@ -131,15 +199,7 @@ async def callback(request: Request):
 
         # 通过 HTML 页面设置 cookie 并跳转（避免浏览器丢弃重定向中的 Set-Cookie）
         from starlette.responses import HTMLResponse
-        html = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>登录成功</title></head>
-<body>
-<p>登录成功，正在跳转...</p>
-<script>
-document.cookie = "{_COOKIE_NAME}={session_id}; path=/; max-age={settings.session_expire_hours * 3600}; SameSite=Lax";
-window.location.href = "/";
-</script>
-</body></html>"""
+        html = build_callback_html(session_id, settings.session_expire_hours * 3600)
         return HTMLResponse(content=html)
 
     except Exception as e:

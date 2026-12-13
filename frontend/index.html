@@ -1,9 +1,26 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>PaddleOCR Web UI</title>
+  <script>
+    (function () {
+      var theme = 'dark'
+      try {
+        var stored = window.localStorage.getItem('paddleocr.uiTheme')
+        if (stored === 'light' || stored === 'dark') {
+          theme = stored
+        }
+      } catch (error) {
+        // 存储不可用时保持默认深色
+      }
+      var root = document.documentElement
+      root.setAttribute('data-theme', theme)
+      root.classList.toggle('dark', theme === 'dark')
+      root.style.colorScheme = theme
+    })()
+  </script>
 </head>
 <body>
   <div id="app"></div>

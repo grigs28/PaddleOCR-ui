@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { JSDOM } from 'jsdom'
+
+import {
+  DEFAULT_THEME,
+  THEME_STORAGE_KEY,
+  applyTheme,
+  normalizeTheme,
+  readStoredTheme,
+  toggleTheme,
+  writeStoredTheme,
+} from '../src/utils/uiTheme.js'
+
+const readSource = (relativePath) => readFileSync(
+  fileURLToPath(new URL(relativePath, import.meta.url)),
+  'utf8',
+)
+
+const createMemoryStorage = (initial = {}) => {
+  const data = new Map(Object.entries(initial))
+  return {
+    getItem(key) {
+      return data.has(key) ? data.get(key) : null
+    },
+    setItem(key, value) {
+      data.set(key, String(value))
+    },
+  }
+}
+
+const createRoot = () => new JSDOM('<!doctype html><html></html>').window.document.documentElement
+
+test('normalizeTheme 只接受 light/dark，其余回退深色', () => {
+  assert.equal(DEFAULT_THEME, 'dark')
+  assert.equal(THEME_STORAGE_KEY, 'paddleocr.uiTheme')
+  assert.equal(normalizeTheme('light'), 'light')
+  assert.equal(normalizeTheme('DARK'), 'dark')
+  assert.equal(normalizeTheme('dark'), 'dark')
+  assert.equal(normalizeTheme('system'), 'dark')
+  assert.equal(normalizeTheme(null), 'dark')
+  assert.equal(normalizeTheme(undefined), 'dark')
+})
+
+test('存储读取异常或非法值回退深色', () => {
+  const throwing = {
+    getItem() { throw new Error('denied') },
+    setItem() { throw new Error('denied') },
+  }
+  assert.equal(readStoredTheme(throwing), 'dark')
+  assert.equal(readStoredTheme(createMemoryStorage()), 'dark')
+  assert.equal(readStoredTheme(createMemoryStorage({ [THEME_STORAGE_KEY]: 'light' })), 'light')
+  assert.equal(readStoredTheme(createMemoryStorage({ [THEME_STORAGE_KEY]: 'system' })), 'dark')
+})
+
+test('存储写入异常返回 false，成功写入归一化值', () => {
+  const throwing = {
+    getItem() { throw new Error('denied') },
+    setItem() { throw new Error('denied') },
+  }
+  assert.equal(writeStoredTheme('light', throwing), false)
+
+  const storage = createMemoryStorage()
+  assert.equal(writeStoredTheme('LIGHT', storage), true)
+  assert.equal(storage.getItem(THEME_STORAGE_KEY), 'light')
+})
+
+test('全局 localStorage getter 抛异常时（未传 storage）安全回退', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    get() { throw new Error('denied') },
+  })
+  try {
+    assert.equal(readStoredTheme(), 'dark')
+    assert.equal(writeStoredTheme('light'), false)
+  } finally {
+    if (original) {
+      Object.defineProperty(globalThis, 'localStorage', original)
+    } else {
+      delete globalThis.localStorage
+    }
+  }
+})
+
+test('applyTheme 同步 data-theme、html.dark 与 color-scheme', () => {
+  const root = createRoot()
+  assert.equal(applyTheme('light', root), 'light')
+  assert.equal(root.dataset.theme, 'light')
+  assert.equal(root.classList.contains('dark'), false)
+  assert.equal(root.style.colorScheme, 'light')
+
+  assert.equal(applyTheme('dark', root), 'dark')
+  assert.equal(root.dataset.theme, 'dark')
+  assert.equal(root.classList.contains('dark'), true)
+  assert.equal(root.style.colorScheme, 'dark')
+
+  assert.equal(applyTheme('system', root), 'dark')
+  assert.equal(root.dataset.theme, 'dark')
+})
+
+test('toggleTheme 在深浅之间切换', () => {
+  assert.equal(toggleTheme('dark'), 'light')
+  assert.equal(toggleTheme('light'), 'dark')
+  assert.equal(toggleTheme('system'), 'light')
+})
+
+test('useTheme 初始化、切换与写入失败降级', async () => {
+  const dom = new JSDOM('<!doctype html><html data-theme="dark" class="dark"><body></body></html>')
+  const storage = createMemoryStorage({ [THEME_STORAGE_KEY]: 'light' })
+  globalThis.document = dom.window.document
+  globalThis.localStorage = storage
+
+  try {
+    const { initTheme, useTheme } = await import('../src/composables/useTheme.js?theme-sync')
+    assert.equal(initTheme(), 'light')
+    assert.equal(dom.window.document.documentElement.dataset.theme, 'light')
+    assert.equal(dom.window.document.documentElement.classList.contains('dark'), false)
+    assert.equal(dom.window.document.documentElement.style.colorScheme, 'light')
+
+    const themeApi = useTheme()
+    assert.equal(themeApi.theme.value, 'light')
+    assert.equal(themeApi.isDark.value, false)
+
+    themeApi.toggleTheme()
+    assert.equal(themeApi.theme.value, 'dark')
+    assert.equal(themeApi.isDark.value, true)
+    assert.equal(dom.window.document.documentElement.dataset.theme, 'dark')
+    assert.equal(storage.getItem(THEME_STORAGE_KEY), 'dark')
+
+    themeApi.setTheme('light')
+    assert.equal(themeApi.theme.value, 'light')
+    assert.equal(storage.getItem(THEME_STORAGE_KEY), 'light')
+
+    // 幂等：再次初始化不覆盖当前会话状态
+    assert.equal(initTheme(), 'light')
+  } finally {
+    delete globalThis.document
+    delete globalThis.localStorage
+  }
+})
+
+test('localStorage 写入失败时仍完成本次视觉切换', async () => {
+  const dom = new JSDOM('<!doctype html><html data-theme="dark" class="dark"><body></body></html>')
+  globalThis.document = dom.window.document
+  globalThis.localStorage = {
+    getItem() { throw new Error('denied') },
+    setItem() { throw new Error('denied') },
+  }
+
+  try {
+    const { useTheme } = await import('../src/composables/useTheme.js?theme-write-fail')
+    const themeApi = useTheme()
+    assert.equal(themeApi.theme.value, 'dark')
+    themeApi.setTheme('light')
+    assert.equal(themeApi.theme.value, 'light')
+    assert.equal(dom.window.document.documentElement.dataset.theme, 'light')
+  } finally {
+    delete globalThis.document
+    delete globalThis.localStorage
+  }
+})
+
+test('index.html 首帧默认深色并内联主题引导', () => {
+  const html = readSource('../index.html')
+  assert.match(html, /<html[^>]*data-theme="dark"/)
+  assert.match(html, /<html[^>]*class="dark"/)
+  assert.match(html, /<script>/)
+  assert.ok(html.includes(THEME_STORAGE_KEY))
+  assert.match(html, /localStorage\.getItem/)
+  assert.match(html, /colorScheme/)
+})
+
+test('main.js 按顺序接入 Element Plus 深色并在挂载前初始化主题', () => {
+  const source = readSource('../src/main.js')
+  const elementPlusIndex = source.indexOf('element-plus/dist/index.css')
+  const darkVarsIndex = source.indexOf('element-plus/theme-chalk/dark/css-vars.css')
+  const styleIndex = source.indexOf('./style.css')
+
+  assert.ok(elementPlusIndex >= 0, '缺少 Element Plus 主样式')
+  assert.ok(darkVarsIndex > elementPlusIndex, '深色变量必须在主样式之后')
+  assert.ok(styleIndex > darkVarsIndex, '项目样式必须在深色变量之后')
+
+  const initIndex = source.indexOf('initTheme()')
+  const mountIndex = source.indexOf('app.mount')
+  assert.ok(initIndex >= 0, '缺少 initTheme() 调用')
+  assert.ok(mountIndex > initIndex, 'initTheme() 必须在挂载前调用')
+})
+
+test('style.css 提供双主题 token 与 Element Plus 根映射', () => {
+  const css = readSource('../src/style.css')
+  assert.ok(css.includes("html[data-theme='dark']"))
+  for (const token of ['--ocr-pdf-overlay', '--ocr-font-display', '--ocr-code-bg', '--ocr-scrollbar']) {
+    assert.ok(css.includes(token), `缺少 token ${token}`)
+  }
+
+  const rootBlock = css.slice(css.indexOf(':root'), css.indexOf('}', css.indexOf(':root')))
+  assert.ok(rootBlock.includes('--el-color-primary: var(--ocr-accent)'), 'Element Plus 主色应提升到 :root')
+
+  const darkStart = css.indexOf("html[data-theme='dark']")
+  const darkBlock = css.slice(darkStart, css.indexOf('}', darkStart))
+  assert.ok(darkBlock.includes('--ocr-page: #0b1220'))
+  assert.ok(!darkBlock.includes('--ocr-pdf-overlay'), 'PDF 热点色不应被深色块覆盖')
+})

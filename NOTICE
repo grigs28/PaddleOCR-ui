@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.5.12
+PaddleOCR Web UI v1.6.0
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -32,6 +32,9 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-13  v1.6.0 新增默认深色双主题核心与顶栏切换：首帧内联引导、
+           全局 --ocr-* token、Element Plus 深色变量与根映射、登录页和
+           SSO 回调中间页主题化；认证、权限与外部 API 不变，无新增依赖。
 2026-12-13  v1.5.12 修正 watchdog 默认失败阈值：N 次检查之间只有 N-1 个
            间隔，13 次实际仅 60 秒；改为 14 次检查 = 13 × 5 = 65 秒，
            严格大于 startup 重试上限 60 秒，stop 语义与 owner_verified

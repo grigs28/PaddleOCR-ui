@@ -4,6 +4,20 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.0] - 2026-12-13
+
+### 新增
+- 默认深色双主题核心：首次访问、无存储值、非法值或 `localStorage` 不可读/不可写时均回退深色；顶栏新增太阳/月亮图标按钮切换深浅色，显式选择写入 `paddleocr.uiTheme` 并在刷新后保持。
+- `index.html` 在样式生效前执行首帧内联引导脚本，同步 `data-theme`、`html.dark` 与 `color-scheme`，避免深色页面闪白或浅色用户先看到深色。
+- `uiTheme.js` / `useTheme.js` 提供可测试的主题归一化、安全存储读写、根标志应用与模块级主题单例；存储访问异常不阻断应用启动或本次切换。
+- `style.css` 补齐双主题 `--ocr-*` 语义 token（状态、代码、表格、PDF 舞台/白纸/热点、阴影、焦点、滚动条、展示字体），并将 Element Plus 青绿主色与深色表面映射提升到 `:root`，Teleport 到 `body` 的 Select、Dialog 等浮层同步继承。
+- 登录页与 SSO 回调成功中间页纳入主题呈现：默认深色，合法浅色选择可恢复；认证、Cookie 与跳转语义逐字保持不变。
+
+### 测试
+- 新增前端 `uiTheme.test.js`（11 项）与后端 `test_auth_callback_theme.py`（5 项）；前端 124 项、后端 78 项（1 skip）全部通过，生产构建成功。
+- 本机 Chrome 生产预览冒烟：无存储首帧深色（页面背景 `rgb(11, 18, 32)`）、`light` 刷新保持浅色、按钮切换同步存储与三个根标志、Element Plus Select/Dialog 深色表面、`localStorage` 禁用时无未捕获异常。
+- 刀隶体 `@font-face` 与 `--ocr-font-display` 已就位，字体文件注入与品牌排版由后续任务接线；当前回退现有中文黑体栈。
+
 ## [1.5.12] - 2026-12-13
 
 ### 修复
