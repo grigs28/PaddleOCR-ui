@@ -85,9 +85,9 @@ html[data-theme='dark'] {
   --ocr-input-bg: #131c2e;
   --ocr-border: rgba(148, 163, 184, 0.22);
   --ocr-border-strong: rgba(148, 163, 184, 0.35);
-  --ocr-text: #e6edf7;
-  --ocr-muted: #93a4bd;
-  --ocr-muted-weak: #7a8ba5;
+  --ocr-text: #ffffff;
+  --ocr-muted: #cfd9e8;
+  --ocr-muted-weak: #b6c4d8;
   --ocr-text-inverse: #e6edf7;
   --ocr-success: #6ee7b7;
   --ocr-success-bg: rgba(45, 212, 191, 0.14);

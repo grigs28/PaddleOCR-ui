@@ -317,6 +317,31 @@ test('深色 EP 选中态文字/图标与表面使用语义 token', () => {
   )
 })
 
+test('深色主题文字提亮为主白/次浅灰蓝，状态色不被刷白，浅色不变', () => {
+  const css = readSource('../src/style.css')
+  const rootBlock = css.slice(css.indexOf(':root'), css.indexOf('}', css.indexOf(':root')))
+  assert.match(rootBlock, /--ocr-text:\s*#16283f;/, '浅色主文字必须保持 #16283f')
+  assert.match(rootBlock, /--ocr-muted:\s*#5d6b7e;/, '浅色次文字必须保持 #5d6b7e')
+  assert.match(rootBlock, /--ocr-muted-weak:\s*#9aa7b4;/, '浅色弱文字必须保持 #9aa7b4')
+
+  const darkStart = css.indexOf("html[data-theme='dark']")
+  const darkBlock = css.slice(darkStart, css.indexOf('}', darkStart))
+  assert.match(darkBlock, /--ocr-text:\s*#ffffff;/, '深色主文字必须为纯白 #ffffff')
+  assert.match(darkBlock, /--ocr-muted:\s*#cfd9e8;/, '深色次文字必须为 #cfd9e8')
+  assert.match(darkBlock, /--ocr-muted-weak:\s*#b6c4d8;/, '深色弱文字必须为 #b6c4d8')
+
+  // 状态色保持原有语义，不得被提亮成白色。
+  assert.match(darkBlock, /--ocr-success:\s*#6ee7b7;/, '深色成功色必须保持 #6ee7b7')
+  assert.match(darkBlock, /--ocr-danger:\s*#ff7b72;/, '深色危险色必须保持 #ff7b72')
+  assert.match(darkBlock, /--ocr-warning:\s*#f3c97e;/, '深色警告色必须保持 #f3c97e')
+  assert.match(darkBlock, /--ocr-warning-text:\s*#f3c97e;/, '深色警告文字必须保持 #f3c97e')
+  assert.equal(
+    /--ocr-(?:success|danger|warning|warning-text|success-bg|danger-bg|warning-bg):\s*#ffffff\b/i.test(darkBlock),
+    false,
+    '状态色 token 不得改为白色',
+  )
+})
+
 test('style.css 不再保留无引用的 --primary-color/--bg-color 死 token', () => {
   const css = readSource('../src/style.css')
   assert.equal(css.includes('--primary-color:'), false, '--primary-color 已无引用，应删除')
