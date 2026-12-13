@@ -4,6 +4,22 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.7.2] - 2026-12-13
+
+### 变更
+- 顶栏品牌名右侧新增主按钮“＋ 新建解析”，所有登录用户可用；点击先把页签切到“上传任务”，再打开整页解析视图。
+- upload store 新增 `parseOpen`、`openParse()`、`closeParse()`；`TaskWorkspace` 在 `parseOpen` 为真时整页渲染 `UploadArea`，否则渲染原三栏工作台，不新增路由，WebSocket 连接与已选任务状态保持。
+- 左侧任务栏移除上传区，标题与折叠标签改为“任务队列”，队列占满左栏；上传与参数设置只出现在整页解析视图。
+- 解析页只接 `@close` 返回任务队列；`submitted` 事件与提交结果接线留到 Task 4，本版本不引入未使用处理器。
+- 顶栏在 `max-width: 900px` 收紧间距并禁止页签/用户名换行，避免新增按钮在窄屏把文字挤成多行。
+- 未修改 OCR API、任务模型、权限、上传规则与 `style.css`。
+
+### 测试
+- 前端 `node --test tests/*.test.js`：178 项通过（新增 7 项 `parseEntry` 契约：store 状态切换、左栏 queue-only、`parseOpen` 整页分支仅接 `close`、顶栏按钮位置与先切页签后打开、窄屏顶栏不换行）。
+- 生产构建成功。
+- 真实 Chrome（Playwright + mock API）1440×900 与 760×1000：左栏无上传框/文件输入、标题为“任务队列”；打开解析页后工作台卸载并可整页渲染；返回后选中任务与 `demo.png` 保持；两种宽度均无横向滚动、无未捕获异常。截图与脚本见 `/tmp/ocr-parse-task3/`。
+- 本任务未 push、未部署 08、未合并 master。
+
 ## [1.7.1] - 2026-12-13
 
 ### 变更

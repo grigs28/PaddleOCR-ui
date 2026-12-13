@@ -3,6 +3,7 @@
     <el-header class="app-header">
       <div class="app-header-start">
         <h2 class="app-brand">PaddleOCR</h2>
+        <el-button type="primary" class="parse-entry" @click="openParsePage">＋ 新建解析</el-button>
         <button
           type="button"
           class="theme-toggle"
@@ -78,6 +79,7 @@ import { useRouter } from 'vue-router'
 import axios from 'axios'
 import MarkdownIt from 'markdown-it'
 import { useUserStore } from '../stores/user'
+import { useUploadStore } from '../stores/upload'
 import { useTheme } from '../composables/useTheme.js'
 import TaskWorkspace from './TaskWorkspace.vue'
 import FileManagement from './FileManagement.vue'
@@ -85,6 +87,7 @@ import ApiGuide from './ApiGuide.vue'
 import AdminPanel from './AdminPanel.vue'
 
 const userStore = useUserStore()
+const uploadStore = useUploadStore()
 const router = useRouter()
 const { isDark, toggleTheme } = useTheme()
 const activeTab = ref('workspace')
@@ -97,6 +100,11 @@ onMounted(() => {
   userStore.fetchUser()
   axios.get('/api/version').then(({ data }) => { versionInfo.value = data }).catch(() => {})
 })
+
+const openParsePage = () => {
+  activeTab.value = 'workspace'
+  uploadStore.openParse()
+}
 
 const showChangelog = async () => {
   changelogVisible.value = true
@@ -224,4 +232,25 @@ const handleLogout = async () => {
 .changelog-body :deep(ul) { padding-left: 20px; margin: 6px 0; }
 .changelog-body :deep(a) { color: var(--ocr-accent); }
 .changelog-body :deep(.changelog-error) { color: var(--ocr-danger); }
+
+/* 窄屏收紧顶栏间距，避免“新建解析”按钮加入后页签/用户名换行 */
+@media (max-width: 900px) {
+  .app-header {
+    padding: 0 12px;
+  }
+
+  .app-header-start {
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .app-user {
+    white-space: nowrap;
+  }
+
+  .app-nav :deep(.el-tabs__item) {
+    padding: 0 10px;
+    white-space: nowrap;
+  }
+}
 </style>

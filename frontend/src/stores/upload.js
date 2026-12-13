@@ -1,12 +1,12 @@
 import { defineStore } from 'pinia'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
-import { appendTaskOptions } from '../utils/taskForm'
+import { appendTaskOptions } from '../utils/taskForm.js'
 import {
   buildPpocrv6TogglePayload,
   isPpocrv6Enabled,
   resolveEngineSelection,
-} from '../utils/engineCapabilities'
+} from '../utils/engineCapabilities.js'
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024 // 1GB
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'jpg', 'jpeg', 'png', 'bmp', 'tiff', 'tif', 'webp', 'doc', 'docx', 'odt', 'rtf', 'xls', 'xlsx', 'ods', 'csv', 'ppt', 'pptx', 'odp', 'txt', 'html', 'htm', 'dwg', 'dxf'])
@@ -30,6 +30,7 @@ export const useUploadStore = defineStore('upload', {
     ppocrv6Enabled: false,      // 全局开关（普通用户只读；关闭时 v6 不可选）
     ppocrv6Loaded: false,
     ppocrv6Saving: false,
+    parseOpen: false,           // 新建解析整页视图是否打开
   }),
   getters: {
     pendingFiles: (state) => state.files.filter(f => f.status === 'pending'),
@@ -52,6 +53,12 @@ export const useUploadStore = defineStore('upload', {
     },
   },
   actions: {
+    openParse() {
+      this.parseOpen = true
+    },
+    closeParse() {
+      this.parseOpen = false
+    },
     async fetchEngineCapabilities() {
       try {
         const { data } = await axios.get('/api/v1/engines/capabilities')
@@ -123,7 +130,7 @@ export const useUploadStore = defineStore('upload', {
         return
       }
       this.uploading = true
-      const { useTaskStore } = await import('./task')
+      const { useTaskStore } = await import('./task.js')
       const taskStore = useTaskStore()
 
       const pending = this.files.filter(f => f.status === 'pending')

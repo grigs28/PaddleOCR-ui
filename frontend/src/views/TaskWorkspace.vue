@@ -1,34 +1,31 @@
 <template>
-  <div class="ocr-workbench" :class="{ 'is-left-collapsed': leftCollapsed }">
-    <!-- 左栏：上传设置 + 任务队列（可折叠为窄展开栏） -->
+  <UploadArea v-if="uploadStore.parseOpen" @close="uploadStore.closeParse()" />
+  <div v-else class="ocr-workbench" :class="{ 'is-left-collapsed': leftCollapsed }">
+    <!-- 左栏：任务队列（可折叠为窄展开栏） -->
     <aside id="ocr-left-pane" class="ocr-pane ocr-queue-pane">
       <div v-if="leftCollapsed" class="ocr-queue-rail">
         <button type="button" class="ocr-queue-rail-toggle"
-          aria-label="展开上传与队列栏" aria-expanded="false" aria-controls="ocr-left-pane"
-          title="展开上传与队列栏" @click="toggleLeftRail">
+          aria-label="展开任务队列栏" aria-expanded="false" aria-controls="ocr-left-pane"
+          title="展开任务队列栏" @click="toggleLeftRail">
           <el-icon><Expand /></el-icon>
-          <span class="ocr-queue-rail-label">上传与队列</span>
+          <span class="ocr-queue-rail-label">任务队列</span>
         </button>
       </div>
       <template v-else>
         <header class="ocr-pane-header">
           <div class="ocr-pane-heading">
-            <h2 class="ocr-pane-title">上传与队列</h2>
+            <h2 class="ocr-pane-title">任务队列</h2>
             <span class="ocr-pane-count">{{ taskStore.sortedTasks.length || 0 }}</span>
           </div>
           <div class="ocr-pane-heading ocr-pane-heading-end">
-            <span class="ocr-pane-note">单文件 ≤ 1GB</span>
             <button type="button" class="ocr-rail-toggle"
-              aria-label="收起上传与队列栏" aria-expanded="true" aria-controls="ocr-left-pane"
-              title="收起上传与队列栏" @click="toggleLeftRail">
+              aria-label="收起任务队列栏" aria-expanded="true" aria-controls="ocr-left-pane"
+              title="收起任务队列栏" @click="toggleLeftRail">
               <el-icon><Fold /></el-icon>
             </button>
           </div>
         </header>
         <div class="ocr-pane-body ocr-queue-pane-body">
-          <div class="ocr-upload-block">
-            <UploadArea />
-          </div>
           <TaskQueue />
         </div>
       </template>
@@ -87,6 +84,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Expand, Fold } from '@element-plus/icons-vue'
 import { useTaskStore } from '../stores/task'
+import { useUploadStore } from '../stores/upload'
 import { useWebSocket } from '../composables/useWebSocket'
 import { statusText } from '../utils/format'
 import { normalizeOcrResult } from '../utils/ocrResult'
@@ -100,6 +98,7 @@ const ENGINE_LABELS = { mineru: 'MinerU', vl16: 'PaddleOCR-VL', vl18: 'PaddleOCR
 const LEFT_RAIL_STORAGE_KEY = 'paddleocr.workbench.leftCollapsed'
 
 const taskStore = useTaskStore()
+const uploadStore = useUploadStore()
 // WebSocket 只允许在整个工作区挂载一次
 useWebSocket()
 
