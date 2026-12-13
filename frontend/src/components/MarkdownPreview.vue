@@ -341,7 +341,7 @@ async function copyResult() {
   overflow: auto;
   padding: 16px;
   border-radius: 4px;
-  background: #ffffff;
+  background: var(--ocr-panel);
 }
 
 .markdown-pager {
@@ -350,7 +350,7 @@ async function copyResult() {
   align-items: center;
   gap: 6px;
   margin-bottom: 8px;
-  color: #5d6b7e;
+  color: var(--ocr-muted);
   font-size: 12px;
 }
 
@@ -361,22 +361,22 @@ async function copyResult() {
   width: 24px;
   height: 24px;
   padding: 0;
-  border: 1px solid #d7dee7;
+  border: 1px solid var(--ocr-border);
   border-radius: 6px;
-  background: #ffffff;
-  color: #33475f;
+  background: var(--ocr-panel);
+  color: var(--ocr-text);
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
 }
 
 .markdown-pager-btn:hover:not(:disabled) {
-  border-color: #0d7377;
-  color: #0d7377;
+  border-color: var(--ocr-accent);
+  color: var(--ocr-accent);
 }
 
 .markdown-pager-btn:disabled {
-  color: #b7c2cd;
+  color: var(--ocr-muted-weak);
   cursor: not-allowed;
 }
 
@@ -399,7 +399,7 @@ async function copyResult() {
 
 .markdown-empty {
   padding: 40px 16px;
-  color: #c0c4cc;
+  color: var(--ocr-muted-weak);
   font-size: 13px;
   text-align: center;
 }
@@ -422,22 +422,22 @@ async function copyResult() {
 }
 
 .markdown-block:hover {
-  background: #f5f9f9;
+  background: var(--ocr-accent-soft);
 }
 
 .markdown-block:focus-visible {
-  border-color: rgba(13, 115, 119, 0.55);
+  border-color: var(--ocr-pdf-overlay-border);
 }
 
 .markdown-block.is-active {
-  border-color: rgba(13, 115, 119, 0.65);
-  background: #e6f2f1;
-  box-shadow: inset 0 0 0 1px rgba(13, 115, 119, 0.25);
+  border-color: var(--ocr-pdf-overlay-border);
+  background: var(--ocr-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--ocr-pdf-overlay);
 }
 
 .markdown-block-label {
   margin-bottom: 4px;
-  color: #0d7377;
+  color: var(--ocr-accent);
   font-family: var(--ocr-font-mono, ui-monospace, monospace);
   font-size: 11px;
   letter-spacing: 0.02em;
@@ -447,23 +447,28 @@ async function copyResult() {
 .markdown-body {
   font-size: 14px;
   line-height: 1.7;
-  color: #303133;
+  color: var(--ocr-text);
 }
-.markdown-body h1 { font-size: 22px; margin: 20px 0 10px; padding-bottom: 6px; border-bottom: 1px solid #e4e7ed; }
-.markdown-body h2 { font-size: 18px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #ebeef5; }
-.markdown-body h3 { font-size: 16px; margin: 14px 0 6px; }
-.markdown-body h4, .markdown-body h5, .markdown-body h6 { font-size: 14px; margin: 10px 0 4px; }
-.markdown-body p { margin: 8px 0; }
-.markdown-body ul, .markdown-body ol { padding-left: 24px; margin: 8px 0; }
-.markdown-body li { margin: 4px 0; }
-.markdown-body blockquote { margin: 8px 0; padding: 8px 16px; border-left: 4px solid #dcdfe6; background: #f5f7fa; color: #606266; }
-.markdown-body code { background: #f5f7fa; padding: 2px 6px; border-radius: 3px; font-size: 13px; color: #e96900; }
-.markdown-body pre { background: #fafafa; padding: 12px; border-radius: 4px; overflow-x: auto; margin: 8px 0; }
-.markdown-body pre code { background: none; padding: 0; color: inherit; }
-.markdown-body img { max-width: 100%; height: auto; margin: 8px 0; }
-.markdown-body hr { border: none; border-top: 1px solid #e4e7ed; margin: 16px 0; }
+
+/* v-html 注入的子元素没有 scopeId，必须用 :deep() 才能真正命中。 */
+.markdown-body :deep(h1) { font-size: 22px; margin: 20px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--ocr-border); }
+.markdown-body :deep(h2) { font-size: 18px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--ocr-border); }
+.markdown-body :deep(h3) { font-size: 16px; margin: 14px 0 6px; }
+.markdown-body :deep(h4),
+.markdown-body :deep(h5),
+.markdown-body :deep(h6) { font-size: 14px; margin: 10px 0 4px; }
+.markdown-body :deep(p) { margin: 8px 0; }
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) { padding-left: 24px; margin: 8px 0; }
+.markdown-body :deep(li) { margin: 4px 0; }
+.markdown-body :deep(blockquote) { margin: 8px 0; padding: 8px 16px; border-left: 4px solid var(--ocr-border-strong); background: var(--ocr-panel-sub); color: var(--ocr-muted); }
+.markdown-body :deep(code) { background: var(--ocr-inline-code-bg); padding: 2px 6px; border-radius: 3px; font-size: 13px; color: var(--ocr-inline-code-text); }
+.markdown-body :deep(pre) { background: var(--ocr-code-bg); padding: 12px; border-radius: 4px; overflow-x: auto; margin: 8px 0; color: var(--ocr-code-text); }
+.markdown-body :deep(pre code) { background: none; padding: 0; color: inherit; }
+.markdown-body :deep(img) { max-width: 100%; height: auto; margin: 8px 0; }
+.markdown-body :deep(hr) { border: none; border-top: 1px solid var(--ocr-border); margin: 16px 0; }
 /* 表格样式 — 单线；消毒后仍需保留正常表格 */
-.markdown-body table {
+.markdown-body :deep(table) {
   width: 100%;
   border-collapse: collapse;
   border: none;
@@ -472,29 +477,29 @@ async function copyResult() {
   font-size: 13px;
   table-layout: auto;
 }
-.markdown-body table th,
-.markdown-body table td {
-  border: 1px solid #dcdfe6;
+.markdown-body :deep(table th),
+.markdown-body :deep(table td) {
+  border: 1px solid var(--ocr-border);
   padding: 8px 12px;
   text-align: left;
   vertical-align: top;
   word-break: break-word;
 }
-.markdown-body table th {
-  background: #f5f7fa;
+.markdown-body :deep(table th) {
+  background: var(--ocr-table-head-bg);
   font-weight: 600;
-  color: #303133;
+  color: var(--ocr-text);
 }
-.markdown-body table tr:hover td {
-  background: #f5f7fa;
+.markdown-body :deep(table tr:hover td) {
+  background: var(--ocr-accent-soft);
 }
-.markdown-body table tr:nth-child(even) td {
-  background: #fafafa;
+.markdown-body :deep(table tr:nth-child(even) td) {
+  background: var(--ocr-zebra-bg);
 }
-.markdown-body table tr:nth-child(even):hover td {
-  background: #f5f7fa;
+.markdown-body :deep(table tr:nth-child(even):hover td) {
+  background: var(--ocr-accent-soft);
 }
-.markdown-body table td[style*="text-align: center"] {
+.markdown-body :deep(table td[style*="text-align: center"]) {
   text-align: center;
 }
 </style>

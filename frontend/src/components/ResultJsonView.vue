@@ -74,6 +74,7 @@ defineExpose({ getCopyText })
   display: flex;
   flex-direction: column;
   min-height: 100%;
+  background: var(--ocr-panel);
 }
 
 .result-json-meta {
@@ -82,12 +83,12 @@ defineExpose({ getCopyText })
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 8px;
-  color: #5d6b7e;
+  color: var(--ocr-muted);
   font-size: 12px;
 }
 
 .result-json-download {
-  color: #0d7377;
+  color: var(--ocr-accent);
   text-decoration: none;
   white-space: nowrap;
 }
@@ -98,6 +99,10 @@ defineExpose({ getCopyText })
 
 .result-json-pre {
   margin: 0;
+  padding: 12px;
+  border-radius: 4px;
+  background: var(--ocr-code-bg);
+  color: var(--ocr-code-text);
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
@@ -107,7 +112,7 @@ defineExpose({ getCopyText })
 
 .result-json-empty {
   padding: 40px 16px;
-  color: #8a97a6;
+  color: var(--ocr-muted-weak);
   font-size: 13px;
   text-align: center;
 }
@@ -115,15 +120,15 @@ defineExpose({ getCopyText })
 .result-json-warning {
   margin-top: 10px;
   padding: 8px 10px;
-  border: 1px solid #f0d9a8;
+  border: 1px solid var(--ocr-warning);
   border-radius: 6px;
-  background: #fdf6e8;
-  color: #8a641c;
+  background: var(--ocr-warning-bg);
+  color: var(--ocr-warning-text);
   font-size: 12px;
   line-height: 1.6;
 }
 
 .result-json-warning a {
-  color: #0d7377;
+  color: var(--ocr-accent);
 }
 </style>

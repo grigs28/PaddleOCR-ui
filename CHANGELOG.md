@@ -4,6 +4,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.6.3] - 2026-12-13
+
+### 变更
+- Markdown 结果区接入双主题：v-html 动态子元素的 h1/h2/table/th/td/pre/code/blockquote 等规则改用 `:deep()`，修复 scoped 选择器对注入 HTML 不命中的问题；结果面板、翻页器、正文、标题分隔线、引用、行内代码、代码块、表头、斑马纹、表格边框、分隔线与空态全部改用 `--ocr-*` 语义 token。
+- 块视图 hover 使用 `--ocr-accent-soft`，选中块使用 `--ocr-accent-soft` 背景与固定 `--ocr-pdf-overlay-border` / `--ocr-pdf-overlay` 描边；Markdown 内原始图片不做反色处理。
+- JSON 结果区：结果背景、元信息、下载链接、JSON 文本与空态改用 panel/muted/code 语义 token，截断警告块使用 `--ocr-warning-bg` / `--ocr-warning-text`，边框使用 `--ocr-warning`；JSON 投影与按页分页逻辑不变。
+
+### 测试
+- 新增前端 `themeResult.test.js`（6 项源码契约）：锁定 `:deep()` 命中、旧浅色字面量清零、结果区/块选中/表格/代码/引用/JSON token 与图片不反色；前端 142 项全部通过，生产构建成功。
+- 本机 Chrome 生产预览 + mock Markdown/JSON 任务：深浅两主题 computed style 校验结果区、正文、标题边框、表头、斑马纹、代码块、行内代码、引用、分隔线与截断警告颜色；XSS payload 被消毒且未执行，`data:image` 图片正常保留。截图 `/tmp/ocr-theme-task4/`。
+
 ## [1.6.2] - 2026-12-13
 
 ### 变更
