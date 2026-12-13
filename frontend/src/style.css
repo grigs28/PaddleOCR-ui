@@ -7,8 +7,6 @@
 }
 
 :root {
-  --primary-color: #409eff;
-  --bg-color: #f5f7fa;
   --header-height: 60px;
 
   /* BiaoShu 浅色工作台视觉变量 */
@@ -125,11 +123,26 @@ html[data-theme='dark'] {
   --el-bg-color: var(--ocr-page);
   --el-bg-color-overlay: var(--ocr-panel);
   --el-fill-color-light: var(--ocr-panel-sub);
+  /* 表格、输入框等使用 fill-color-blank；EP 深色默认 #141414 偏黑，收回墨蓝面板 */
+  --el-fill-color-blank: var(--ocr-panel);
   --el-text-color-primary: var(--ocr-text);
+  /* 选中态文字/勾选图标落在亮青绿上，必须用深色 on-accent */
+  --el-radio-button-checked-text-color: var(--ocr-on-accent);
+  --el-checkbox-checked-icon-color: var(--ocr-on-accent);
   --el-text-color-regular: var(--ocr-muted);
   --el-border-color: var(--ocr-border);
   --el-border-color-light: var(--ocr-border);
   --el-box-shadow-light: var(--ocr-shadow-float);
+}
+
+/* Element Plus 在组件自身重新声明选中色变量，仅覆盖根变量不生效；
+   深色下必须把 radio/checkbox 组件作用域变量指到 on-accent。 */
+html[data-theme='dark'] .el-radio-button {
+  --el-radio-button-checked-text-color: var(--ocr-on-accent);
+}
+
+html[data-theme='dark'] .el-checkbox {
+  --el-checkbox-checked-icon-color: var(--ocr-on-accent);
 }
 
 /* 仅实心主按钮使用深色 on-accent 文字；text/plain/link 变体保留主色文字 */

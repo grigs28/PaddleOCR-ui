@@ -14,14 +14,17 @@
 - 字体注入脚本源缺失时删除旧目标字体，确保品牌名真正回退系统字体；退出改为 `process.exitCode = 0`，不再提前终止模块。
 - 字体脚本支持 `PADDLEOCR_UI_FONT_DIR` 覆盖目标目录，测试使用临时目录，不再写真实 `frontend/public/fonts`。
 - 全局补齐 `prefers-reduced-motion: reduce`，主题切换与状态过渡不再执行长动画。
+- 深色选中态：`el-radio-button` 选中文字与 `el-checkbox` 勾选标记改用 `--ocr-on-accent`（根变量 + 组件作用域覆盖），消除白字/白图标落在亮青绿上约 1.86:1 的对比度问题。
+- 深色 `--el-fill-color-blank` 映射到 `--ocr-panel`，Element Plus 表格/输入框底色由 `#141414` 收回墨蓝 `#131c2e`。
+- 删除 `style.css` 中已无引用的 `--primary-color` / `--bg-color` 死 token。
 
 ### 变更
 - `frontend/package.json` 声明 Node `>=20.12`（测试使用 `Dirent.parentPath`）。
 
 ### 测试
-- 前端 `node --test tests/*.test.js`：159 项通过（新增/更新深色 Tooltip token、plain 按钮 hover/active 与 :focus 边界、主导航字体、PDF 徽章、字体脚本清理与临时目录、减弱动效契约）。
+- 前端 `node --test tests/*.test.js`：161 项通过（新增/更新深色 Tooltip token、plain 按钮 hover/active 与 :focus 边界、radio/checkbox 选中态、fill-color-blank 与死 token、主导航字体、PDF 徽章、字体脚本清理与临时目录、减弱动效契约）。
 - 后端 `python -m unittest discover -s backend/tests -v`：78 项通过、1 skip。
-- 生产构建成功；真实 Chrome（Playwright + mock API）双主题矩阵 149 项断言全部通过，23 张截图，无意外控制台错误；覆盖旋转页 fixture、Markdown 剪贴板、首帧根标志采样、更新日志错误分支与空日志分支。
+- 生产构建成功；真实 Chrome（Playwright + mock API）双主题矩阵 149 项断言全部通过，23 张截图，无意外控制台错误；覆盖旋转页 fixture、Markdown 剪贴板、首帧根标志采样、更新日志错误分支与空日志分支。发布前修复波 focused 复查 7 项断言（checkbox 勾选色、radio 选中色/底色、表格与输入框背景）全部通过，3 张截图。
 - 未修改 OCR 逻辑、store、API、后端任务行为或依赖版本；本版本未 push、未部署 08、未合并 master。
 
 ## [1.6.5] - 2026-12-13

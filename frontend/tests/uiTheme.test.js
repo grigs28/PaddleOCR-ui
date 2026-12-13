@@ -281,6 +281,48 @@ test('style.css 尊重 prefers-reduced-motion', () => {
   )
 })
 
+test('深色 EP 选中态文字/图标与表面使用语义 token', () => {
+  const css = readSource('../src/style.css')
+  const darkStart = css.indexOf("html[data-theme='dark']")
+  const darkBlock = css.slice(darkStart, css.indexOf('}', darkStart))
+
+  // 选中单选/多选框底为亮青绿，白色文字或勾选图标对比度约 1.86:1。
+  assert.match(
+    darkBlock,
+    /--el-radio-button-checked-text-color:\s*var\(--ocr-on-accent\);/,
+    '深色 radio-button 选中文字必须为 on-accent',
+  )
+  assert.match(
+    darkBlock,
+    /--el-checkbox-checked-icon-color:\s*var\(--ocr-on-accent\);/,
+    '深色 checkbox 勾选图标必须为 on-accent',
+  )
+  // 表格/输入框默认 #141414，应收回墨蓝面板。
+  assert.match(
+    darkBlock,
+    /--el-fill-color-blank:\s*var\(--ocr-panel\);/,
+    '深色 fill-color-blank 必须映射 --ocr-panel',
+  )
+
+  // EP 在组件自身重新声明变量，根变量会被组件级声明覆盖，必须有作用域规则。
+  assert.match(
+    css,
+    /html\[data-theme='dark'\]\s+\.el-radio-button\s*\{[^}]*--el-radio-button-checked-text-color:\s*var\(--ocr-on-accent\)/,
+    '深色 .el-radio-button 作用域必须覆盖选中文字色',
+  )
+  assert.match(
+    css,
+    /html\[data-theme='dark'\]\s+\.el-checkbox\s*\{[^}]*--el-checkbox-checked-icon-color:\s*var\(--ocr-on-accent\)/,
+    '深色 .el-checkbox 作用域必须覆盖勾选图标色',
+  )
+})
+
+test('style.css 不再保留无引用的 --primary-color/--bg-color 死 token', () => {
+  const css = readSource('../src/style.css')
+  assert.equal(css.includes('--primary-color:'), false, '--primary-color 已无引用，应删除')
+  assert.equal(css.includes('--bg-color:'), false, '--bg-color 已无引用，应删除')
+})
+
 test('深色主按钮文字规则只作用于实心按钮变体', () => {
   const css = readSource('../src/style.css')
   assert.ok(
