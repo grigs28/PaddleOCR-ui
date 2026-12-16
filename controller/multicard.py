@@ -23,6 +23,7 @@ from controller.lease import (
     LeaseConflict,
     LeaseError,
     LeaseInfo,
+    LeaseProtocolError,
     LeaseWaitTimeout,
 )
 from controller.multicard_config import CardSpecs
@@ -201,6 +202,7 @@ class EngineSlot:
     last_error: str | None = None
     retry_at: float | None = None
     stop_backoff_s: float | None = None
+    pending_stop: tuple[str, ...] = ()
     managed_without_lease: bool = False
 
     @property
@@ -209,7 +211,9 @@ class EngineSlot:
 
     @property
     def active(self) -> int:
-        return len(self.active_rids) + self.proxy_active
+        # ensure/touch 的 active_rids 与前代理的 proxy_active 覆盖同一批
+        # 请求时不应重复计数；容量统一按两者较大值计算。
+        return max(len(self.active_rids), self.proxy_active)
 
     def summary(self) -> dict:
         return {
@@ -238,6 +242,7 @@ class CardState:
     release_backoff_s: float | None = None
     acquire_task: asyncio.Task | None = field(default=None, repr=False)
     last_error: str | None = None
+    generation: int = 0
 
     def slot(self, engine: str) -> EngineSlot:
         if engine == "vl":
@@ -318,7 +323,7 @@ class MultiCardService:
             raise ServiceDisabledError("控制器已关闭")
         if not self.settings.enabled:
             raise ServiceDisabledError("控制器未启用")
-        if not self.settings.real_actions_allowed:
+        if not self.settings.write_operations_available:
             raise WriteUnavailableError("写操作不可用")
 
     def _allowed_gpus(self, engine: str) -> tuple[int, ...]:
@@ -411,6 +416,16 @@ class MultiCardService:
             for card in self._cards.values()
         )
 
+    def _engine_active_allowed_locked(
+        self, engine: str, allowed: tuple[int, ...]
+    ) -> int:
+        allowed_set = set(allowed)
+        return sum(
+            len(card.slot(engine).active_rids)
+            for card in self._cards.values()
+            if card.gpu in allowed_set
+        )
+
     def _engine_inflight_locked(self, engine: str) -> int:
         return sum(
             card.slot(engine).active for card in self._cards.values()
@@ -442,8 +457,11 @@ class MultiCardService:
             self._request_seen.pop(key, None)
 
         capacity = self.settings.instance_capacity
+        allowed = set(self._allowed_gpus(engine))
         candidates: list[tuple[int, int, EngineSlot]] = []
         for card in self._cards.values():
+            if card.gpu not in allowed:
+                continue
             if card.lease is None or card.lease_state != "held":
                 continue
             slot = card.slot(engine)
@@ -563,28 +581,47 @@ class MultiCardService:
         if not isinstance(states, dict):
             states = {}
         now = self._now()
+        write_available = bool(self.settings.write_operations_available)
+        orphans: list[tuple[CardState, str]] = []
         async with self._lock:
             for card in self._cards.values():
                 for engine in ENGINE_ORDER:
                     slot = card.slot(engine)
                     spec = self._engine_spec(card.gpu, engine)
-                    running = all(
-                        str(states.get(name, "")).strip().lower()
-                        in RUNNING_STATES
+                    running_names = [
+                        name
                         for name in spec.containers
-                    )
-                    if running:
-                        # 发现无租约残留容器：暂记为 ready 由 tick 按空闲回收，
-                        # 不允许 ensure 在无租约卡上复用。
-                        slot.state = "ready"
-                        slot.healthy = True
-                        slot.load_done = now
-                        slot.last_activity = now
-                        slot.managed_without_lease = True
+                        if str(states.get(name, "")).strip().lower()
+                        in RUNNING_STATES
+                    ]
+                    slot.healthy = False
+                    slot.load_done = None
+                    slot.last_activity = None
+                    slot.managed_without_lease = False
+                    if running_names:
+                        stop_order = tuple(reversed(running_names))
+                        slot.pending_stop = stop_order
+                        if write_available:
+                            slot.state = "stopping"
+                            orphans.append((card, engine))
+                        else:
+                            # 无写权限时绝不宣称 ready/可复用，保留待停列表
+                            # 供写闸门恢复后的 tick 重试清理。
+                            slot.state = "stop_failed"
+                            slot.last_error = "write_unavailable"
+                            slot.stop_backoff_s = float(
+                                self.settings.stop_retry_base_s
+                            )
+                            slot.retry_at = now
                     else:
                         slot.state = "stopped"
-                        slot.healthy = False
-                        slot.managed_without_lease = False
+                        slot.pending_stop = ()
+                        slot.last_error = None
+                        slot.retry_at = None
+            self._update_state_locked()
+        for card, engine in orphans:
+            await self._force_stop_slot(card, engine)
+        async with self._lock:
             self._update_state_locked()
 
     # ---------------------------------------------------------------- ensure
@@ -648,13 +685,16 @@ class MultiCardService:
         allowed = self._allowed_gpus(engine)
         if not allowed:
             return
+        allowed_set = set(allowed)
         demand = (
-            self._engine_active_count_locked(engine)
+            self._engine_active_allowed_locked(engine, allowed)
             + self._waiters[engine]
         )
         needed = min(len(allowed), max(1, demand))
         provided = 0
         for card in self._cards.values():
+            if card.gpu not in allowed_set:
+                continue
             slot = card.slot(engine)
             if slot.state not in ("waiting_lease", "loading", "ready"):
                 continue
@@ -682,9 +722,11 @@ class MultiCardService:
         slot.healthy = False
         slot.last_error = None
         slot.retry_at = None
+        slot.pending_stop = ()
         slot.managed_without_lease = False
+        generation = card.generation
         task = asyncio.create_task(
-            self._run_slot_load(card, engine, acquire_task)
+            self._run_slot_load(card, engine, acquire_task, generation)
         )
         slot.load_task = task
 
@@ -907,18 +949,55 @@ class MultiCardService:
                 raise EngineLoadTimeoutError("实例健康检查超时")
             await self._sleep(HEALTH_POLL_INTERVAL_S)
 
-    async def _cleanup_partial_start(self, started: list[str]) -> None:
-        for name in reversed(started):
+    async def _cleanup_partial_start(
+        self, card: CardState, engine: str, started: list[str]
+    ) -> bool:
+        """反向停止已启动容器；失败时保留待停列表并标记 stop_failed。"""
+
+        names = tuple(reversed(started))
+        slot = card.slot(engine)
+        if not names:
+            async with self._lock:
+                slot.pending_stop = ()
+            return True
+        remaining: tuple[str, ...] = ()
+        error: str | None = None
+        for index, name in enumerate(names):
             try:
                 await self._backend.stop(name)
-            except Exception:  # noqa: BLE001 - 清理尽力而为
-                pass
+            except asyncio.CancelledError:
+                remaining = names[index:]
+                async with self._lock:
+                    slot.pending_stop = remaining
+                    slot.state = "stop_failed"
+                    slot.healthy = False
+                    slot.last_error = "cleanup_cancelled"
+                    self._update_state_locked()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                remaining = names[index:]
+                error = f"{type(exc).__name__}: {exc}"
+                break
+        async with self._lock:
+            if error is None:
+                slot.pending_stop = ()
+                return True
+            slot.state = "stop_failed"
+            slot.healthy = False
+            slot.pending_stop = remaining
+            slot.last_error = _sanitize(error)
+            base = float(self.settings.stop_retry_base_s)
+            slot.stop_backoff_s = base
+            slot.retry_at = self._now() + base
+            self._update_state_locked()
+            return False
 
     async def _run_slot_load(
         self,
         card: CardState,
         engine: str,
         acquire_task: asyncio.Task | None,
+        generation: int,
     ) -> None:
         slot = card.slot(engine)
         if acquire_task is not None:
@@ -933,7 +1012,12 @@ class MultiCardService:
                 pass
 
         async with self._lock:
-            if card.lease is None:
+            if card.generation != generation:
+                if slot.load_task is asyncio.current_task():
+                    slot.load_task = None
+                self._update_state_locked()
+                return
+            if card.lease is None or card.lease_state != "held":
                 if slot.state == "waiting_lease":
                     slot.state = "stopped"
                     slot.healthy = False
@@ -948,6 +1032,7 @@ class MultiCardService:
                 return
             slot.state = "loading"
             slot.healthy = False
+            slot.pending_stop = ()
             self._update_state_locked()
 
         spec = self._engine_spec(card.gpu, engine)
@@ -958,42 +1043,81 @@ class MultiCardService:
                 started.append(name)
             await self._wait_healthy(spec, engine)
         except asyncio.CancelledError:
-            await self._cleanup_partial_start(started)
+            cleanup_ok = await self._cleanup_partial_start(
+                card, engine, started
+            )
             async with self._lock:
                 if slot.load_task is asyncio.current_task():
                     slot.load_task = None
-                if slot.state in ("waiting_lease", "loading"):
+                if cleanup_ok and slot.state in (
+                    "waiting_lease",
+                    "loading",
+                    "stopping",
+                ):
                     slot.state = "stopped"
                     slot.healthy = False
+                    slot.pending_stop = ()
+                    slot.retry_at = None
                 self._update_state_locked()
             raise
         except Exception as exc:  # noqa: BLE001 - 加载失败降级重试
-            await self._cleanup_partial_start(started)
+            cleanup_ok = await self._cleanup_partial_start(
+                card, engine, started
+            )
             async with self._lock:
-                slot.state = "stopped"
-                slot.healthy = False
-                slot.last_error = _sanitize(
-                    f"{type(exc).__name__}: {exc}"
-                )
-                slot.retry_at = (
-                    self._now() + float(self.settings.stop_retry_base_s)
-                )
                 if slot.load_task is asyncio.current_task():
                     slot.load_task = None
+                if cleanup_ok:
+                    slot.state = "stopped"
+                    slot.healthy = False
+                    slot.pending_stop = ()
+                    slot.last_error = _sanitize(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    slot.retry_at = (
+                        self._now()
+                        + float(self.settings.stop_retry_base_s)
+                    )
                 self._update_state_locked()
             return
 
+        cleanup_needed = False
         async with self._lock:
-            now = self._now()
-            slot.load_task = None
-            slot.state = "ready"
-            slot.healthy = True
-            slot.last_error = None
-            slot.retry_at = None
-            slot.load_done = now
-            slot.last_activity = now
-            slot.managed_without_lease = False
-            self._update_state_locked()
+            if (
+                card.generation != generation
+                or card.lease is None
+                or card.lease_state != "held"
+                or slot.state != "loading"
+            ):
+                cleanup_needed = True
+            else:
+                now = self._now()
+                slot.load_task = None
+                slot.state = "ready"
+                slot.healthy = True
+                slot.last_error = None
+                slot.retry_at = None
+                slot.pending_stop = ()
+                slot.load_done = now
+                slot.last_activity = now
+                slot.managed_without_lease = False
+                self._update_state_locked()
+        if cleanup_needed:
+            cleanup_ok = await self._cleanup_partial_start(
+                card, engine, started
+            )
+            async with self._lock:
+                if slot.load_task is asyncio.current_task():
+                    slot.load_task = None
+                if cleanup_ok and slot.state in (
+                    "waiting_lease",
+                    "loading",
+                    "stopping",
+                ):
+                    slot.state = "stopped"
+                    slot.healthy = False
+                    slot.pending_stop = ()
+                self._update_state_locked()
 
     # ----------------------------------------------------------------- touch
     async def touch(self, engine: str, request_id: str, phase: str) -> dict:
@@ -1076,26 +1200,34 @@ class MultiCardService:
         while True:
             async with self._lock:
                 capacity = self.settings.instance_capacity
-                candidates: list[tuple[int, int, int, EngineSlot]] = []
+                allowed = set(self._allowed_gpus(engine))
+                candidates: list[
+                    tuple[int, int, int, int, EngineSlot]
+                ] = []
                 for card in self._cards.values():
+                    if card.gpu not in allowed:
+                        continue
                     if card.lease is None or card.lease_state != "held":
                         continue
                     slot = card.slot(engine)
                     if slot.state != "ready":
                         continue
-                    if slot.proxy_active >= capacity:
+                    next_proxy = slot.proxy_active + 1
+                    projected = max(len(slot.active_rids), next_proxy)
+                    if projected > capacity:
                         continue
                     candidates.append(
                         (
-                            slot.proxy_active,
+                            slot.active,
+                            projected,
                             len(slot.active_rids),
                             card.gpu,
                             slot,
                         )
                     )
                 if candidates:
-                    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-                    slot = candidates[0][3]
+                    candidates.sort(key=lambda item: item[:4])
+                    slot = candidates[0][4]
                     slot.proxy_active += 1
                     slot.last_activity = self._now()
                     self._update_state_locked()
@@ -1122,6 +1254,18 @@ class MultiCardService:
         if not self.settings.enabled:
             async with self._lock:
                 self._state = "disabled"
+            return self.snapshot()
+        if not self.settings.write_operations_available:
+            # 写闸门不可用：仅做只读配置刷新与内存活动过期清理，
+            # 不调用租约/容器/Agent 任何写或副作用动作。
+            async with self._tick_lock:
+                await self.refresh_config()
+                current = (
+                    self._now() if now is None else float(now)
+                )
+                await self._expire_stale_requests(current)
+                async with self._lock:
+                    self._update_state_locked()
             return self.snapshot()
         async with self._tick_lock:
             await self.refresh_config()
@@ -1172,7 +1316,9 @@ class MultiCardService:
                             if current - baseline >= grace:
                                 should_stop = True
                     if should_stop:
-                        await self._run_stop_slot(card, engine)
+                        await self._run_stop_slot(
+                            card, engine, require_idle=True
+                        )
 
             # 卡上无实例/加载中后按 GPU 显存达标退租。
             for card in list(self._cards.values()):
@@ -1221,6 +1367,9 @@ class MultiCardService:
 
         try:
             renewed = await self._lease_client.renew(lease)
+        except LeaseProtocolError:
+            await self._handle_lease_lost(card, "renew_protocol_error")
+            return
         except LeaseError as exc:
             status = getattr(exc, "status", None)
             if status in LOST_HTTP_STATUSES:
@@ -1277,19 +1426,57 @@ class MultiCardService:
                 card.renew_retry_at = None
                 self._update_state_locked()
 
+    def _finalize_cleaning_locked(self, card: CardState) -> None:
+        if card.lease_state != "cleaning" or card.lease is not None:
+            return
+        if (
+            card.acquire_task is not None
+            and not card.acquire_task.done()
+        ):
+            return
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state != "stopped":
+                return
+            if slot.pending_stop:
+                return
+            if (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            ):
+                return
+        card.lease_state = "idle"
+
+    async def _stop_container_names(
+        self, names: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], str | None]:
+        for index, name in enumerate(names):
+            try:
+                await self._backend.stop(name)
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    names[index:],
+                    _sanitize(f"{type(exc).__name__}: {exc}"),
+                )
+        return (), None
+
     async def _handle_lease_lost(
         self, card: CardState, reason: str
     ) -> None:
         async with self._lock:
             if card.lease is None:
                 return
+            card.generation += 1
+            generation = card.generation
             card.lease = None
             card.lease_error = _sanitize(reason)
             card.last_error = "lease_lost"
-            card.lease_state = "idle"
+            # 清理期间保持 cleaning，禁止同卡重新 acquire/加载。
+            card.lease_state = "cleaning"
             card.renew_at = None
             card.renew_retry_at = None
             card.release_retry_at = None
+            card.release_backoff_s = None
             load_tasks: list[asyncio.Task] = []
             active_engines: list[str] = []
             for engine in ENGINE_ORDER:
@@ -1326,49 +1513,71 @@ class MultiCardService:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         for engine in active_engines:
-            slot = card.slot(engine)
             async with self._lock:
+                if card.generation != generation:
+                    return
+                slot = card.slot(engine)
                 if slot.state == "stopped":
                     continue
-                state = slot.state
-            if state == "waiting_lease":
-                async with self._lock:
+                if slot.state == "waiting_lease":
                     slot.state = "stopped"
+                    slot.healthy = False
+                    slot.pending_stop = ()
                     slot.retry_at = None
+                    slot.stop_backoff_s = None
+                    self._finalize_cleaning_locked(card)
                     self._update_state_locked()
-                continue
-            spec = self._engine_spec(card.gpu, engine)
-            try:
-                for name in reversed(spec.containers):
-                    await self._backend.stop(name)
-            except Exception as exc:  # noqa: BLE001 - 记录失败由 tick 重试
-                now = self._now()
-                async with self._lock:
+                    continue
+                spec = self._engine_spec(card.gpu, engine)
+                names = (
+                    slot.pending_stop
+                    if slot.pending_stop
+                    else tuple(reversed(spec.containers))
+                )
+                slot.state = "stopping"
+                slot.pending_stop = names
+                slot.healthy = False
+                self._update_state_locked()
+            remaining, error = await self._stop_container_names(names)
+            async with self._lock:
+                if card.generation != generation:
+                    return
+                slot = card.slot(engine)
+                if error is None:
+                    slot.state = "stopped"
+                    slot.healthy = False
+                    slot.last_error = None
+                    slot.retry_at = None
+                    slot.stop_backoff_s = None
+                    slot.pending_stop = ()
+                    slot.load_done = None
+                else:
+                    base = float(self.settings.stop_retry_base_s)
                     slot.state = "stop_failed"
                     slot.healthy = False
-                    slot.last_error = _sanitize(
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                    slot.stop_backoff_s = float(
-                        self.settings.stop_retry_base_s
-                    )
-                    slot.retry_at = (
-                        now + float(self.settings.stop_retry_base_s)
-                    )
-                    self._update_state_locked()
-                continue
-            async with self._lock:
-                slot.state = "stopped"
-                slot.healthy = False
-                slot.retry_at = None
-                slot.stop_backoff_s = None
+                    slot.pending_stop = remaining
+                    slot.last_error = error
+                    slot.stop_backoff_s = base
+                    slot.retry_at = self._now() + base
+                self._finalize_cleaning_locked(card)
+                self._update_state_locked()
+
+        async with self._lock:
+            if card.generation == generation:
+                self._finalize_cleaning_locked(card)
                 self._update_state_locked()
 
     # ----------------------------------------------------------- stop release
     async def _run_stop_slot(
-        self, card: CardState, engine: str, *, retrying: bool = False
+        self,
+        card: CardState,
+        engine: str,
+        *,
+        retrying: bool = False,
+        require_idle: bool = False,
     ) -> bool:
         slot = card.slot(engine)
+        spec = self._engine_spec(card.gpu, engine)
         async with self._lock:
             if retrying:
                 if slot.state != "stop_failed":
@@ -1376,82 +1585,89 @@ class MultiCardService:
             else:
                 if slot.state != "ready":
                     return False
-                slot.state = "stopping"
-                self._update_state_locked()
-        spec = self._engine_spec(card.gpu, engine)
-        try:
-            for name in reversed(spec.containers):
-                await self._backend.stop(name)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 停止失败退避重试
-            now = self._now()
-            async with self._lock:
-                slot.state = "stop_failed"
+                if require_idle and (
+                    slot.active != 0
+                    or slot.active_rids
+                    or slot.proxy_active != 0
+                    or self._waiters[engine] != 0
+                ):
+                    return False
+            names = (
+                slot.pending_stop
+                if slot.pending_stop
+                else tuple(reversed(spec.containers))
+            )
+            slot.state = "stopping"
+            slot.pending_stop = names
+            self._update_state_locked()
+        remaining, error = await self._stop_container_names(names)
+        async with self._lock:
+            if error is None:
+                slot.state = "stopped"
                 slot.healthy = False
-                slot.last_error = _sanitize(
-                    f"{type(exc).__name__}: {exc}"
-                )
+                slot.last_error = None
+                slot.retry_at = None
+                slot.stop_backoff_s = None
+                slot.pending_stop = ()
+                slot.load_done = None
+            else:
+                now = self._now()
                 base = float(self.settings.stop_retry_base_s)
                 backoff = (
                     slot.stop_backoff_s
                     if slot.stop_backoff_s is not None
                     else base
                 )
+                slot.state = "stop_failed"
+                slot.healthy = False
+                slot.pending_stop = remaining
+                slot.last_error = error
                 slot.retry_at = now + backoff
                 slot.stop_backoff_s = min(backoff * 2, MAX_BACKOFF_S)
-                self._update_state_locked()
-            return False
-        async with self._lock:
-            slot.state = "stopped"
-            slot.healthy = False
-            slot.last_error = None
-            slot.retry_at = None
-            slot.stop_backoff_s = None
-            slot.load_done = None
+            self._finalize_cleaning_locked(card)
             self._update_state_locked()
-        return True
+        return error is None
 
     async def _force_stop_slot(
         self, card: CardState, engine: str
     ) -> bool:
         slot = card.slot(engine)
+        spec = self._engine_spec(card.gpu, engine)
         async with self._lock:
             if slot.state == "stopped":
+                self._finalize_cleaning_locked(card)
+                self._update_state_locked()
                 return True
+            names = (
+                slot.pending_stop
+                if slot.pending_stop
+                else tuple(reversed(spec.containers))
+            )
             slot.state = "stopping"
+            slot.pending_stop = names
             self._update_state_locked()
-        spec = self._engine_spec(card.gpu, engine)
-        try:
-            for name in reversed(spec.containers):
-                await self._backend.stop(name)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            now = self._now()
-            async with self._lock:
+        remaining, error = await self._stop_container_names(names)
+        async with self._lock:
+            if error is None:
+                slot.state = "stopped"
+                slot.healthy = False
+                slot.last_error = None
+                slot.retry_at = None
+                slot.stop_backoff_s = None
+                slot.pending_stop = ()
+                slot.load_done = None
+            else:
+                now = self._now()
+                base = float(self.settings.stop_retry_base_s)
                 slot.state = "stop_failed"
                 slot.healthy = False
-                slot.last_error = _sanitize(
-                    f"{type(exc).__name__}: {exc}"
-                )
-                slot.stop_backoff_s = float(
-                    self.settings.stop_retry_base_s
-                )
-                slot.retry_at = (
-                    now + float(self.settings.stop_retry_base_s)
-                )
-                self._update_state_locked()
-            return False
-        async with self._lock:
-            slot.state = "stopped"
-            slot.healthy = False
-            slot.last_error = None
-            slot.retry_at = None
-            slot.stop_backoff_s = None
-            slot.load_done = None
+                slot.pending_stop = remaining
+                slot.last_error = error
+                slot.stop_backoff_s = base
+                slot.retry_at = now + base
+            self._finalize_cleaning_locked(card)
             self._update_state_locked()
-        return True
+        return error is None
 
     async def _maybe_release_card(
         self, card: CardState, now: float
@@ -1687,6 +1903,11 @@ class MultiCardService:
             async with self._lock:
                 self._state = "disabled"
             return self.snapshot()
+        if not self.settings.write_operations_available:
+            async with self._lock:
+                self._last_error = "shutdown_write_unavailable"
+                self._update_state_locked()
+            return self.snapshot()
 
         tasks: list[asyncio.Task] = []
         for card in self._cards.values():
@@ -1882,6 +2103,24 @@ class MultiCardService:
     def snapshot(self) -> dict:
         return self._build_snapshot(detailed=True)
 
+    def _aggregate_last_error(self) -> str | None:
+        if self._last_error:
+            return self._last_error
+        if self._config_error:
+            return self._config_error
+        for card in sorted(
+            self._cards.values(), key=lambda item: item.gpu
+        ):
+            if card.last_error:
+                return card.last_error
+            if card.lease_error:
+                return card.lease_error
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.last_error:
+                    return slot.last_error
+        return None
+
     def _build_snapshot(self, *, detailed: bool) -> dict:
         engines = {
             engine: self._engine_summary(engine, detailed=detailed)
@@ -1907,7 +2146,7 @@ class MultiCardService:
             "ensure_waiters": sum(self._waiters.values()),
             "operation": None,
             "recovery_until": None,
-            "last_error": self._last_error,
+            "last_error": self._aggregate_last_error(),
             "gpu_free": self._last_gpu_free,
             "release_retry_at": self._earliest_release_retry(),
             "startup_retry_at": None,

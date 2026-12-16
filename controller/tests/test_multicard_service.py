@@ -20,7 +20,11 @@ from unittest import mock
 
 from controller.center_config import AllowedConfig
 from controller.config import ControllerSettings
-from controller.lease import LeaseError, LeaseInfo
+from controller.lease import (
+    LeaseError,
+    LeaseInfo,
+    LeaseProtocolError,
+)
 from controller.multicard import (
     AgentContainerBackend,
     CapacityWaitTimeoutError,
@@ -61,6 +65,7 @@ def make_settings(**overrides) -> ControllerSettings:
         "gpu_free_mb_threshold": 1024,
         "instance_capacity": 1,
         "config_ttl_s": 60,
+        "controller_token_file": "/etc/paddleocr/controller.token",
     }
     values.update(overrides)
     return ControllerSettings(**values)
@@ -192,6 +197,22 @@ class FakeBackend:
 
     async def list_states(self) -> dict[str, str]:
         return dict(self.states)
+
+
+class BlockingStopBackend(FakeBackend):
+    """stop 指定容器时阻塞在事件上，用于构造租约丢失清理窗口。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.block_names: set[str] = set()
+        self.stop_started = asyncio.Event()
+        self.allow_stop = asyncio.Event()
+
+    async def stop(self, name: str) -> None:
+        if name in self.block_names:
+            self.stop_started.set()
+            await self.allow_stop.wait()
+        await super().stop(name)
 
 
 class FakeCenterConfig:
@@ -573,6 +594,97 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card0["vl"]["state"], "ready")
         self.assertEqual(card0["vl"]["active"], 1)
 
+    async def test_require_idle_recheck_blocks_stop_when_request_active(self):
+        h = ServiceHarness()
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        card = service._cards[0]
+
+        stopped = await service._run_stop_slot(
+            card, "vl", require_idle=True
+        )
+
+        self.assertFalse(stopped)
+        self.assertEqual(card.vl.state, "ready")
+        self.assertEqual(h.backend.stopped, [])
+
+        await service.touch("vl", "req-1", "end")
+        stopped = await service._run_stop_slot(
+            card, "vl", require_idle=True
+        )
+        self.assertTrue(stopped)
+        self.assertEqual(
+            h.backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+
+    async def test_proxy_capacity_unified_with_active_rids(self):
+        h = ServiceHarness(settings_kwargs={"instance_capacity": 1})
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+
+        slot = await service.select_proxy_instance("vl", wait_s=0)
+
+        self.assertIsNotNone(slot)
+        self.assertEqual(slot.gpu, 0)
+        state = service.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["active_requests"], 1)
+        self.assertEqual(state["proxy_active"], 1)
+        self.assertEqual(state["active"], 1)
+        self.assertIsNone(
+            await service.select_proxy_instance("vl", wait_s=0)
+        )
+
+        await service.release_proxy_instance("vl", 0)
+        state = service.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["proxy_active"], 0)
+        self.assertEqual(state["active"], 1)
+
+        await service.touch("vl", "req-1", "end")
+        slot2 = await service.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(slot2)
+        state = service.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["active"], 1)
+        await service.release_proxy_instance("vl", 0)
+
+    async def test_partial_start_cleanup_failure_keeps_pending_stop(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        h = ServiceHarness(gpus=(0,), allowed=allowed)
+        service = await h.start()
+        h.backend.fail_start.add("c0-vl-b")
+        h.backend.fail_stop.add("c0-vl-a")
+
+        async def fast_sleep(_seconds):
+            h.clock.advance(1.0)
+            await asyncio.sleep(0)
+
+        service._sleep = fast_sleep
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(h.backend.started, ["c0-vl-a"])
+        self.assertEqual(h.lease.release_calls, [])
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "stop_failed")
+        self.assertIsNotNone(card0["lease_id"])
+
+        h.backend.fail_stop.clear()
+        h.backend.fail_start.clear()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+
+        self.assertEqual(h.backend.stopped, ["c0-vl-a"])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertIsNone(card0["lease_id"])
+
     async def test_release_identity_mismatch_keeps_current_lease(self):
         from controller.lease import LeaseInfo
 
@@ -640,6 +752,9 @@ class ConfigAndLeaseLossTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["config"]["allowed"]["v6"], [0])
         self.assertEqual(
             snap["config"]["last_error"], "中心配置请求失败: HTTP 401"
+        )
+        self.assertEqual(
+            snap["last_error"], "中心配置请求失败: HTTP 401"
         )
         # 新请求仍按旧配置升序租卡。
         await service.ensure("vl", "req-1", 5)
@@ -715,6 +830,167 @@ class ConfigAndLeaseLossTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.lease.release_calls, [])
         card0 = service.snapshot()["cards"][0]
         self.assertEqual(card0["lease_id"], original)
+        self.assertEqual(card0["vl"]["state"], "ready")
+
+    async def test_renew_protocol_error_treated_as_lease_lost(self):
+        h = ServiceHarness()
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        original = service.snapshot()["cards"][0]["lease_id"]
+        h.lease.fail_renew[original] = LeaseProtocolError(
+            "bad renew payload", status=200
+        )
+        h.clock.advance(1300)
+        await service.tick()
+
+        self.assertEqual(
+            h.backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+        self.assertEqual(h.lease.release_calls, [])
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+
+    async def test_config_shrink_new_requests_use_only_allowed_cards(self):
+        h = ServiceHarness(
+            allowed=AllowedConfig(
+                server_id="server-70",
+                epoch=1,
+                revision=2,
+                vl_gpus=(0, 1),
+                v6_gpus=(0, 1),
+            )
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        self.assertEqual(h.lease.acquire_calls[0]["gpus"], [0])
+
+        # 允许列表收缩为仅卡1；卡0 已有实例不打断，但新请求不得落卡0。
+        h.center_config.result = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=3,
+            vl_gpus=(1,),
+            v6_gpus=(1,),
+        )
+        await service.refresh_config(force=True)
+        await service.ensure("vl", "req-2", 5)
+
+        self.assertEqual(
+            [call["gpus"] for call in h.lease.acquire_calls],
+            [[0], [1]],
+        )
+        snap = service.snapshot()
+        cards_by_gpu = {card["gpu"]: card for card in snap["cards"]}
+        self.assertEqual(cards_by_gpu[0]["vl"]["state"], "ready")
+        self.assertEqual(cards_by_gpu[0]["vl"]["active"], 1)
+        self.assertEqual(cards_by_gpu[1]["vl"]["state"], "ready")
+        self.assertEqual(cards_by_gpu[1]["vl"]["active"], 1)
+        # 代理新请求也只选当前允许的卡1。
+        proxy_slot = await service.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(proxy_slot)
+        self.assertEqual(proxy_slot.gpu, 1)
+        await service.release_proxy_instance("vl", 1)
+        # 旧卡上的既有请求仍可 heartbeat/end。
+        result = await service.touch("vl", "req-1", "heartbeat")
+        self.assertEqual(result["active_count"], 2)
+
+    async def test_lease_lost_cleaning_blocks_reacquire_until_stopped(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        backend = BlockingStopBackend()
+        h = ServiceHarness(
+            gpus=(0,), allowed=allowed, backend=backend
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        old_lease = service.snapshot()["cards"][0]["lease_id"]
+        backend.block_names.add("c0-vl-b")
+        h.lease.fail_renew[old_lease] = LeaseError(
+            "lease lost", status=404, detail="lease lost"
+        )
+        h.clock.advance(1300)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "cleaning")
+        self.assertIsNone(card0["lease_id"])
+
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "req-2", 5)
+        )
+        for _ in range(100):
+            if service._waiters["vl"] > 0:
+                break
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        # 清理期间不得重新 acquire/启动同卡容器。
+        self.assertEqual(len(h.lease.acquire_calls), 1)
+        self.assertEqual(
+            backend.started, ["c0-vl-a", "c0-vl-b"]
+        )
+
+        backend.allow_stop.set()
+        await asyncio.wait_for(tick_task, 2)
+        await asyncio.wait_for(ensure_task, 2)
+
+        self.assertEqual(len(h.lease.acquire_calls), 2)
+        self.assertEqual(h.lease.release_calls, [])
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "held")
+        self.assertNotEqual(card0["lease_id"], old_lease)
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertEqual(card0["vl"]["active"], 1)
+        self.assertEqual(
+            backend.started,
+            ["c0-vl-a", "c0-vl-b", "c0-vl-a", "c0-vl-b"],
+        )
+
+    async def test_lease_lost_stop_failure_stays_cleaning_until_retry(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        h = ServiceHarness(gpus=(0,), allowed=allowed)
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        old_lease = service.snapshot()["cards"][0]["lease_id"]
+        h.lease.fail_renew[old_lease] = LeaseError(
+            "lease lost", status=404, detail="lease lost"
+        )
+        h.backend.fail_stop.add("c0-vl-b")
+        h.clock.advance(1300)
+
+        await service.tick()
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["lease_state"], "cleaning")
+        self.assertEqual(card0["vl"]["state"], "stop_failed")
+        self.assertEqual(h.lease.release_calls, [])
+        self.assertEqual(len(h.lease.acquire_calls), 1)
+
+        h.backend.fail_stop.clear()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertIsNone(card0["lease_id"])
+
+        await service.ensure("vl", "req-2", 5)
+        self.assertEqual(len(h.lease.acquire_calls), 2)
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "held")
         self.assertEqual(card0["vl"]["state"], "ready")
 
 
@@ -937,6 +1213,41 @@ class SnapshotAndTouchTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EngineNotLoadedError):
             await service.touch("vl", "req-1", "start")
 
+    async def test_touch_rejects_mapped_slot_without_valid_lease(self):
+        h = ServiceHarness()
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        card = service._cards[0]
+        card.lease = None
+        card.lease_state = "idle"
+
+        with self.assertRaises(EngineNotLoadedError):
+            await service.touch("vl", "req-1", "heartbeat")
+
+    async def test_write_gate_blocks_ensure_tick_and_shutdown_actions(self):
+        h = ServiceHarness(
+            settings_kwargs={"controller_token_file": None}
+        )
+        service = await h.start()
+
+        with self.assertRaises(WriteUnavailableError):
+            await service.ensure("vl", "req-1", 5)
+        h.clock.advance(1300)
+        await service.tick()
+        self.assertEqual(h.lease.acquire_calls, [])
+        self.assertEqual(h.lease.renew_calls, [])
+        self.assertEqual(h.lease.release_calls, [])
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(h.backend.stopped, [])
+        self.assertEqual(h.agent.calls, [])
+
+        snap = await service.shutdown()
+        self.assertEqual(h.backend.stopped, [])
+        self.assertEqual(h.lease.release_calls, [])
+        self.assertEqual(
+            snap["last_error"], "shutdown_write_unavailable"
+        )
+
     async def test_shutdown_stops_and_releases_leases(self):
         h = ServiceHarness()
         service = await h.start()
@@ -955,6 +1266,70 @@ class SnapshotAndTouchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["leases"], [])
         self.assertEqual(snap["state"], "idle")
         await service.aclose()
+
+
+class StartupReconcileTest(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_stops_orphan_containers_when_write_allowed(self):
+        backend = FakeBackend()
+        backend.states = {
+            "c0-vl-a": "running",
+            "c0-vl-b": "running",
+            "c0-v6": "running",
+            "c1-vl-a": "exited",
+        }
+        h = ServiceHarness(backend=backend)
+        service = await h.start()
+
+        self.assertEqual(
+            backend.stopped,
+            ["c0-vl-b", "c0-vl-a", "c0-v6"],
+        )
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertFalse(card0["vl"]["loaded"])
+        self.assertFalse(card0["vl"]["healthy"])
+        self.assertEqual(card0["v6"]["state"], "stopped")
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["leases"], [])
+
+        health = service.health_snapshot()
+        self.assertFalse(health["engines"]["vl"]["loaded"])
+        self.assertEqual(health["engines"]["vl"]["state"], "idle")
+
+        # 清理后可正常租卡加载。
+        await service.ensure("vl", "req-1", 5)
+        self.assertEqual(len(h.lease.acquire_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertEqual(card0["vl"]["active"], 1)
+
+    async def test_startup_without_write_gate_does_not_stop_or_mark_ready(self):
+        backend = FakeBackend()
+        backend.states = {
+            "c0-vl-a": "running",
+            "c0-vl-b": "running",
+        }
+        h = ServiceHarness(
+            backend=backend,
+            settings_kwargs={"controller_token_file": None},
+        )
+        service = await h.start()
+
+        self.assertEqual(backend.stopped, [])
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "stop_failed")
+        self.assertFalse(card0["vl"]["loaded"])
+        self.assertFalse(card0["vl"]["healthy"])
+        self.assertIsNone(card0["lease_id"])
+        health = service.health_snapshot()
+        self.assertFalse(health["engines"]["vl"]["loaded"])
+
+        h.clock.advance(10)
+        await service.tick()
+        self.assertEqual(backend.stopped, [])
+        self.assertEqual(h.lease.acquire_calls, [])
 
 
 class ContainerBackendTest(unittest.IsolatedAsyncioTestCase):
