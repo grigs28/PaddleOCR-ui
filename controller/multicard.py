@@ -211,9 +211,7 @@ class EngineSlot:
 
     @property
     def active(self) -> int:
-        # ensure/touch 的 active_rids 与前代理的 proxy_active 覆盖同一批
-        # 请求时不应重复计数；容量统一按两者较大值计算。
-        return max(len(self.active_rids), self.proxy_active)
+        return len(self.active_rids) + self.proxy_active
 
     def summary(self) -> dict:
         return {
@@ -1212,15 +1210,13 @@ class MultiCardService:
                     slot = card.slot(engine)
                     if slot.state != "ready":
                         continue
-                    next_proxy = slot.proxy_active + 1
-                    projected = max(len(slot.active_rids), next_proxy)
-                    if projected > capacity:
+                    if slot.active >= capacity:
                         continue
                     candidates.append(
                         (
                             slot.active,
-                            projected,
                             len(slot.active_rids),
+                            slot.proxy_active,
                             card.gpu,
                             slot,
                         )
@@ -1831,8 +1827,10 @@ class MultiCardService:
         gpu_free: bool | None,
     ) -> None:
         if not self._lease_identity_matches(card, lease_id, lease_epoch):
-            if card.lease_state == "releasing" and card.lease is None:
-                card.lease_state = "idle"
+            if card.lease_state == "releasing":
+                card.lease_state = (
+                    "idle" if card.lease is None else "held"
+                )
             if gpu_free is not None:
                 self._last_gpu_free = gpu_free
             self._update_state_locked()

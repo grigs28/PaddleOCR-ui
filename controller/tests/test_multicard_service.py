@@ -617,34 +617,46 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
             h.backend.stopped, ["c0-vl-b", "c0-vl-a"]
         )
 
-    async def test_proxy_capacity_unified_with_active_rids(self):
-        h = ServiceHarness(settings_kwargs={"instance_capacity": 1})
-        service = await h.start()
-        await service.ensure("vl", "req-1", 5)
-
-        slot = await service.select_proxy_instance("vl", wait_s=0)
-
+    async def test_proxy_capacity_uses_summed_active_and_sort(self):
+        # 容量 1：ensure 已登记 active_rids=1 时满容量，proxy 不能再占。
+        h1 = ServiceHarness(settings_kwargs={"instance_capacity": 1})
+        service1 = await h1.start()
+        await service1.ensure("vl", "req-1", 5)
+        self.assertIsNone(
+            await service1.select_proxy_instance("vl", wait_s=0)
+        )
+        # 无 active_rids 的 ready 实例可由 proxy 占用一个容量。
+        await service1.touch("vl", "req-1", "end")
+        slot = await service1.select_proxy_instance("vl", wait_s=0)
         self.assertIsNotNone(slot)
-        self.assertEqual(slot.gpu, 0)
-        state = service.snapshot()["cards"][0]["vl"]
-        self.assertEqual(state["active_requests"], 1)
+        state = service1.snapshot()["cards"][0]["vl"]
         self.assertEqual(state["proxy_active"], 1)
         self.assertEqual(state["active"], 1)
         self.assertIsNone(
-            await service.select_proxy_instance("vl", wait_s=0)
+            await service1.select_proxy_instance("vl", wait_s=0)
+        )
+        await service1.release_proxy_instance("vl", 0)
+        self.assertEqual(
+            service1.snapshot()["cards"][0]["vl"]["active"], 0
         )
 
-        await service.release_proxy_instance("vl", 0)
-        state = service.snapshot()["cards"][0]["vl"]
-        self.assertEqual(state["proxy_active"], 0)
-        self.assertEqual(state["active"], 1)
-
-        await service.touch("vl", "req-1", "end")
-        slot2 = await service.select_proxy_instance("vl", wait_s=0)
-        self.assertIsNotNone(slot2)
-        state = service.snapshot()["cards"][0]["vl"]
-        self.assertEqual(state["active"], 1)
-        await service.release_proxy_instance("vl", 0)
+        # 容量 2：active_rids=1 时 proxy 可再加 1，总和不得超过容量。
+        h2 = ServiceHarness(settings_kwargs={"instance_capacity": 2})
+        service2 = await h2.start()
+        await service2.ensure("vl", "req-1", 5)
+        slot = await service2.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(slot)
+        state = service2.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["active_requests"], 1)
+        self.assertEqual(state["proxy_active"], 1)
+        self.assertEqual(state["active"], 2)
+        self.assertIsNone(
+            await service2.select_proxy_instance("vl", wait_s=0)
+        )
+        await service2.release_proxy_instance("vl", 0)
+        self.assertEqual(
+            service2.snapshot()["cards"][0]["vl"]["active"], 1
+        )
 
     async def test_partial_start_cleanup_failure_keeps_pending_stop(self):
         allowed = AllowedConfig(
@@ -684,6 +696,37 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         card0 = snap["cards"][0]
         self.assertEqual(card0["vl"]["state"], "stopped")
         self.assertIsNone(card0["lease_id"])
+
+    async def test_defer_release_identity_mismatch_restores_held(self):
+        h = ServiceHarness()
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        card = service._cards[0]
+        original = card.lease
+        self.assertIsNotNone(original)
+        card.lease = LeaseInfo(
+            lease_id="lease-other",
+            epoch=original.epoch + 5,
+            server_id=original.server_id,
+            gpus=[0],
+            workers=1,
+            expires_at=original.expires_at,
+            group_id=original.group_id,
+        )
+        card.lease_state = "releasing"
+
+        service._defer_release_locked(
+            card,
+            original.lease_id,
+            original.epoch,
+            h.clock.now,
+            "release_error",
+            gpu_free=True,
+        )
+
+        snap = service.snapshot()["cards"][0]
+        self.assertEqual(snap["lease_state"], "held")
+        self.assertEqual(snap["lease_id"], "lease-other")
 
     async def test_release_identity_mismatch_keeps_current_lease(self):
         from controller.lease import LeaseInfo
@@ -860,7 +903,8 @@ class ConfigAndLeaseLossTest(unittest.IsolatedAsyncioTestCase):
                 revision=2,
                 vl_gpus=(0, 1),
                 v6_gpus=(0, 1),
-            )
+            ),
+            settings_kwargs={"instance_capacity": 2},
         )
         service = await h.start()
         await service.ensure("vl", "req-1", 5)
