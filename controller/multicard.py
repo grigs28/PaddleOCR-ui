@@ -1470,6 +1470,38 @@ class MultiCardService:
         self._finalize_cleaning_locked(card)
         self._update_state_locked()
 
+    def _mark_unstopped_engines_for_retry_locked(
+        self, card: CardState, active_engines: list[str]
+    ) -> None:
+        """租约丢失清理被取消时，为所有未停止槽位安排可重试补停。"""
+
+        for engine in active_engines:
+            slot = card.slot(engine)
+            if slot.state == "stopped":
+                continue
+            if (
+                slot.state == "stop_failed"
+                and slot.pending_stop
+                and slot.retry_at is not None
+            ):
+                continue
+            if slot.state == "waiting_lease":
+                slot.state = "stopped"
+                slot.healthy = False
+                slot.pending_stop = ()
+                slot.retry_at = None
+                slot.stop_backoff_s = None
+                continue
+            spec = self._engine_spec(card.gpu, engine)
+            names = (
+                slot.pending_stop
+                if slot.pending_stop
+                else tuple(reversed(spec.containers))
+            )
+            self._mark_stop_cancelled_locked(card, engine, names)
+        self._finalize_cleaning_locked(card)
+        self._update_state_locked()
+
     async def _handle_lease_lost(
         self, card: CardState, reason: str
     ) -> None:
@@ -1519,73 +1551,90 @@ class MultiCardService:
             if not task.done():
                 task.cancel()
             tasks.append(task)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
-        for engine in active_engines:
-            async with self._lock:
-                if card.generation != generation:
-                    return
-                slot = card.slot(engine)
-                if slot.state == "stopped":
-                    continue
-                if slot.state == "waiting_lease":
-                    slot.state = "stopped"
+            for engine in active_engines:
+                async with self._lock:
+                    if card.generation != generation:
+                        return
+                    slot = card.slot(engine)
+                    if slot.state == "stopped":
+                        continue
+                    if slot.state == "waiting_lease":
+                        slot.state = "stopped"
+                        slot.healthy = False
+                        slot.pending_stop = ()
+                        slot.retry_at = None
+                        slot.stop_backoff_s = None
+                        self._finalize_cleaning_locked(card)
+                        self._update_state_locked()
+                        continue
+                    spec = self._engine_spec(card.gpu, engine)
+                    names = (
+                        slot.pending_stop
+                        if slot.pending_stop
+                        else tuple(reversed(spec.containers))
+                    )
+                    slot.state = "stopping"
+                    slot.pending_stop = names
                     slot.healthy = False
-                    slot.pending_stop = ()
-                    slot.retry_at = None
-                    slot.stop_backoff_s = None
+                    self._update_state_locked()
+                try:
+                    remaining, error = await self._stop_container_names(
+                        names
+                    )
+                except _StopCancelled as interrupted:
+                    async with self._lock:
+                        if card.generation == generation:
+                            self._mark_stop_cancelled_locked(
+                                card, engine, interrupted.remaining
+                            )
+                    raise asyncio.CancelledError()
+                async with self._lock:
+                    if card.generation != generation:
+                        return
+                    slot = card.slot(engine)
+                    if error is None:
+                        slot.state = "stopped"
+                        slot.healthy = False
+                        slot.last_error = None
+                        slot.retry_at = None
+                        slot.stop_backoff_s = None
+                        slot.pending_stop = ()
+                        slot.load_done = None
+                    else:
+                        base = float(self.settings.stop_retry_base_s)
+                        slot.state = "stop_failed"
+                        slot.healthy = False
+                        slot.pending_stop = remaining
+                        slot.last_error = error
+                        slot.stop_backoff_s = base
+                        slot.retry_at = self._now() + base
                     self._finalize_cleaning_locked(card)
                     self._update_state_locked()
-                    continue
-                spec = self._engine_spec(card.gpu, engine)
-                names = (
-                    slot.pending_stop
-                    if slot.pending_stop
-                    else tuple(reversed(spec.containers))
-                )
-                slot.state = "stopping"
-                slot.pending_stop = names
-                slot.healthy = False
-                self._update_state_locked()
-            try:
-                remaining, error = await self._stop_container_names(
-                    names
-                )
-            except _StopCancelled as interrupted:
-                async with self._lock:
-                    if card.generation == generation:
-                        self._mark_stop_cancelled_locked(
-                            card, engine, interrupted.remaining
-                        )
-                raise asyncio.CancelledError()
-            async with self._lock:
-                if card.generation != generation:
-                    return
-                slot = card.slot(engine)
-                if error is None:
-                    slot.state = "stopped"
-                    slot.healthy = False
-                    slot.last_error = None
-                    slot.retry_at = None
-                    slot.stop_backoff_s = None
-                    slot.pending_stop = ()
-                    slot.load_done = None
-                else:
-                    base = float(self.settings.stop_retry_base_s)
-                    slot.state = "stop_failed"
-                    slot.healthy = False
-                    slot.pending_stop = remaining
-                    slot.last_error = error
-                    slot.stop_backoff_s = base
-                    slot.retry_at = self._now() + base
-                self._finalize_cleaning_locked(card)
-                self._update_state_locked()
 
-        async with self._lock:
-            if card.generation == generation:
-                self._finalize_cleaning_locked(card)
-                self._update_state_locked()
+            async with self._lock:
+                if card.generation == generation:
+                    self._finalize_cleaning_locked(card)
+                    self._update_state_locked()
+        except asyncio.CancelledError:
+            if tasks:
+                try:
+                    await asyncio.shield(
+                        asyncio.gather(*tasks, return_exceptions=True)
+                    )
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
+            async with self._lock:
+                if card.generation == generation:
+                    self._mark_unstopped_engines_for_retry_locked(
+                        card, active_engines
+                    )
+            raise
 
     # ----------------------------------------------------------- stop release
     async def _run_stop_slot(

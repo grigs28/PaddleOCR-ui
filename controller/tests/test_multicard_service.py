@@ -886,6 +886,137 @@ class StopCancellationTest(unittest.IsolatedAsyncioTestCase):
             backend.stopped, ["c0-vl-b", "c0-vl-a"]
         )
 
+    async def test_lease_lost_gather_cancel_marks_all_active_engines(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        backend = BlockingStopBackend()
+        v6_health_started = asyncio.Event()
+
+        async def http_get(url: str) -> int:
+            if ":18000/" in url:
+                v6_health_started.set()
+                await asyncio.Event().wait()
+            return 200
+
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=allowed,
+            backend=backend,
+            http_get=http_get,
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        v6_task = asyncio.create_task(
+            service.ensure("v6", "req-2", 5)
+        )
+        await asyncio.wait_for(v6_health_started.wait(), 2)
+
+        old_lease = service.snapshot()["cards"][0]["lease_id"]
+        h.lease.fail_renew[old_lease] = LeaseError(
+            "lease lost", status=404, detail="lease lost"
+        )
+        backend.block_names.add("c0-v6")
+        h.clock.advance(1300)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        tick_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await tick_task
+        v6_task.cancel()
+        await asyncio.gather(v6_task, return_exceptions=True)
+
+        card = service._cards[0]
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["lease_state"], "cleaning")
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["vl"]["state"], "stop_failed")
+        self.assertEqual(card0["v6"]["state"], "stop_failed")
+        self.assertFalse(card0["vl"]["loaded"])
+        self.assertFalse(card0["v6"]["loaded"])
+        self.assertEqual(
+            card.vl.pending_stop, ("c0-vl-b", "c0-vl-a")
+        )
+        self.assertEqual(card.v6.pending_stop, ("c0-v6",))
+        self.assertIsNotNone(card.vl.retry_at)
+        self.assertIsNotNone(card.v6.retry_at)
+        self.assertGreater(card.vl.stop_backoff_s, 0)
+        self.assertGreater(card.v6.stop_backoff_s, 0)
+        self.assertEqual(h.lease.release_calls, [])
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["v6"]["state"], "stopped")
+        self.assertIn("c0-vl-b", backend.stopped)
+        self.assertIn("c0-vl-a", backend.stopped)
+        self.assertIn("c0-v6", backend.stopped)
+        self.assertEqual(h.lease.release_calls, [])
+
+    async def test_lease_lost_mid_loop_cancel_marks_remaining_engine(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        backend = BlockingStopBackend()
+        h = ServiceHarness(
+            gpus=(0,), allowed=allowed, backend=backend
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.ensure("v6", "req-2", 5)
+        old_lease = service.snapshot()["cards"][0]["lease_id"]
+        h.lease.fail_renew[old_lease] = LeaseError(
+            "lease lost", status=404, detail="lease lost"
+        )
+        backend.block_names.add("c0-v6")
+        h.clock.advance(1300)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        tick_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await tick_task
+
+        card = service._cards[0]
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "cleaning")
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["v6"]["state"], "stop_failed")
+        self.assertFalse(card0["v6"]["loaded"])
+        self.assertEqual(card.v6.pending_stop, ("c0-v6",))
+        self.assertIsNotNone(card.v6.retry_at)
+        self.assertIsNotNone(card.v6.stop_backoff_s)
+        self.assertEqual(h.lease.release_calls, [])
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["v6"]["state"], "stopped")
+        self.assertEqual(
+            backend.stopped,
+            ["c0-vl-b", "c0-vl-a", "c0-v6"],
+        )
+        self.assertEqual(h.lease.release_calls, [])
+
     async def test_cleanup_partial_start_cancel_sets_retry_fields(self):
         backend = BlockingStopBackend()
         h = ServiceHarness(backend=backend)
