@@ -55,6 +55,7 @@ from controller.multicard_config import (
     load_card_specs,
 )
 from controller.service import WriteUnavailableError
+from controller.tests.test_card_cleanup import TEST_CA_PEM
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy"
@@ -1479,6 +1480,75 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
                     PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(wide),
                 ),
             )
+
+        # 配置 URL 时 CA 必须是安全普通文件（符号链接/group-writable 拒绝）。
+        ca = self.tmp / "imagehub.crt"
+        ca.write_text(TEST_CA_PEM, encoding="utf-8")
+        os.chmod(ca, 0o644)
+
+        async def scenario_valid_ca() -> None:
+            import ssl
+
+            runtime = build_runtime(
+                self._settings(),
+                self._env(
+                    PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                    PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+                    PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(ca),
+                ),
+            )
+            try:
+                self.assertIsInstance(
+                    runtime.service._card_cleaner._ssl_context,
+                    ssl.SSLContext,
+                )
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario_valid_ca())
+
+        ca_link = self.tmp / "imagehub-link.crt"
+        ca_link.symlink_to(ca)
+        with self.assertRaises(ConfigError):
+            build_runtime(
+                self._settings(),
+                self._env(
+                    PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                    PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+                    PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(ca_link),
+                ),
+            )
+        os.chmod(ca, 0o664)
+        with self.assertRaises(ConfigError):
+            build_runtime(
+                self._settings(),
+                self._env(
+                    PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                    PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+                    PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(ca),
+                ),
+            )
+
+    def test_unconfigured_cleanup_ignores_leftover_env(self) -> None:
+        env = self._env(
+            PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(
+                self.tmp / "missing-ca.pem"
+            ),
+            PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S="-1",
+            PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S="not-a-number",
+        )
+
+        async def scenario() -> None:
+            runtime = build_runtime(self._settings(), env)
+            try:
+                cleaner = runtime.service._card_cleaner
+                self.assertEqual(cleaner._url, "")
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario())
 
     def test_takeover_ok_file_controls_multicard_write_gate(self) -> None:
         takeover_ok = self.tmp / "takeover.ok"

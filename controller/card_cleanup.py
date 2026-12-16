@@ -9,12 +9,81 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
+import ssl
+import stat
 import time
 from urllib.parse import urlsplit
 
 import httpx
 
+from controller.secure_files import validate_secret_path
+
 CLEANUP_TOKEN_HEADER = "X-Node-Token"
+MAX_CA_BYTES = 1024 * 1024
+
+
+def load_cleanup_ca(ca_file) -> ssl.SSLContext:
+    """以受控方式一次性读取 CA 并构建 SSLContext（拒绝符号链接/替换）。"""
+
+    if not isinstance(ca_file, str):
+        raise ValueError("CA 文件路径必须是字符串")
+    text = ca_file.strip()
+    if not text:
+        raise ValueError("CA 文件路径不能为空")
+    candidate = validate_secret_path(text)
+    if candidate is None:
+        raise ValueError("CA 文件路径非法")
+    try:
+        precheck = os.lstat(candidate)
+    except OSError:
+        raise ValueError("CA 文件不可用") from None
+    if not stat.S_ISREG(precheck.st_mode):
+        raise ValueError("CA 文件必须是普通文件")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(candidate, flags)
+    except (OSError, ValueError):
+        raise ValueError("CA 文件不可用") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("CA 文件必须是普通文件")
+        if info.st_uid not in (0, os.geteuid()):
+            raise ValueError("CA 文件属主非法")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise ValueError("CA 文件不得 group/world 可写")
+        if info.st_size <= 0 or info.st_size > MAX_CA_BYTES:
+            raise ValueError("CA 文件大小非法")
+        chunks: list[bytes] = []
+        remaining = MAX_CA_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        raise ValueError("CA 文件读取失败") from None
+    finally:
+        os.close(fd)
+    if len(data) <= 0 or len(data) > MAX_CA_BYTES:
+        raise ValueError("CA 文件大小非法")
+    try:
+        pem = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("CA 文件内容非法") from None
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        context.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError):
+        raise ValueError("CA 文件内容非法") from None
+    return context
 
 
 class CardCleanupError(Exception):
@@ -120,6 +189,9 @@ class CardCleaner:
         ):
             raise ValueError("poll_interval_s 不得为负数")
         self._ca_file = ca_file.strip()
+        self._ssl_context: ssl.SSLContext | None = None
+        if self._url and self._ca_file:
+            self._ssl_context = load_cleanup_ca(self._ca_file)
         self._timeout_s = float(timeout_s)
         self._wait_s = float(wait_s)
         self._poll_interval_s = float(poll_interval_s)
@@ -147,13 +219,21 @@ class CardCleaner:
         try:
             if self._http_client is not None:
                 response = await self._http_client.post(
-                    self._url, json={}, headers=headers
+                    self._url,
+                    json={},
+                    headers=headers,
+                    follow_redirects=False,
                 )
             else:
                 async with httpx.AsyncClient(
-                    verify=self._ca_file or True,
+                    verify=(
+                        self._ssl_context
+                        if self._ssl_context is not None
+                        else True
+                    ),
                     follow_redirects=False,
                     timeout=self._timeout_s,
+                    trust_env=False,
                 ) as client:
                     response = await client.post(
                         self._url, json={}, headers=headers
@@ -175,9 +255,16 @@ class CardCleaner:
         raise CardCleanupError(f"card_cleanup_failed_http_{status}")
 
     async def _wait_until_free(
-        self, gpu: int, agent, threshold: int
+        self,
+        gpu: int,
+        agent,
+        threshold: int,
+        wait_s: float | None = None,
     ) -> None:
-        deadline = float(self._clock()) + self._wait_s
+        effective_wait = (
+            self._wait_s if wait_s is None else float(wait_s)
+        )
+        deadline = float(self._clock()) + effective_wait
         while True:
             used = await self._read_used(gpu, agent)
             if used <= threshold:
@@ -186,13 +273,38 @@ class CardCleaner:
                 raise CardCleanupError("card_cleanup_timeout")
             await self._sleep(self._poll_interval_s)
 
-    async def prepare(self, gpu: int, agent, threshold: int) -> None:
-        """确认 GPU 已空闲，必要时触发清理并轮询至阈值内。"""
+    async def prepare(
+        self,
+        gpu: int,
+        agent,
+        threshold: int,
+        *,
+        wait_s: float | None = None,
+        max_wait_s: float | None = None,
+    ) -> None:
+        """确认 GPU 已空闲，必要时触发清理并轮询至阈值内。
 
+        ``wait_s``/``max_wait_s`` 可进一步收紧本次等待上限（不超过构造时的
+        ``wait_s``），调用方用于把清卡等待限制在租约剩余有效期内。
+        """
+
+        effective_wait = self._wait_s
+        for value in (wait_s, max_wait_s):
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value < 0
+            ):
+                raise ValueError("wait_s/max_wait_s 不得为负数")
+            effective_wait = min(effective_wait, float(value))
         used = await self._read_used(gpu, agent)
         if used <= threshold:
             return
         if not self._url:
             raise CardCleanupError("card_occupied_no_cleaner")
         await self._request_cleanup()
-        await self._wait_until_free(gpu, agent, threshold)
+        await self._wait_until_free(
+            gpu, agent, threshold, effective_wait
+        )

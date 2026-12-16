@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import httpx
@@ -14,9 +17,31 @@ from controller.card_cleanup import (
     CLEANUP_TOKEN_HEADER,
     CardCleaner,
     CardCleanupError,
+    load_cleanup_ca,
     validate_cleanup_url,
 )
 from controller.config import ControllerSettings
+
+TEST_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDFTCCAf2gAwIBAgIUfkW2OGdA+OT2Sm70AjWat5gQpBswDQYJKoZIhvcNAQEL
+BQAwGjEYMBYGA1UEAwwPdGVzdC1jbGVhbnVwLWNhMB4XDTI2MTIxNjIzNTIzNFoX
+DTM2MTIxMzIzNTIzNFowGjEYMBYGA1UEAwwPdGVzdC1jbGVhbnVwLWNhMIIBIjAN
+BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtx0FO3Ox+3VO35mZnLBYmuUSLCsY
+kYvihWLEWqQ5AklLOInsW7vaemx1UrQnpBSvfJZBGzWzjmxCNKPV7a3cMZ1//SDY
+PjBy9OIjg3oOmTYF0aXmTKHhkSuVB8pnkOtgaoMqt1FyB0YHkQAFw084tM37XwMr
+Wb5OoNmrlt189N9zBTkNBRAGgdgqglEGe8k4xt2uZNI7gmf3ZoiX41VetxmHIlGo
+6n5AQDAJOxqer+JvjesIAdscgxM6xv38nka/F0jqOcp4T724Q+KG2qXG2mZvbFpo
+ehKjVbg3D9H1yJ1d1KLOwhAvVv45RSZrcelQyviUgJoJ/PplXIZFOVp0IwIDAQAB
+o1MwUTAdBgNVHQ4EFgQUvThKiCtX5C8FSxAIvDiCCz4TBlcwHwYDVR0jBBgwFoAU
+vThKiCtX5C8FSxAIvDiCCz4TBlcwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
+AQsFAAOCAQEASON8HGlvakGMuYWJHLMxYzGi7bxIbop1trWyQbxaNTbp2+B8Z27K
+i+SBttvv/e5axnTCrhuFl4mCFw928qowFbGQpBkS55QzFkPrw2L8sANinN4xBcr6
+UUj0ij1i2OaIOSkxknrr1kwHPZqURLaGbRMe0zDtcoAunzCKKFniPZzBiPTdeT5o
+n1lu0MojtlK+rlsWfZgn03ODEwBsxey6ZPpUq6BNS++XRIHDhALLEcAlw2iXz3rp
+TzRm+Ik89ZRAzydHvMexq6CEpRd5OUw6zA9Rwba0seK6fghJM208CcARQLG0AAnt
+uO/WhzwTYr7Dac8T2XWOlwRnifIOp41qLg==
+-----END CERTIFICATE-----
+"""
 
 
 class FakeClock:
@@ -297,6 +322,39 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, "card_cleanup_failed")
         self.assertNotIn(token, str(ctx.exception))
 
+    async def test_prepare_wait_override_caps_timeout(self):
+        clock = FakeClock()
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        def handler(request):
+            return httpx.Response(200)
+
+        async with make_client(handler) as client:
+            cleaner = CardCleaner(
+                "https://127.0.0.1:5569/release",
+                "node-secret",
+                http_client=client,
+                wait_s=30,
+                poll_interval_s=0.5,
+                clock=clock,
+                sleep=fake_sleep,
+            )
+            with self.assertRaises(CardCleanupError) as ctx:
+                await cleaner.prepare(
+                    0, SequenceAgent([2048]), 1024, wait_s=2
+                )
+
+        self.assertEqual(ctx.exception.code, "card_cleanup_timeout")
+        self.assertEqual(sleeps, [0.5, 0.5, 0.5, 0.5])
+        with self.assertRaises(ValueError):
+            await cleaner.prepare(
+                0, SequenceAgent([2048]), 1024, wait_s=-1
+            )
+
     async def test_occupied_without_url_rejected(self):
         cleaner = CardCleaner("", None)
         with self.assertRaises(CardCleanupError) as ctx:
@@ -309,8 +367,13 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
             await cleaner.prepare(0, ErrorAgent(), 1024)
         self.assertEqual(ctx.exception.code, "card_cleanup_failed_gpu")
 
-    async def test_default_client_uses_ca_and_timeout_and_no_redirect(self):
+    async def test_default_client_uses_ssl_context_and_no_env_proxy(self):
         calls = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ca_path = Path(tmp.name) / "imagehub.crt"
+        ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+        os.chmod(ca_path, 0o644)
 
         class FakeAsyncClient:
             def __init__(self, **kwargs):
@@ -332,22 +395,104 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
             cleaner = CardCleaner(
                 "https://127.0.0.1:5569/release",
                 "node-secret",
-                ca_file="/etc/paddleocr/ca.pem",
+                ca_file=str(ca_path),
                 timeout_s=12,
                 wait_s=3,
             )
             await cleaner.prepare(0, SequenceAgent([2048, 0]), 1024)
 
-        self.assertEqual(
-            calls,
-            [
-                {
-                    "verify": "/etc/paddleocr/ca.pem",
-                    "follow_redirects": False,
-                    "timeout": 12.0,
-                }
-            ],
+        self.assertEqual(len(calls), 1)
+        self.assertIsInstance(calls[0]["verify"], ssl.SSLContext)
+        self.assertIs(calls[0]["verify"], cleaner._ssl_context)
+        self.assertFalse(calls[0]["follow_redirects"])
+        self.assertFalse(calls[0]["trust_env"])
+        self.assertEqual(calls[0]["timeout"], 12.0)
+
+    async def test_injected_client_disables_redirects(self):
+        calls = []
+
+        class FakeClient:
+            async def post(
+                self, url, json=None, headers=None, follow_redirects=None
+            ):
+                calls.append(
+                    {
+                        "url": url,
+                        "json": json,
+                        "headers": headers,
+                        "follow_redirects": follow_redirects,
+                    }
+                )
+                return mock.Mock(status_code=200)
+
+        cleaner = CardCleaner(
+            "https://127.0.0.1:5569/release",
+            "node-secret",
+            http_client=FakeClient(),
         )
+        await cleaner.prepare(0, SequenceAgent([2048, 0]), 1024)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0]["follow_redirects"], False)
+        self.assertEqual(
+            calls[0]["headers"], {CLEANUP_TOKEN_HEADER: "node-secret"}
+        )
+
+
+class CleanupCaSecurityTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.ca = self.tmp / "imagehub.crt"
+        self.ca.write_text(TEST_CA_PEM, encoding="utf-8")
+        os.chmod(self.ca, 0o644)
+
+    def test_loads_valid_ca_into_ssl_context(self):
+        ctx = load_cleanup_ca(str(self.ca))
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_rejects_symlink_ca(self):
+        link = self.tmp / "link.crt"
+        link.symlink_to(self.ca)
+        with self.assertRaises(ValueError):
+            load_cleanup_ca(str(link))
+
+    def test_rejects_writable_ca_permissions(self):
+        for mode in (0o664, 0o646, 0o666):
+            with self.subTest(mode=oct(mode)):
+                self.ca.write_text(TEST_CA_PEM, encoding="utf-8")
+                os.chmod(self.ca, mode)
+                with self.assertRaises(ValueError):
+                    load_cleanup_ca(str(self.ca))
+
+    def test_rejects_unexpected_owner(self):
+        with mock.patch(
+            "controller.card_cleanup.os.geteuid", return_value=12345
+        ):
+            with self.assertRaises(ValueError):
+                load_cleanup_ca(str(self.ca))
+
+    def test_rejects_relative_missing_invalid_and_oversized(self):
+        with self.assertRaises(ValueError):
+            load_cleanup_ca("relative/imagehub.crt")
+        with self.assertRaises(ValueError):
+            load_cleanup_ca(str(self.tmp / "missing.crt"))
+        bad = self.tmp / "bad.crt"
+        bad.write_text("not a certificate\n", encoding="utf-8")
+        os.chmod(bad, 0o644)
+        with self.assertRaises(ValueError):
+            load_cleanup_ca(str(bad))
+        huge = self.tmp / "huge.crt"
+        huge.write_bytes(b"A" * (1024 * 1024 + 1))
+        os.chmod(huge, 0o644)
+        with self.assertRaises(ValueError):
+            load_cleanup_ca(str(huge))
+        directory = self.tmp / "dir.crt"
+        directory.mkdir()
+        with self.assertRaises(ValueError):
+            load_cleanup_ca(str(directory))
 
 
 if __name__ == "__main__":

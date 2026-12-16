@@ -24,6 +24,7 @@ from controller.card_cleanup import CardCleaner, CardCleanupError
 from controller.center_config import AllowedConfig
 from controller.config import ControllerSettings
 from controller.lease import (
+    LeaseConflict,
     LeaseError,
     LeaseInfo,
     LeaseProtocolError,
@@ -184,9 +185,13 @@ class FakeCleaner:
     def __init__(self, error=None) -> None:
         self.error = error
         self.calls: list[tuple[int, int]] = []
+        self.waits: list[float | None] = []
 
-    async def prepare(self, gpu, agent, threshold) -> None:
+    async def prepare(
+        self, gpu, agent, threshold, *, wait_s=None
+    ) -> None:
         self.calls.append((gpu, threshold))
+        self.waits.append(wait_s)
         if self.error is not None:
             raise self.error
 
@@ -1876,6 +1881,238 @@ class CardCleanupIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             card0["lease_error"], "card_occupied_no_cleaner"
         )
+
+    async def test_expired_lease_before_cleanup_is_discarded(self):
+        cleaner = FakeCleaner()
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=cleaner,
+        )
+        h.lease.ttl_s = 0
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(cleaner.calls, [])
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["lease_error"], "lease_expired")
+
+    async def test_lease_expiring_during_cleanup_not_held_or_loaded(self):
+        class ExpiringCleaner:
+            def __init__(self, clock, advance):
+                self.clock = clock
+                self.advance = advance
+                self.calls = []
+                self.waits = []
+
+            async def prepare(self, gpu, agent, threshold, *, wait_s=None):
+                self.calls.append((gpu, threshold))
+                self.waits.append(wait_s)
+                self.clock.advance(self.advance)
+
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            settings_kwargs={"lease_ttl_s": 10},
+        )
+        cleaner = ExpiringCleaner(h.clock, 11)
+        h.service._card_cleaner = cleaner
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(len(cleaner.calls), 1)
+        self.assertEqual(cleaner.waits, [10.0])
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["lease_error"], "lease_expired")
+
+    async def test_cleanup_wait_is_capped_by_remaining_ttl(self):
+        cleaner = FakeCleaner()
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            settings_kwargs={"lease_ttl_s": 5},
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+
+        await service.ensure("vl", "req-1", 5)
+
+        self.assertEqual(cleaner.calls, [(0, 1024)])
+        self.assertEqual(cleaner.waits, [5.0])
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "held")
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertEqual(h.backend.started, ["c0-vl-a", "c0-vl-b"])
+
+    async def test_cleanup_release_failure_enters_error_state(self):
+        cleaner = FakeCleaner(
+            error=CardCleanupError("card_cleanup_busy")
+        )
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=cleaner,
+        )
+        h.lease.fail_release["lease-0-1"] = LeaseError(
+            "release failed", status=500
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["lease_state"], "error")
+        self.assertEqual(card0["lease_id"], "lease-0-1")
+        self.assertIn("card_cleanup_busy", card0["lease_error"])
+        self.assertIn("release_failed", card0["lease_error"])
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(snap["state"], "degraded")
+
+    async def test_discard_release_404_409_conflict_treats_released(self):
+        errors = (
+            LeaseConflict("already released", status=409, detail="gone"),
+            LeaseError("not found", status=404, detail="gone"),
+            LeaseError("conflict", status=409, detail="gone"),
+        )
+        for error in errors:
+            with self.subTest(error=repr(error)):
+                cleaner = FakeCleaner(
+                    error=CardCleanupError("card_cleanup_busy")
+                )
+                h = ServiceHarness(
+                    gpus=(0,),
+                    allowed=self._single_card_allowed(),
+                    card_cleaner=cleaner,
+                )
+                h.lease.fail_release["lease-0-1"] = error
+                service = await h.start()
+                self._install_fast_sleep(h)
+
+                with self.assertRaises(CapacityWaitTimeoutError):
+                    await service.ensure("vl", "req-1", 2)
+
+                snap = service.snapshot()
+                card0 = snap["cards"][0]
+                self.assertEqual(h.backend.started, [])
+                self.assertEqual(len(h.lease.release_calls), 1)
+                self.assertIsNone(card0["lease_id"])
+                self.assertEqual(card0["lease_state"], "idle")
+                self.assertEqual(
+                    card0["lease_error"], "card_cleanup_busy"
+                )
+                self.assertEqual(snap["state"], "idle")
+
+    async def test_error_card_keeps_overall_state_degraded_with_other_ready(
+        self,
+    ):
+        class SelectiveCleaner:
+            async def prepare(
+                self, gpu, agent, threshold, *, wait_s=None
+            ):
+                if gpu == 0:
+                    raise CardCleanupError("card_cleanup_busy")
+
+        h = ServiceHarness(
+            gpus=(0, 1),
+            card_cleaner=SelectiveCleaner(),
+        )
+        h.lease.fail_release["lease-0-1"] = LeaseError(
+            "release failed", status=500
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+        # 卡0 清卡失败且 release 真实失败进入 error；ensure 应改在卡1 成功加载。
+        await service.ensure("vl", "req-1", 5)
+        snap = service.snapshot()
+        cards = {card["gpu"]: card for card in snap["cards"]}
+        self.assertEqual(cards[0]["lease_state"], "error")
+        self.assertEqual(cards[1]["vl"]["state"], "ready")
+        self.assertEqual(snap["state"], "degraded")
+
+        # shutdown 对 error 卡做一次 best-effort release。
+        h.lease.fail_release.clear()
+        await service.shutdown()
+        snap = service.snapshot()
+        cards = {card["gpu"]: card for card in snap["cards"]}
+        self.assertIsNone(cards[0]["lease_id"])
+        self.assertEqual(cards[0]["lease_state"], "idle")
+
+    async def test_startup_residual_engine_blocks_new_card_lease(self):
+        backend = FakeBackend()
+        backend.states = {"c0-v6": "running"}
+        backend.fail_stop.add("c0-v6")
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            backend=backend,
+        )
+        service = await h.start()
+        card = service._cards[0]
+        self.assertEqual(card.v6.state, "stop_failed")
+        self.assertEqual(card.v6.pending_stop, ("c0-v6",))
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(h.lease.acquire_calls, [])
+        self.assertEqual(h.backend.started, [])
+
+    async def test_cleanup_failure_uses_exponential_backoff(self):
+        cleaner = FakeCleaner(
+            error=CardCleanupError("card_cleanup_busy")
+        )
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            settings_kwargs={"stop_retry_base_s": 2},
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+        card = service._cards[0]
+
+        expected_backoff = (4.0, 8.0, 16.0)
+        for index, next_backoff in enumerate(expected_backoff, start=1):
+            with self.assertRaises(CapacityWaitTimeoutError):
+                await service.ensure("vl", f"req-{index}", 1)
+            self.assertEqual(len(h.lease.acquire_calls), index)
+            self.assertEqual(len(h.lease.release_calls), index)
+            self.assertEqual(card.acquire_backoff_s, next_backoff)
+            self.assertIsNotNone(card.acquire_retry_at)
+            retry_at = card.acquire_retry_at
+            h.clock.advance(
+                max(0.0, retry_at - h.clock.now) + 0.1
+            )
+
+        # 清理恢复成功后重置退避。
+        cleaner.error = None
+        await service.ensure("vl", "req-ok", 5)
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertIsNone(card.acquire_backoff_s)
+        self.assertIsNone(card.acquire_retry_at)
 
     async def test_cleanup_cancellation_releases_lease_and_starts_nothing(self):
         class WaitingCleaner:

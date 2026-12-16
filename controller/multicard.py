@@ -272,6 +272,8 @@ class CardState:
     release_retry_at: float | None = None
     release_backoff_s: float | None = None
     acquire_task: asyncio.Task | None = field(default=None, repr=False)
+    acquire_backoff_s: float | None = None
+    acquire_retry_at: float | None = None
     last_error: str | None = None
     generation: int = 0
 
@@ -455,6 +457,13 @@ class MultiCardService:
         if self._startup_failed:
             self._state = "degraded"
             return
+        # 任一卡租约 error 必须使整体 degraded，不能被其他卡 ready/loading 覆盖。
+        if any(
+            card.lease_state == "error"
+            for card in self._cards.values()
+        ):
+            self._state = "degraded"
+            return
         slots = [
             card.slot(engine)
             for card in self._cards.values()
@@ -475,9 +484,6 @@ class MultiCardService:
             return
         if any(
             slot.state in ("stop_failed", "failed") for slot in slots
-        ) or any(
-            card.lease_state == "error"
-            for card in self._cards.values()
         ):
             self._state = "degraded"
             return
@@ -850,6 +856,28 @@ class MultiCardService:
             return slot
         return None
 
+    def _card_clean_for_new_lease_locked(self, card: CardState) -> bool:
+        """新领租约前两引擎槽必须都已停止且无残留/加载中任务。"""
+
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state != "stopped":
+                return False
+            if slot.pending_stop:
+                return False
+            if (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            ):
+                return False
+            if (
+                slot.active != 0
+                or slot.active_rids
+                or slot.proxy_active != 0
+            ):
+                return False
+        return True
+
     def _pick_new_card_locked(
         self, engine: str, allowed: tuple[int, ...], wait_s: int
     ) -> EngineSlot | None:
@@ -861,13 +889,18 @@ class MultiCardService:
             if card.lease is not None or card.lease_state != "idle":
                 continue
             if (
+                card.acquire_retry_at is not None
+                and now < card.acquire_retry_at
+            ):
+                continue
+            if (
                 card.acquire_task is not None
                 and not card.acquire_task.done()
             ):
                 continue
-            slot = card.slot(engine)
-            if slot.state != "stopped":
+            if not self._card_clean_for_new_lease_locked(card):
                 continue
+            slot = card.slot(engine)
             if not self._slot_retry_ready(slot, now):
                 continue
             card.lease_state = "acquiring"
@@ -886,11 +919,28 @@ class MultiCardService:
         return None
 
     # ----------------------------------------------------------- card lease
+    def _next_acquire_backoff_locked(self, card: CardState) -> float:
+        base = min(
+            float(self.settings.stop_retry_base_s), MAX_BACKOFF_S
+        )
+        backoff = (
+            card.acquire_backoff_s
+            if card.acquire_backoff_s is not None
+            else base
+        )
+        card.acquire_backoff_s = min(
+            max(backoff, base) * 2, MAX_BACKOFF_S
+        )
+        return backoff
+
     async def _fail_card_acquire(
         self, card: CardState, message: str
     ) -> None:
         now = self._now()
         async with self._lock:
+            backoff = self._next_acquire_backoff_locked(card)
+            retry_at = now + backoff
+            card.acquire_retry_at = retry_at
             card.lease = None
             card.lease_state = "idle"
             card.lease_error = _sanitize(message)
@@ -901,9 +951,7 @@ class MultiCardService:
                     slot.state = "stopped"
                     slot.healthy = False
                     slot.last_error = card.lease_error
-                    slot.retry_at = (
-                        now + float(self.settings.stop_retry_base_s)
-                    )
+                    slot.retry_at = retry_at
             self._update_state_locked()
 
     async def _discard_acquired_lease(
@@ -916,6 +964,16 @@ class MultiCardService:
             await self._lease_client.release(lease)
         except asyncio.CancelledError:
             release_failed = True
+        except LeaseConflict:
+            # 中心侧租约已不存在/已释放，按成功丢弃处理。
+            await self._fail_card_acquire(card, message)
+            return
+        except LeaseError as exc:
+            status = getattr(exc, "status", None)
+            if status in (404, 409):
+                await self._fail_card_acquire(card, message)
+                return
+            release_failed = True
         except Exception:  # noqa: BLE001 - 脱敏处理
             release_failed = True
         if not release_failed:
@@ -923,11 +981,14 @@ class MultiCardService:
             return
         now = self._now()
         async with self._lock:
+            backoff = self._next_acquire_backoff_locked(card)
+            retry_at = now + backoff
             card.lease = lease
             card.lease_state = "error"
             card.lease_error = _sanitize(f"{message}; release_failed")
             card.last_error = _sanitize(message)
             card.acquire_task = None
+            card.acquire_retry_at = retry_at
             for engine in ENGINE_ORDER:
                 slot = card.slot(engine)
                 if slot.state == "waiting_lease":
@@ -935,10 +996,35 @@ class MultiCardService:
                 if slot.state == "stopped":
                     slot.healthy = False
                     slot.last_error = card.lease_error
-                    slot.retry_at = (
-                        now + float(self.settings.stop_retry_base_s)
-                    )
+                    slot.retry_at = retry_at
             self._update_state_locked()
+
+    async def _prepare_acquired_card(
+        self, card: CardState, wait_s: float
+    ) -> None:
+        """调用 CardCleaner.prepare，并在其支持时传入剩余 TTL 上限。"""
+
+        prepare = self._card_cleaner.prepare
+        threshold = int(self.settings.gpu_free_mb_threshold)
+        kwargs: dict[str, float] = {}
+        try:
+            signature = inspect.signature(prepare)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is None:
+            kwargs["wait_s"] = wait_s
+        else:
+            params = signature.parameters
+            if "wait_s" in params:
+                kwargs["wait_s"] = wait_s
+            elif "max_wait_s" in params:
+                kwargs["max_wait_s"] = wait_s
+            elif any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            ):
+                kwargs["wait_s"] = wait_s
+        await prepare(card.gpu, self._agent, threshold, **kwargs)
 
     async def _run_card_acquire(
         self, card: CardState, wait_s: int
@@ -997,16 +1083,26 @@ class MultiCardService:
             )
             return
 
+        # 拿到租约后、清卡/启动容器前检查租约未过期。
+        now = self._now()
+        if now >= float(lease.expires_at):
+            await self._discard_acquired_lease(
+                card, lease, "lease_expired"
+            )
+            return
+        remaining_ttl = max(0.0, float(lease.expires_at) - now)
+        cleanup_wait_s = min(
+            float(self.settings.card_cleanup_wait_s), remaining_ttl
+        )
+
         # 拿到租约后、启动容器前必须先确认/清空目标 GPU。
         # 共卡加载第二个引擎复用已 held 的卡，不会再走此路径。
         async with self._lock:
             still_acquiring = card.lease_state == "acquiring"
         if still_acquiring:
             try:
-                await self._card_cleaner.prepare(
-                    card.gpu,
-                    self._agent,
-                    int(self.settings.gpu_free_mb_threshold),
+                await self._prepare_acquired_card(
+                    card, cleanup_wait_s
                 )
             except asyncio.CancelledError:
                 await self._discard_acquired_lease(
@@ -1024,11 +1120,16 @@ class MultiCardService:
                 )
                 return
 
+        expired_after_cleanup = False
         try:
             async with self._lock:
                 if card.lease_state != "acquiring":
                     # 期间被 shutdown/lease lost 清理：不采用迟到租约。
                     orphan_lease = lease
+                elif self._now() >= float(lease.expires_at):
+                    # 清卡可能耗时很久，期间租约过期则不得加载。
+                    orphan_lease = None
+                    expired_after_cleanup = True
                 else:
                     orphan_lease = None
                     card.lease = lease
@@ -1042,12 +1143,19 @@ class MultiCardService:
                         self.settings.release_retry_base_s
                     )
                     card.acquire_task = None
+                    card.acquire_backoff_s = None
+                    card.acquire_retry_at = None
                     self._update_state_locked()
         except asyncio.CancelledError:
             await self._discard_acquired_lease(
                 card, lease, "acquire_cancelled"
             )
             raise
+        if expired_after_cleanup:
+            await self._discard_acquired_lease(
+                card, lease, "lease_expired"
+            )
+            return
         if orphan_lease is not None:
             try:
                 await self._lease_client.release(orphan_lease)
@@ -2244,6 +2352,41 @@ class MultiCardService:
                 if card.lease is None:
                     continue
             await self._maybe_release_card(card, now)
+
+        # 关闭时对 error 卡上残留租约做一次 best-effort release。
+        for card in sorted(
+            self._cards.values(), key=lambda item: item.gpu
+        ):
+            async with self._lock:
+                lease = (
+                    card.lease
+                    if card.lease_state == "error"
+                    else None
+                )
+            if lease is None:
+                continue
+            cleared = False
+            try:
+                await self._lease_client.release(lease)
+                cleared = True
+            except asyncio.CancelledError:
+                raise
+            except LeaseConflict:
+                cleared = True
+            except LeaseError as exc:
+                if getattr(exc, "status", None) in (404, 409):
+                    cleared = True
+            except Exception:  # noqa: BLE001
+                cleared = False
+            if not cleared:
+                continue
+            async with self._lock:
+                if card.lease is lease:
+                    card.lease = None
+                    card.lease_state = "idle"
+                    card.release_retry_at = None
+                    card.release_backoff_s = None
+                    self._update_state_locked()
 
         async with self._lock:
             self._update_state_locked()

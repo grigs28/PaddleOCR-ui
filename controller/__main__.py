@@ -385,34 +385,25 @@ def _build_card_cleaner(
     url = _env(environ, "PADDLEOCR_CTRL_CARD_CLEANUP_URL")
     if not url:
         url = (settings.card_cleanup_url or "").strip()
+    if not url:
+        # 未配置清卡 URL 时忽略遗留的 CA/TIMEOUT/WAIT/TOKEN 配置，
+        # 仅保留“GPU 占用即拒绝加载”的默认安全行为。
+        return CardCleaner("", None)
     ca_file = _env(environ, "PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE")
     if not ca_file:
         ca_file = (settings.card_cleanup_ca_file or "").strip()
-    try:
-        timeout_s = _cleanup_positive_float(
-            settings,
-            environ,
-            "PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S",
-            "card_cleanup_timeout_s",
-        )
-        wait_s = _cleanup_positive_float(
-            settings,
-            environ,
-            "PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S",
-            "card_cleanup_wait_s",
-        )
-    except ConfigError:
-        raise
-    if ca_file:
-        ca_path = Path(ca_file)
-        try:
-            ok = ca_path.is_file() and os.access(ca_path, os.R_OK)
-        except OSError:
-            ok = False
-        if not ok:
-            raise ConfigError(
-                "PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE 不可用"
-            )
+    timeout_s = _cleanup_positive_float(
+        settings,
+        environ,
+        "PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S",
+        "card_cleanup_timeout_s",
+    )
+    wait_s = _cleanup_positive_float(
+        settings,
+        environ,
+        "PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S",
+        "card_cleanup_wait_s",
+    )
     token = _load_cleanup_token(
         settings, environ, required=bool(url)
     )
