@@ -446,7 +446,7 @@ class LeaseClient:
         # group_id 缺省为 default；renew 响应缺省沿用旧租约，始终兼容旧中心。
         if "group_id" in payload:
             group_id = payload["group_id"]
-            if not isinstance(group_id, str) or not group_id:
+            if not isinstance(group_id, str) or not group_id.strip():
                 raise LeaseProtocolError(
                     "中心响应 group_id 必须是非空字符串",
                     status=response.status_code,

@@ -272,7 +272,7 @@ class LeaseGroupAcquireTest(unittest.IsolatedAsyncioTestCase):
                         await client.acquire(60, **kwargs)
 
     async def test_acquire_invalid_response_group_id_is_protocol_error(self):
-        for bad in (None, "", 123):
+        for bad in (None, "", "   ", 123):
             with self.subTest(bad=bad):
                 payload = dict(LEASE_PAYLOAD, group_id=bad)
 
