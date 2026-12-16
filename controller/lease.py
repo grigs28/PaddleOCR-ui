@@ -72,6 +72,7 @@ class LeaseInfo:
     gpus: list[int]
     workers: int
     expires_at: int | float
+    group_id: str = "default"
 
 
 def _is_int(value) -> bool:
@@ -270,22 +271,48 @@ class LeaseClient:
             raise _error_for(response.status_code, detail)
         return response
 
-    async def acquire(self, wait_s: int) -> LeaseInfo:
-        """获取租约；``wait_s`` 单次上限为配置的 chunk（默认 600 秒）。"""
+    async def acquire(
+        self,
+        wait_s: int,
+        *,
+        gpus: list[int] | tuple[int, ...] | None = None,
+        group_id: str | None = None,
+    ) -> LeaseInfo:
+        """获取租约；``wait_s`` 单次上限为配置的 chunk（默认 600 秒）。
+
+        ``gpus`` 缺省沿用 ``settings.gpu``；``group_id`` 缺省不发送该字段，
+        保持既有中心协议请求体不变。
+        """
 
         if not _is_int(wait_s) or wait_s <= 0:
             raise ValueError("wait_s 必须是正整数")
+        if gpus is None:
+            request_gpus = list(self._gpus)
+        else:
+            if not isinstance(gpus, (list, tuple)) or not gpus or not all(
+                _is_int(item) and item >= 0 for item in gpus
+            ):
+                raise ValueError("gpus 必须是非负整数非空列表")
+            request_gpus = list(gpus)
+        if group_id is not None:
+            if (
+                not isinstance(group_id, str)
+                or not group_id.strip()
+            ):
+                raise ValueError("group_id 必须是非空字符串")
         wait_s = min(wait_s, self._max_wait_s, MAX_ACQUIRE_WAIT_S)
         request_timeout = max(
             self._timeout, wait_s + ACQUIRE_TIMEOUT_MARGIN_S
         )
         body = {
             "domain": self._domain,
-            "gpus": list(self._gpus),
+            "gpus": request_gpus,
             "workers": 1,
             "ttl_s": self._ttl_s,
             "wait_s": wait_s,
         }
+        if group_id is not None:
+            body["group_id"] = group_id
         response = await self._post(
             "/acquire",
             body,
@@ -296,7 +323,7 @@ class LeaseClient:
         return self._parse_lease(
             response,
             fallback=None,
-            default_gpus=self._gpus,
+            default_gpus=request_gpus,
             default_workers=1,
         )
 
@@ -416,6 +443,19 @@ class LeaseClient:
                 status=response.status_code,
             )
 
+        # group_id 缺省为 default；renew 响应缺省沿用旧租约，始终兼容旧中心。
+        if "group_id" in payload:
+            group_id = payload["group_id"]
+            if not isinstance(group_id, str) or not group_id:
+                raise LeaseProtocolError(
+                    "中心响应 group_id 必须是非空字符串",
+                    status=response.status_code,
+                )
+        elif fallback is not None:
+            group_id = fallback.group_id
+        else:
+            group_id = "default"
+
         return LeaseInfo(
             lease_id=lease_id,
             epoch=epoch,
@@ -423,4 +463,5 @@ class LeaseClient:
             gpus=list(raw_gpus),
             workers=workers,
             expires_at=expires_at,
+            group_id=group_id,
         )

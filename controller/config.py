@@ -70,6 +70,13 @@ class ControllerSettings(BaseSettings):
     # 受控文件路径；内容（token）绝不进入配置模板、日志、状态或响应。
     controller_token_file: Path | None = None
 
+    # 多卡按需模式；默认关闭，保持 legacy 单卡路径完全不变。
+    multicard: bool = False
+    card_specs_file: Path | None = None
+    instance_capacity: int = Field(default=1, ge=1)
+    config_ttl_s: int = Field(default=60, gt=0)
+    container_backend: str = "agent"
+
     @field_validator("controller_token_file", mode="before")
     @classmethod
     def _normalize_controller_token_file(cls, value):
@@ -83,6 +90,30 @@ class ControllerSettings(BaseSettings):
             # Path("") 等价于 Path(".")，同样不是有效的 token 文件。
             normalized = _normalize_token_path_text(str(value))
             return Path(normalized) if normalized is not None else None
+        return value
+
+    @field_validator("card_specs_file", mode="before")
+    @classmethod
+    def _normalize_card_specs_file(cls, value):
+        """空串/纯空白统一视为未配置。"""
+
+        if value is None:
+            return None
+        if isinstance(value, str):
+            normalized = _normalize_token_path_text(value)
+            return Path(normalized) if normalized is not None else None
+        if isinstance(value, Path):
+            normalized = _normalize_token_path_text(str(value))
+            return Path(normalized) if normalized is not None else None
+        return value
+
+    @field_validator("container_backend")
+    @classmethod
+    def _validate_container_backend(cls, value):
+        if isinstance(value, str):
+            value = value.strip().lower()
+        if value not in ("agent", "docker"):
+            raise ValueError("container_backend 只能是 agent 或 docker")
         return value
 
     @model_validator(mode="after")

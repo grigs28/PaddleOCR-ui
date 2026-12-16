@@ -207,8 +207,22 @@ class AgentClient:
             raise AgentProtocolError("svc.status 必须提供 manifest 服务键")
         return await self.exec("svc.status", name=service_key)
 
-    async def gpu_used_mb(self) -> int:
-        """整卡已用显存（MiB）；任何不确定都抛 :class:`GpuStatusUnavailable`。"""
+    async def gpu_used_mb(self, gpu_index: int | None = None) -> int:
+        """指定物理卡的已用显存（MiB）；默认 ``settings.gpu``。
+
+        任何不确定都抛 :class:`GpuStatusUnavailable`。
+        """
+
+        if gpu_index is None:
+            target_index = self._gpu_index
+        else:
+            if (
+                isinstance(gpu_index, bool)
+                or not isinstance(gpu_index, int)
+                or gpu_index < 0
+            ):
+                raise ValueError("gpu_index 必须是非负整数")
+            target_index = gpu_index
 
         try:
             data = await self.exec("gpu.list")
@@ -238,12 +252,12 @@ class AgentClient:
         if not parsed:
             raise GpuStatusUnavailable("gpu.list 没有可解析的 used_mb")
 
-        # 必须精确命中配置的 GPU index；其他卡、单条记录或 index 缺失都不得兜底。
+        # 必须精确命中目标 GPU index；其他卡、单条记录或 index 缺失都不得兜底。
         for index, used in parsed:
-            if index is not None and index == self._gpu_index:
+            if index is not None and index == target_index:
                 return used
         raise GpuStatusUnavailable(
-            f"gpu.list 缺少配置 GPU {self._gpu_index} 的有效 used_mb"
+            f"gpu.list 缺少配置 GPU {target_index} 的有效 used_mb"
         )
 
     async def container_states(self) -> dict[str, str]:
