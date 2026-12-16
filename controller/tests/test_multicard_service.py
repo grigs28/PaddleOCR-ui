@@ -458,6 +458,22 @@ class MultiCardConcurrencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["cards"][1]["vl"]["active"], 1)
         self.assertEqual(len(snap["leases"]), 2)
 
+        # 两个并发请求 touch start 后分别代理到各自卡，第三代理被容量拒绝。
+        await service.touch("vl", "req-1", "start")
+        await service.touch("vl", "req-2", "start")
+        first = await service.select_proxy_instance("vl", wait_s=0)
+        second = await service.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertEqual({first.gpu, second.gpu}, {0, 1})
+        self.assertIsNone(
+            await service.select_proxy_instance("vl", wait_s=0)
+        )
+        self.assertTrue(service.release_proxy_selection(first))
+        self.assertTrue(service.release_proxy_selection(second))
+        await service.touch("vl", "req-1", "end")
+        await service.touch("vl", "req-2", "end")
+
 
 class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
     async def test_idle_card1_released_alone_and_card0_kept(self):
@@ -617,45 +633,69 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
             h.backend.stopped, ["c0-vl-b", "c0-vl-a"]
         )
 
-    async def test_proxy_capacity_uses_summed_active_and_sort(self):
-        # 容量 1：ensure 已登记 active_rids=1 时满容量，proxy 不能再占。
+    async def test_proxy_capacity_same_request_not_double_counted(self):
+        # 容量 1：同一请求 ensure 预约 + 代理转发不重复计数，可正常代理。
         h1 = ServiceHarness(settings_kwargs={"instance_capacity": 1})
         service1 = await h1.start()
         await service1.ensure("vl", "req-1", 5)
+        await service1.touch("vl", "req-1", "start")
+
+        selection = await service1.select_proxy_instance(
+            "vl", wait_s=0
+        )
+        self.assertIsNotNone(selection)
+        self.assertEqual(selection.gpu, 0)
+        state = service1.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["active_requests"], 1)
+        self.assertEqual(state["proxy_active"], 1)
+        self.assertEqual(state["active"], 1)
+        # 第二代理请求投影 proxy_active=2 > capacity=1，被拒绝。
         self.assertIsNone(
             await service1.select_proxy_instance("vl", wait_s=0)
         )
-        # 无 active_rids 的 ready 实例可由 proxy 占用一个容量。
-        await service1.touch("vl", "req-1", "end")
-        slot = await service1.select_proxy_instance("vl", wait_s=0)
-        self.assertIsNotNone(slot)
+        self.assertTrue(service1.release_proxy_selection(selection))
+        state = service1.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["proxy_active"], 0)
+        self.assertEqual(state["active"], 1)
+        result = await service1.touch("vl", "req-1", "end")
+        self.assertEqual(result["active_count"], 0)
+        state = service1.snapshot()["cards"][0]["vl"]
+        self.assertEqual(state["active_requests"], 0)
+        self.assertEqual(state["active"], 0)
+
+        # 空闲直连代理（active_rids=0）同样可用。
+        direct = await service1.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(direct)
         state = service1.snapshot()["cards"][0]["vl"]
         self.assertEqual(state["proxy_active"], 1)
         self.assertEqual(state["active"], 1)
-        self.assertIsNone(
-            await service1.select_proxy_instance("vl", wait_s=0)
-        )
-        await service1.release_proxy_instance("vl", 0)
+        self.assertTrue(service1.release_proxy_selection(direct))
         self.assertEqual(
             service1.snapshot()["cards"][0]["vl"]["active"], 0
         )
 
-        # 容量 2：active_rids=1 时 proxy 可再加 1，总和不得超过容量。
+    async def test_proxy_projection_capacity_two(self):
         h2 = ServiceHarness(settings_kwargs={"instance_capacity": 2})
         service2 = await h2.start()
         await service2.ensure("vl", "req-1", 5)
-        slot = await service2.select_proxy_instance("vl", wait_s=0)
-        self.assertIsNotNone(slot)
+        await service2.touch("vl", "req-1", "start")
+
+        first = await service2.select_proxy_instance("vl", wait_s=0)
+        second = await service2.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
         state = service2.snapshot()["cards"][0]["vl"]
         self.assertEqual(state["active_requests"], 1)
-        self.assertEqual(state["proxy_active"], 1)
+        self.assertEqual(state["proxy_active"], 2)
         self.assertEqual(state["active"], 2)
         self.assertIsNone(
             await service2.select_proxy_instance("vl", wait_s=0)
         )
-        await service2.release_proxy_instance("vl", 0)
+        self.assertTrue(service2.release_proxy_selection(first))
+        self.assertTrue(service2.release_proxy_selection(second))
+        await service2.touch("vl", "req-1", "end")
         self.assertEqual(
-            service2.snapshot()["cards"][0]["vl"]["active"], 1
+            service2.snapshot()["cards"][0]["vl"]["active"], 0
         )
 
     async def test_partial_start_cleanup_failure_keeps_pending_stop(self):

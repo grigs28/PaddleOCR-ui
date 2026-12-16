@@ -226,7 +226,9 @@ class EngineSlot:
 
     @property
     def active(self) -> int:
-        return len(self.active_rids) + self.proxy_active
+        # ensure 登记的 active_rids 与代理转发期间的 proxy_active 对应同一批
+        # 请求的预约/转发阶段，容量按两者较大值计算，避免同一请求重复计数。
+        return max(len(self.active_rids), self.proxy_active)
 
     def summary(self) -> dict:
         return {
@@ -1283,13 +1285,16 @@ class MultiCardService:
                     slot = card.slot(engine)
                     if slot.state != "ready":
                         continue
-                    if slot.active >= capacity:
+                    projected = max(
+                        len(slot.active_rids), slot.proxy_active + 1
+                    )
+                    if projected > capacity:
                         continue
                     candidates.append(
                         (
                             slot.active,
+                            projected,
                             len(slot.active_rids),
-                            slot.proxy_active,
                             card.gpu,
                             slot,
                         )
