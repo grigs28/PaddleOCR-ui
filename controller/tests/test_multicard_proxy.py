@@ -700,21 +700,22 @@ class RealServiceProxyTest(FrontProxyTestBase):
         self,
     ):
         h = await self._make_harness(gpus=(0, 1), capacity=2)
-        # 两张卡各加载一个 VL 实例并释放 seed 请求。
+        # 两张卡各加载一个 VL 实例并保持 ensure 预约（网关先 ensure 再代理）。
         await asyncio.gather(
             h.service.ensure("vl", "seed-1", 5),
             h.service.ensure("vl", "seed-2", 5),
         )
-        await h.service.touch("vl", "seed-1", "end")
-        await h.service.touch("vl", "seed-2", "end")
+        # gpu0 再加一个预约，使 gpu0 active_rids=2 > gpu1 active_rids=1。
+        await h.service.touch("vl", "res-extra-0", "heartbeat")
         snap = h.service.snapshot()
         self.assertTrue(
             all(card["vl"]["state"] == "ready" for card in snap["cards"])
         )
 
-        # 手动占用 gpu0 一个代理槽位，使 gpu0 active=1 > gpu1 active=0。
+        # 手动占用最少 active 的 gpu1 一个代理槽位。
         held = await h.service.select_proxy_instance("vl", wait_s=0)
-        self.assertEqual(held.gpu, 0)
+        self.assertIsNotNone(held)
+        self.assertEqual(held.gpu, 1)
 
         # 转发期间代理槽位占用容量，请求结束后释放。
         h.blockers[0].clear()
@@ -729,45 +730,48 @@ class RealServiceProxyTest(FrontProxyTestBase):
                 await asyncio.sleep(0.01)
             self.assertTrue(h.received)
             used_gpu = h.received[0][0]
-            self.assertEqual(used_gpu, 1)
+            self.assertEqual(used_gpu, 0)
             states = {
                 card["gpu"]: card["vl"]
                 for card in h.service.snapshot()["cards"]
             }
+            self.assertEqual(states[0]["active_requests"], 2)
+            self.assertEqual(states[0]["proxy_active"], 1)
+            self.assertEqual(states[0]["active"], 2)
+            self.assertEqual(states[1]["active_requests"], 1)
             self.assertEqual(states[1]["proxy_active"], 1)
             self.assertEqual(states[1]["active"], 1)
-            self.assertEqual(states[0]["proxy_active"], 1)
-            # 两卡各剩 1 个空位：依次占满后再选择必须返回 None。
+            # gpu0 还有 1 个未消费预约；gpu1 预约已消费，满容量后返回 None。
             extra0 = await h.service.select_proxy_instance("vl", wait_s=0)
+            self.assertIsNotNone(extra0)
             self.assertEqual(extra0.gpu, 0)
-            extra1 = await h.service.select_proxy_instance("vl", wait_s=0)
-            self.assertEqual(extra1.gpu, 1)
             self.assertIsNone(
                 await h.service.select_proxy_instance("vl", wait_s=0)
             )
-            h.blockers[1].set()
+            h.blockers[0].set()
             status, body = await asyncio.wait_for(task, timeout=2)
-            self.assertEqual((status, body), (200, "gpu-1"))
+            self.assertEqual((status, body), (200, "gpu-0"))
 
         states = {
             card["gpu"]: card["vl"] for card in h.service.snapshot()["cards"]
         }
-        # 请求结束后仅释放它占用的 gpu1 槽位；手动占用的槽位仍在。
+        # 请求结束后仅释放它占用的 gpu0 槽位；手动占用的槽位仍在。
+        self.assertEqual(states[0]["proxy_active"], 1)
         self.assertEqual(states[1]["proxy_active"], 1)
-        self.assertEqual(states[0]["proxy_active"], 2)
-        await h.service.release_proxy_instance("vl", 0)
-        await h.service.release_proxy_instance("vl", 0)
-        await h.service.release_proxy_instance("vl", 1)
+        self.assertTrue(h.service.release_proxy_selection(held))
+        self.assertTrue(h.service.release_proxy_selection(extra0))
         states = {
             card["gpu"]: card["vl"] for card in h.service.snapshot()["cards"]
         }
         self.assertEqual(states[0]["proxy_active"], 0)
         self.assertEqual(states[1]["proxy_active"], 0)
+        await h.service.touch("vl", "seed-1", "end")
+        await h.service.touch("vl", "seed-2", "end")
+        await h.service.touch("vl", "res-extra-0", "end")
 
     async def test_proxy_full_capacity_returns_503(self):
         h = await self._make_harness(gpus=(0,), capacity=1, select_wait_s=0.05)
         await h.service.ensure("vl", "seed", 5)
-        await h.service.touch("vl", "seed", "end")
         held = await h.service.select_proxy_instance("vl", wait_s=0)
         self.assertIsNotNone(held)
 
@@ -777,14 +781,14 @@ class RealServiceProxyTest(FrontProxyTestBase):
             )
         self.assertEqual(status, 503)
         self.assertEqual(json.loads(body), {"error": "engine_not_loaded"})
-        await h.service.release_proxy_instance("vl", 0)
+        self.assertTrue(h.service.release_proxy_selection(held))
+        await h.service.touch("vl", "seed", "end")
 
     async def test_proxy_cancellation_releases_proxy_active_synchronously(
         self,
     ):
         h = await self._make_harness(gpus=(0,), capacity=1)
         await h.service.ensure("vl", "seed", 5)
-        await h.service.touch("vl", "seed", "end")
         entered = asyncio.Event()
 
         async def blocked(*_args, **_kwargs):
@@ -818,7 +822,6 @@ class RealServiceProxyTest(FrontProxyTestBase):
     async def test_proxy_client_disconnect_releases_proxy_active(self):
         h = await self._make_harness(gpus=(0,), capacity=1)
         await h.service.ensure("vl", "seed", 5)
-        await h.service.touch("vl", "seed", "end")
         h.blockers[0].clear()
         session = aiohttp.ClientSession()
         self.addAsyncCleanup(session.close)
@@ -860,7 +863,6 @@ class RealServiceProxyTest(FrontProxyTestBase):
     async def test_stale_selection_does_not_release_reused_slot(self):
         h = await self._make_harness(gpus=(0,), capacity=1)
         await h.service.ensure("vl", "seed", 5)
-        await h.service.touch("vl", "seed", "end")
         stale = await h.service.select_proxy_instance("vl", wait_s=0)
         self.assertIsNotNone(stale)
         self.assertEqual(stale.gpu, 0)
@@ -872,7 +874,6 @@ class RealServiceProxyTest(FrontProxyTestBase):
         card = h.service._cards[0]
         await h.service._handle_lease_lost(card, "lease_lost")
         await h.service.ensure("vl", "fresh", 5)
-        await h.service.touch("vl", "fresh", "end")
         fresh = await h.service.select_proxy_instance("vl", wait_s=0)
         self.assertIsNotNone(fresh)
         self.assertEqual(fresh.gpu, 0)

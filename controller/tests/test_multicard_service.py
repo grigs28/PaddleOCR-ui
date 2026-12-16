@@ -649,7 +649,7 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["active_requests"], 1)
         self.assertEqual(state["proxy_active"], 1)
         self.assertEqual(state["active"], 1)
-        # 第二代理请求投影 proxy_active=2 > capacity=1，被拒绝。
+        # 第二代理请求没有对应 ensure 预约，被拒绝。
         self.assertIsNone(
             await service1.select_proxy_instance("vl", wait_s=0)
         )
@@ -657,35 +657,53 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         state = service1.snapshot()["cards"][0]["vl"]
         self.assertEqual(state["proxy_active"], 0)
         self.assertEqual(state["active"], 1)
+        # 释放后同一 ensure 预约可再次被代理。
+        again = await service1.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(again)
+        self.assertTrue(service1.release_proxy_selection(again))
         result = await service1.touch("vl", "req-1", "end")
         self.assertEqual(result["active_count"], 0)
         state = service1.snapshot()["cards"][0]["vl"]
         self.assertEqual(state["active_requests"], 0)
         self.assertEqual(state["active"], 0)
 
-        # 空闲直连代理（active_rids=0）同样可用。
-        direct = await service1.select_proxy_instance("vl", wait_s=0)
-        self.assertIsNotNone(direct)
-        state = service1.snapshot()["cards"][0]["vl"]
-        self.assertEqual(state["proxy_active"], 1)
-        self.assertEqual(state["active"], 1)
-        self.assertTrue(service1.release_proxy_selection(direct))
-        self.assertEqual(
-            service1.snapshot()["cards"][0]["vl"]["active"], 0
+        # 未经 ensure 预约的直连代理返回无实例。
+        self.assertIsNone(
+            await service1.select_proxy_instance("vl", wait_s=0)
         )
 
-    async def test_proxy_projection_capacity_two(self):
-        h2 = ServiceHarness(settings_kwargs={"instance_capacity": 2})
+    async def test_proxy_requires_reservation_and_respects_capacity(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        h2 = ServiceHarness(
+            gpus=(0,),
+            allowed=allowed,
+            settings_kwargs={"instance_capacity": 2},
+        )
         service2 = await h2.start()
         await service2.ensure("vl", "req-1", 5)
-        await service2.touch("vl", "req-1", "start")
 
+        first = await service2.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(first)
+        # capacity=2 但只有 1 个 ensure 预约，第二个代理请求仍被拒。
+        self.assertIsNone(
+            await service2.select_proxy_instance("vl", wait_s=0)
+        )
+        self.assertTrue(service2.release_proxy_selection(first))
+
+        # 两个 ensure 预约后可各对应一个 proxy_active，总数不超 capacity。
+        await service2.ensure("vl", "req-2", 5)
         first = await service2.select_proxy_instance("vl", wait_s=0)
         second = await service2.select_proxy_instance("vl", wait_s=0)
         self.assertIsNotNone(first)
         self.assertIsNotNone(second)
         state = service2.snapshot()["cards"][0]["vl"]
-        self.assertEqual(state["active_requests"], 1)
+        self.assertEqual(state["active_requests"], 2)
         self.assertEqual(state["proxy_active"], 2)
         self.assertEqual(state["active"], 2)
         self.assertIsNone(
@@ -694,8 +712,12 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service2.release_proxy_selection(first))
         self.assertTrue(service2.release_proxy_selection(second))
         await service2.touch("vl", "req-1", "end")
+        await service2.touch("vl", "req-2", "end")
         self.assertEqual(
             service2.snapshot()["cards"][0]["vl"]["active"], 0
+        )
+        self.assertIsNone(
+            await service2.select_proxy_instance("vl", wait_s=0)
         )
 
     async def test_partial_start_cleanup_failure_keeps_pending_stop(self):

@@ -1285,6 +1285,10 @@ class MultiCardService:
                     slot = card.slot(engine)
                     if slot.state != "ready":
                         continue
+                    # 5562 网关契约：先 ensure 预约再代理转发；每个 ensure
+                    # 预约最多对应一个 proxy_active，未预约的直连代理不分配。
+                    if len(slot.active_rids) <= slot.proxy_active:
+                        continue
                     projected = max(
                         len(slot.active_rids), slot.proxy_active + 1
                     )
