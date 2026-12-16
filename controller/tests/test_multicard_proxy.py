@@ -578,20 +578,26 @@ class ProxyRoutingAndStreamingTest(FrontProxyTestBase):
         )
         await self.start_proxy(service, specs, select_wait_s=0.01)
 
-        reader, writer = await asyncio.open_connection(
-            "127.0.0.1", front_vl
-        )
-        try:
-            writer.write(
-                b"GET //evil.example/x HTTP/1.1\r\n"
-                b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
-            )
-            await writer.drain()
-            response = await asyncio.wait_for(reader.read(), timeout=2)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        self.assertTrue(response.startswith(b"HTTP/1.1 400"), response[:80])
+        for target in (b"//evil.example/x", b"http://evil.example/x"):
+            with self.subTest(target=target):
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", front_vl
+                )
+                try:
+                    writer.write(
+                        b"GET " + target + b" HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    response = await asyncio.wait_for(
+                        reader.read(), timeout=2
+                    )
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                self.assertTrue(
+                    response.startswith(b"HTTP/1.1 400"), response[:80]
+                )
         self.assertEqual(service.select_calls, [])
         self.assertEqual(service.release_calls, [])
 
@@ -1309,7 +1315,7 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
                 "lan_allowlisted",
                 {
                     "PADDLEOCR_CTRL_AGENT_URL": "http://192.168.0.70:5578",
-                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST": "192.168.0.70",
+                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS": "192.168.0.70",
                 },
             ),
             (
@@ -1335,7 +1341,7 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
                 "allowlist_domain",
                 {
                     "PADDLEOCR_CTRL_AGENT_URL": "http://192.168.0.70:5578",
-                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST": "agent.local",
+                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS": "agent.local",
                 },
             ),
             ("center_http", {"PADDLEOCR_CTRL_CENTER_URL": "http://127.0.0.1:8443"}),
@@ -1583,7 +1589,7 @@ class DeployMulticardArtifactsTest(unittest.TestCase):
             "PADDLEOCR_CTRL_INSTANCE_CAPACITY",
             "PADDLEOCR_CTRL_CONFIG_TTL_S",
             "PADDLEOCR_CTRL_CONTAINER_BACKEND",
-            "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST",
+            "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS",
         ):
             self.assertIn(key, source)
         active_lines = [

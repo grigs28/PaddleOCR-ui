@@ -362,7 +362,7 @@ class MultiCardService:
         card_spec = self.card_specs.cards[gpu]
         return card_spec.vl if engine == "vl" else card_spec.v6
 
-    def _write_available(self) -> bool:
+    def _write_allowed(self) -> bool:
         """有效写闸门：settings 写权限 + 启动对账成功 + takeover.ok 存在。"""
 
         if self._startup_failed:
@@ -381,7 +381,7 @@ class MultiCardService:
             raise ServiceDisabledError("控制器已关闭")
         if not self.settings.enabled:
             raise ServiceDisabledError("控制器未启用")
-        if not self._write_available():
+        if not self._write_allowed():
             raise WriteUnavailableError("写操作不可用")
 
     def _allowed_gpus(self, engine: str) -> tuple[int, ...]:
@@ -644,7 +644,7 @@ class MultiCardService:
                 self._state = "disabled"
             return
         await self.refresh_config(force=True)
-        write_available = bool(self._write_available())
+        write_available = bool(self._write_allowed())
         states: dict[str, str] = {}
         try:
             states = await self._backend.list_states()
@@ -1356,7 +1356,7 @@ class MultiCardService:
             async with self._lock:
                 self._state = "disabled"
             return self.snapshot()
-        if not self._write_available():
+        if not self._write_allowed():
             # 写闸门不可用：仅做只读配置刷新与内存活动过期清理，
             # 不调用租约/容器/Agent 任何写或副作用动作。
             async with self._tick_lock:
@@ -2095,7 +2095,7 @@ class MultiCardService:
             async with self._lock:
                 self._state = "disabled"
             return self.snapshot()
-        if not self._write_available():
+        if not self._write_allowed():
             async with self._lock:
                 self._last_error = "shutdown_write_unavailable"
                 self._update_state_locked()
@@ -2325,7 +2325,7 @@ class MultiCardService:
             "enabled": self.settings.enabled,
             "dry_run": self.settings.dry_run,
             "takeover": self.settings.takeover,
-            "write_operations_available": self._write_available(),
+            "write_operations_available": self._write_allowed(),
             "lease": None,
             "engines": engines,
             "inflight": {
@@ -2373,7 +2373,7 @@ class MultiCardService:
             "enabled": self.settings.enabled,
             "dry_run": self.settings.dry_run,
             "takeover": self.settings.takeover,
-            "write_operations_available": self._write_available(),
+            "write_operations_available": self._write_allowed(),
             "lease_held": any(
                 card.lease is not None
                 for card in self._cards.values()

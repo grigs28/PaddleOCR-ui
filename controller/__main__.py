@@ -19,7 +19,6 @@ import ipaddress
 import logging
 import os
 import signal
-import socket
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
@@ -178,7 +177,10 @@ def validate_center_url(url: str) -> str:
 
 
 def _parse_agent_allowed_hosts(environ) -> frozenset[str]:
-    raw = _env(environ, "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST")
+    raw = _env(environ, "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS")
+    if not raw:
+        # 兼容早期审查使用的单数键名；新部署统一用 ALLOWED_HOSTS。
+        raw = _env(environ, "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST")
     if not raw:
         return frozenset()
     hosts: set[str] = set()
@@ -190,28 +192,14 @@ def _parse_agent_allowed_hosts(environ) -> frozenset[str]:
             ip = ipaddress.ip_address(text)
         except ValueError as exc:
             raise ConfigError(
-                "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST 必须是字面 IP"
+                "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS 必须是字面 IP"
             ) from exc
+        if ip.is_unspecified or ip.is_multicast:
+            raise ConfigError(
+                "PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS 不能包含未指定或组播地址"
+            )
         hosts.add(str(ip))
     return frozenset(hosts)
-
-
-def _is_local_interface_address(host: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if ip.is_unspecified or ip.is_multicast:
-        return False
-    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_DGRAM)
-    try:
-        sock.bind((host, 0))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
 
 
 def validate_agent_url(
@@ -219,8 +207,8 @@ def validate_agent_url(
 ) -> str:
     """校验 Agent 地址。
 
-    HTTPS 允许任意合法主机；HTTP 只允许回环地址，或本机已配置的字面接口 IP，
-    或 ``PADDLEOCR_CTRL_AGENT_ALLOWED_HOST`` 中的字面 IP 白名单。
+    HTTPS 允许任意合法主机；HTTP 只允许回环地址，或
+    ``PADDLEOCR_CTRL_AGENT_ALLOWED_HOSTS`` 中显式允许的字面 IP。
     """
 
     text, parsed = _validate_base_url(url, "PADDLEOCR_CTRL_AGENT_URL")
@@ -236,16 +224,14 @@ def validate_agent_url(
         ip = ipaddress.ip_address(host)
     except ValueError as exc:
         raise ValueError(
-            "HTTP Agent 只允许回环或本机字面接口 IP"
+            "HTTP Agent 只允许回环或显式允许的字面 IP"
         ) from exc
     if ip.is_unspecified or ip.is_multicast:
         raise ValueError("HTTP Agent 主机不能是未指定或组播地址")
     canonical = str(ip)
-    if canonical in allowed_hosts or _is_local_interface_address(canonical):
+    if canonical in allowed_hosts:
         return text
-    raise ValueError(
-        "HTTP Agent 主机不是本机接口 IP 且不在允许列表"
-    )
+    raise ValueError("HTTP Agent 主机不在允许的字面 IP 列表")
 
 
 def _load_credential(environ, name: str, *, required: bool) -> str | None:
