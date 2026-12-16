@@ -25,7 +25,7 @@ class AllowedConfig:
     """本服务器当前允许使用的 GPU 配置。"""
 
     server_id: str = ""
-    epoch: int = 0
+    epoch: int | str = 0
     revision: int = 0
     vl_gpus: tuple[int, ...] = ()
     v6_gpus: tuple[int, ...] = ()
@@ -35,6 +35,29 @@ class AllowedConfig:
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_epoch(raw, errors: list[str]) -> int | str:
+    """中心真实 epoch 是字符串标识；兼容旧测试的非负 int。"""
+
+    if _is_int(raw):
+        if raw >= 0:
+            return raw
+        errors.append("缺少有效 epoch")
+        return 0
+    if isinstance(raw, str):
+        if (
+            1 <= len(raw) <= 128
+            and raw.strip()
+            and not any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw
+            )
+        ):
+            return raw
+        errors.append("epoch 字符串非法")
+        return 0
+    errors.append("缺少有效 epoch")
+    return 0
 
 
 def _parse_gpu_list(raw, label: str, errors: list[str]) -> tuple[int, ...]:
@@ -85,10 +108,7 @@ def parse_center_config(payload, card_specs) -> AllowedConfig:
         errors.append("缺少有效 server_id")
         server_id = ""
 
-    epoch = payload.get("epoch")
-    if not _is_int(epoch) or epoch < 0:
-        errors.append("缺少有效 epoch")
-        epoch = 0
+    epoch = _parse_epoch(payload.get("epoch"), errors)
 
     revision = payload.get("revision")
     if not _is_int(revision) or revision < 0:

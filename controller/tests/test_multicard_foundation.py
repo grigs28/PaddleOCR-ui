@@ -639,8 +639,6 @@ class ParseCenterConfigTest(unittest.TestCase):
         for key, bad in (
             ("server_id", ""),
             ("server_id", 1),
-            ("epoch", -1),
-            ("epoch", True),
             ("revision", "2"),
         ):
             with self.subTest(key=key, bad=bad):
@@ -650,6 +648,41 @@ class ParseCenterConfigTest(unittest.TestCase):
                 self.assertIsNotNone(config.last_error)
                 # 域内合法引擎仍解析，不抛异常。
                 self.assertEqual(tuple(config.vl_gpus), (0, 1))
+
+    def test_string_epoch_is_accepted(self):
+        for epoch in ("9aa3b93e970c", "e" * 128):
+            with self.subTest(epoch=epoch):
+                payload = center_payload()
+                payload["epoch"] = epoch
+                config = parse_center_config(payload, self.card_specs)
+
+                self.assertEqual(config.epoch, epoch)
+                self.assertIsNone(config.last_error)
+                self.assertEqual(tuple(config.vl_gpus), (0, 1))
+
+    def test_invalid_epoch_values_record_last_error(self):
+        for bad in (
+            True,
+            False,
+            -1,
+            "",
+            "   ",
+            "x" * 129,
+            "abc\ndef",
+            "abc\x00def",
+            None,
+            1.5,
+            [],
+            {},
+        ):
+            with self.subTest(bad=bad):
+                payload = center_payload()
+                payload["epoch"] = bad
+                config = parse_center_config(payload, self.card_specs)
+
+                self.assertEqual(config.epoch, 0)
+                self.assertIsNotNone(config.last_error)
+                self.assertIn("epoch", config.last_error)
 
 
 class SlowDripStream(httpx.AsyncByteStream):
@@ -737,6 +770,22 @@ class CenterConfigClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(config.v6_gpus), (1,))
         self.assertIsNone(config.last_error)
         self.assertEqual(config.updated_at, 999.0)
+
+    async def test_fetch_accepts_string_epoch_and_preserves_it_on_failure(self):
+        payload = center_payload()
+        payload["epoch"] = "9aa3b93e970c"
+        client, _ = self._client([
+            self._payload_response(payload),
+            httpx.Response(401, json={"detail": "unauthorized"}),
+        ])
+        good = await client.fetch()
+        failed = await client.fetch()
+
+        self.assertEqual(good.epoch, "9aa3b93e970c")
+        self.assertIsNone(good.last_error)
+        self.assertEqual(failed.epoch, "9aa3b93e970c")
+        self.assertEqual(failed.server_id, good.server_id)
+        self.assertIsNotNone(failed.last_error)
 
     async def test_fetch_works_with_injected_transport(self):
         client, seen = self._client(
