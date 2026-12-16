@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import os
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -649,13 +651,32 @@ class ParseCenterConfigTest(unittest.TestCase):
                 self.assertEqual(tuple(config.vl_gpus), (0, 1))
 
 
+class SlowDripStream(httpx.AsyncByteStream):
+    """慢速滴流响应：每次间隔小于单次 read timeout，但总耗时远超总 deadline。"""
+
+    def __init__(self, chunks, interval: float):
+        self._chunks = chunks
+        self._interval = interval
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            await asyncio.sleep(self._interval)
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
 class CenterConfigClientTest(unittest.IsolatedAsyncioTestCase):
     TOKEN = "center-token-value-abc"
 
     def setUp(self):
         self.card_specs = make_card_specs((0, 1))
 
-    def _client(self, responses, *, clock=None, via_transport=False):
+    def _client(
+        self, responses, *, clock=None, via_transport=False, timeout=3.0
+    ):
         seen = []
         queue = list(responses)
 
@@ -684,7 +705,7 @@ class CenterConfigClientTest(unittest.IsolatedAsyncioTestCase):
             self.TOKEN,
             None,
             self.card_specs,
-            timeout=3,
+            timeout=timeout,
             client=owned_http,
             transport=None if owned_http is not None else transport,
             clock=clock or (lambda: 1234.5),
@@ -851,6 +872,61 @@ class CenterConfigClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(failed.vl_gpus, good.vl_gpus)
         self.assertIsNotNone(failed.last_error)
+
+    async def test_all_json_parse_failures_preserve_config_without_body_echo(self):
+        marker = "SENSITIVE-BODY-MARKER"
+        cases = {
+            "recursion": b"[" * 10000 + b"]" * 10000,
+            "invalid_utf8": b"\xff\xfe" + marker.encode(),
+            "plain_text": marker.encode(),
+        }
+        for name, content in cases.items():
+            with self.subTest(case=name):
+                client, _ = self._client([
+                    self._payload_response(),
+                    httpx.Response(200, content=content),
+                ])
+                good = await client.fetch()
+                failed = await client.fetch()
+
+                self.assertEqual(failed.server_id, good.server_id)
+                self.assertEqual(failed.epoch, good.epoch)
+                self.assertEqual(failed.revision, good.revision)
+                self.assertEqual(failed.vl_gpus, good.vl_gpus)
+                self.assertEqual(failed.v6_gpus, good.v6_gpus)
+                self.assertEqual(failed.updated_at, good.updated_at)
+                self.assertIsNotNone(failed.last_error)
+                self.assertIn("JSON", failed.last_error)
+                self.assertNotIn(marker, failed.last_error)
+                self.assertNotIn(self.TOKEN, failed.last_error)
+                if name == "recursion":
+                    self.assertIn("RecursionError", failed.last_error)
+
+    async def test_total_deadline_aborts_slow_drip_and_preserves_config(self):
+        stream = SlowDripStream([b" "] * 100, interval=0.03)
+        client, _ = self._client(
+            [
+                self._payload_response(),
+                httpx.Response(200, stream=stream),
+            ],
+            clock=lambda: 111.0,
+            timeout=0.15,
+        )
+        good = await client.fetch()
+        started = time.monotonic()
+        failed = await client.fetch()
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(stream.closed)
+        self.assertEqual(failed.server_id, good.server_id)
+        self.assertEqual(failed.epoch, good.epoch)
+        self.assertEqual(failed.vl_gpus, good.vl_gpus)
+        self.assertEqual(failed.v6_gpus, good.v6_gpus)
+        self.assertEqual(failed.updated_at, good.updated_at)
+        self.assertIsNotNone(failed.last_error)
+        self.assertIn("Timeout", failed.last_error)
+        self.assertNotIn(self.TOKEN, failed.last_error)
 
 
 if __name__ == "__main__":

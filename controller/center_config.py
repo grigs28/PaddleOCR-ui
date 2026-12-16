@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass, replace
@@ -245,9 +246,15 @@ class CenterConfigClient:
         """拉取一次中心配置；任何失败返回 last-known-good + ``last_error``。"""
 
         try:
-            status, body = await self._request()
-        except Exception as exc:  # noqa: BLE001 - 网络/协议错误统一降级
-            message = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            # 总 deadline 覆盖建连、发送与流式读取，防止慢速滴流长期占用请求。
+            async with asyncio.timeout(self._timeout):
+                status, body = await self._request()
+        except Exception as exc:  # noqa: BLE001 - 网络/协议/超时错误统一降级
+            message = (
+                f"{type(exc).__name__}: {exc}"
+                if str(exc)
+                else type(exc).__name__
+            )
             return self._with_error(message)
 
         if status != 200:
@@ -255,7 +262,8 @@ class CenterConfigClient:
 
         try:
             payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - 含 RecursionError/MemoryError 等
+            # 只记录异常类型，绝不回显响应体。
             return self._with_error(
                 f"中心配置响应不是有效 JSON: {type(exc).__name__}"
             )
