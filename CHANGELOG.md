@@ -4,6 +4,22 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.0] - 2026-12-17
+
+### 变更
+- 独立 PaddleOCR 域控制器升级到 **0.3.0**，新增多卡按需模式（`PADDLEOCR_CTRL_MULTICARD=1`）：70 使用多卡，71 保持既有 legacy 单卡路径不变；UI 镜像、数据库与 compose 均不包含 `/app/controller`。
+- 中心配置拉取：新增 `controller/center_config.py`，通过 `GET /api/cluster/config`（`X-Agent-Token`、HTTPS、禁重定向、3 秒超时、响应上限 256KB）解析本服务器 `server_id`、`revision` 与 `domains.PADDLEOCR` 的 `models.vl/v6.gpus` 或域级 `gpus`；兼容字符串/整数 `epoch`（修复字符串 epoch 被误判非法），仅保留非负整数、去重且存在于 `cards.json` 的卡；拉取失败/401/非法配置保留上次成功配置并记录 `last_error`。
+- 每卡独立单卡租约：`group_id=paddleocr-gpu-<gpu>`，`gpus:[gpu]`、`workers:1`；每卡最多 1 个 VL + 1 个 v6，允许 VL/v6 共卡且共用同一条卡租约；并发请求按中心允许卡升序逐张申请新卡（每实例容量默认 1）；只有该卡实例全部停止且 GPU 已用显存 `<= gpu_free_mb_threshold` 才释放该卡租约，单卡空闲可单独退租、不影响其他卡；某卡租约丢失或停止失败只影响该卡并退避重试。
+- 本地前端代理 `FrontProxy`：在 `cards.json` 的 `front.vl` / `front.v6` 回环监听上按引擎选择已加载且未满容量实例（最少 active 优先），流式转发 `method/path/query/headers/body` 到实例 `upstream`，转发期间计数 active、结束后更新活动时间；无可用实例最多等待 5 秒后返回 503 `engine_not_loaded`；路径/SSRF/逐跳头与容量预约口径已加固（代理只消费 ensure 未使用的预约，容量按预约与转发阶段取最大值）。
+- `cards.json`（0600、大小上限 64KB、`O_NOFOLLOW`）完整驱动 front 监听、每卡容器名、健康检查 URL 与 upstream；多卡写闸门除 `ENABLED=1/DRY_RUN=0/TAKEOVER=1` 与控制 token 文件外还要求 `takeover.ok` 存在；容器后端可配 `agent`（默认）或 `docker`（Agent manifest 不含每卡容器名时使用），GPU 查询仍走 Agent；70 部署验证见 `docs/superpowers/2026-12-17-PaddleOCR多卡70验证记录.md`。
+- 70 验证通过：中心 `server_id=srv-70`、`revision=21`、`PADDLEOCR` 允许 `gpus=[0,1]`；控制器 systemd active、6 个按卡容器 `RestartPolicy=no`；5562 网关 controller 模式（ensure/touch 指向 `127.0.0.1:7870`，推理转发到前端 `7862/5561`）真实完成 v6 only、VL only、VL+v6 共卡、双卡并发 VL、单卡单独退租与网关并发验证，最终回到 idle、租约清空、GPU 恢复基线；未修改 Aster 源码，71 legacy 保持现状。
+- 已完成 Task 1/2/3 独立审查与自动安全审查修复（Path 导入、中心配置异常降级与总超时、cards 0600/O_NOFOLLOW/大小校验、代理槽位代次同步释放、takeover.ok 写闸门、URL 白名单、代理路径/SSRF、容量重复计数、代理预约消费、租约丢失取消保护等）。
+
+### 测试
+- 控制器 `python -m unittest discover -s controller/tests -t .`：**476 项通过**（legacy 346 + 多卡 130，含基础配置/中心拉取、MultiCardService、前端代理与入口接线）；提交链 `b992cd1..0846347`（Task 1/2/3 及多轮审查修复）。
+- 70 真实联调证据、部署路径、配置阈值（`PADDLEOCR_CTRL_GPU_FREE_MB_THRESHOLD=16384`、VL vLLM `gpu-memory-utilization: 0.35`）与已知限制详见验证记录文档。
+- 本版本仅改控制器与文档/版本常量，未修改 UI 业务逻辑、后端 API 或依赖版本；未 push、未部署 08、未合并 master。
+
 ## [1.7.4] - 2026-12-13
 
 ### 变更
