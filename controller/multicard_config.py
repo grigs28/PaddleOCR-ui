@@ -6,11 +6,16 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+MAX_CARD_SPECS_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -177,10 +182,77 @@ def parse_card_specs(payload) -> CardSpecs:
     return CardSpecs(front=front, cards=cards)
 
 
-def load_card_specs(path: str | Path) -> CardSpecs:
-    """读取并校验 ``cards.json``；文件缺失保留 ``OSError``，内容非法抛 ``ValueError``。"""
+def _read_card_specs_text(path: str | Path) -> str:
+    """按受控文件规则读取 ``cards.json``。
 
-    text = Path(path).read_text(encoding="utf-8")
+    只接受绝对路径的普通文件：``lstat`` + ``O_NOFOLLOW`` 拒绝符号链接/FIFO，
+    要求属主为当前用户、权限精确 0600、大小 1..64 KiB；不合规抛 ``ValueError``。
+    文件缺失保留 ``FileNotFoundError``（``OSError``）。
+    """
+
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError("cards.json 路径必须是绝对路径")
+    try:
+        precheck = os.lstat(candidate)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(
+            f"cards.json 无法访问: {type(exc).__name__}"
+        ) from exc
+    if not stat.S_ISREG(precheck.st_mode):
+        raise ValueError("cards.json 必须是普通文件且不能是符号链接")
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(candidate, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("cards.json 不能是符号链接") from exc
+        raise ValueError(
+            f"cards.json 无法打开: {type(exc).__name__}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("cards.json 必须是普通文件")
+        if info.st_uid != os.geteuid():
+            raise ValueError("cards.json 属主必须是当前用户")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("cards.json 权限必须是 0600")
+        if info.st_size <= 0:
+            raise ValueError("cards.json 不能为空")
+        if info.st_size > MAX_CARD_SPECS_BYTES:
+            raise ValueError("cards.json 超过 64 KiB 上限")
+        data = bytearray()
+        remaining = MAX_CARD_SPECS_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            data.extend(chunk)
+            remaining -= len(chunk)
+        if len(data) > MAX_CARD_SPECS_BYTES:
+            raise ValueError("cards.json 超过 64 KiB 上限")
+    except OSError as exc:
+        raise ValueError(
+            f"读取 cards.json 失败: {type(exc).__name__}"
+        ) from exc
+    finally:
+        os.close(fd)
+    try:
+        return bytes(data).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("cards.json 不是有效 UTF-8") from exc
+
+
+def load_card_specs(path: str | Path) -> CardSpecs:
+    """读取并校验 ``cards.json``；文件缺失保留 ``OSError``，不安全/非法抛 ``ValueError``。"""
+
+    text = _read_card_specs_text(path)
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:

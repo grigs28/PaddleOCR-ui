@@ -204,6 +204,8 @@ class EngineSlot:
     healthy: bool = False
     active_rids: set[str] = field(default_factory=set)
     proxy_active: int = 0
+    # 实例代次：租约丢失/清理/重新加载时递增，代理释放需匹配代次。
+    proxy_epoch: int = 0
     last_activity: float | None = None
     load_done: float | None = None
     load_task: asyncio.Task | None = field(default=None, repr=False)
@@ -233,6 +235,21 @@ class EngineSlot:
         }
 
 
+@dataclass(frozen=True)
+class ProxySelection:
+    """代理选中实例：``epoch`` 绑定槽位代次，供释放时校验匹配。"""
+
+    engine: str
+    gpu: int
+    epoch: int
+    slot: "EngineSlot" = field(repr=False, compare=False)
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.slot, name)
+
+
 @dataclass
 class CardState:
     gpu: int
@@ -260,6 +277,9 @@ class CardState:
 
 class MultiCardService:
     """70 多卡按需模式控制器服务。"""
+
+    # 多卡 ensure 只支持单引擎 vl/v6；api 层对 both 返回 400。
+    supports_engine_both = False
 
     def __init__(
         self,
@@ -534,6 +554,7 @@ class MultiCardService:
                 self._request_seen.pop(key, None)
         slot.active_rids.clear()
         slot.proxy_active = 0
+        slot.proxy_epoch += 1
 
     # ------------------------------------------------------------ config pull
     async def refresh_config(self, force: bool = False) -> AllowedConfig:
@@ -1029,6 +1050,7 @@ class MultiCardService:
             slot.state = "loading"
             slot.healthy = False
             slot.pending_stop = ()
+            slot.proxy_epoch += 1
             self._update_state_locked()
 
         spec = self._engine_spec(card.gpu, engine)
@@ -1187,8 +1209,12 @@ class MultiCardService:
 
     async def select_proxy_instance(
         self, engine: str, *, wait_s: float = 0.0
-    ) -> EngineSlot | None:
-        """前端代理选择最少 active 且未满的实例，并登记代理转发占用。"""
+    ) -> ProxySelection | None:
+        """前端代理选择最少 active 且未满的实例，并登记代理转发占用。
+
+        返回值携带 ``epoch``（槽位实例代次）与槽位快照；释放时必须带同一
+        ``epoch``，避免租约丢失/重载后旧请求误减新实例的同槽计数。
+        """
 
         if engine not in ENGINE_ORDER:
             raise ValueError(f"未知引擎: {engine}")
@@ -1224,24 +1250,56 @@ class MultiCardService:
                     slot = candidates[0][4]
                     slot.proxy_active += 1
                     slot.last_activity = self._now()
+                    epoch = slot.proxy_epoch
                     self._update_state_locked()
-                    return slot
+                    return ProxySelection(
+                        engine=engine,
+                        gpu=slot.gpu,
+                        epoch=epoch,
+                        slot=slot,
+                    )
             if self._now() >= deadline:
                 return None
             await self._sleep(POLL_INTERVAL_S)
 
-    async def release_proxy_instance(self, engine: str, gpu: int) -> None:
+    def _release_proxy_locked(
+        self, engine: str, gpu: int, epoch: int | None
+    ) -> bool:
+        card = self._cards.get(gpu)
+        if card is None:
+            return False
+        slot = card.slot(engine)
+        if epoch is not None and epoch != slot.proxy_epoch:
+            # 代次不匹配：槽位已换代/清理，旧请求不得影响新实例计数。
+            return False
+        if slot.proxy_active > 0:
+            slot.proxy_active -= 1
+        slot.last_activity = self._now()
+        self._update_state_locked()
+        return True
+
+    async def release_proxy_instance(
+        self, engine: str, gpu: int, *, epoch: int | None = None
+    ) -> None:
         if engine not in ENGINE_ORDER:
             raise ValueError(f"未知引擎: {engine}")
         async with self._lock:
-            card = self._cards.get(gpu)
-            if card is None:
-                return
-            slot = card.slot(engine)
-            if slot.proxy_active > 0:
-                slot.proxy_active -= 1
-            slot.last_activity = self._now()
-            self._update_state_locked()
+            self._release_proxy_locked(engine, gpu, epoch)
+
+    def release_proxy_selection(self, selection: ProxySelection) -> bool:
+        """同步释放代理占用，供取消路径 finally 立即执行。
+
+        ``release`` 不依赖可被取消的 await；服务内 ``self._lock`` 临界区均无
+        await，单事件循环下同步扣减不会与锁内状态读写交错。
+        """
+
+        if not isinstance(selection, ProxySelection):
+            raise ValueError("selection 必须是 ProxySelection")
+        if selection.engine not in ENGINE_ORDER:
+            raise ValueError(f"未知引擎: {selection.engine}")
+        return self._release_proxy_locked(
+            selection.engine, selection.gpu, selection.epoch
+        )
 
     # ------------------------------------------------------------------ tick
     async def tick(self, now: float | None = None) -> dict:

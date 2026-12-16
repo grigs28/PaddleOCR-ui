@@ -15,6 +15,10 @@ takeover 探针 + owner 三字段 + takeover.ok 校验时为 true；watchdog 只
 该标志为 true 时才允许执行受管容器 stop。
 
 错误响应只返回稳定错误码，绝不回显上游异常正文、堆栈或 token。
+
+多卡服务（``MultiCardService``）只支持单引擎 ``vl`` / ``v6``：
+``/ensure`` 的 ``engine=both`` 在 multicard 模式返回 400 ``engine_both_unsupported``；
+``/warmup`` 与 ``/release`` 返回 503 ``unsupported_operation``。
 """
 
 from __future__ import annotations
@@ -252,6 +256,11 @@ async def _handle_ensure(request: web.Request) -> web.Response:
         wait_s = _require_wait_s(body)
     except _BadRequest:
         return _error_response(400, "bad_request")
+
+    if engine == "both" and not getattr(
+        service, "supports_engine_both", True
+    ):
+        return _error_response(400, "engine_both_unsupported")
 
     try:
         result = await _resolve(

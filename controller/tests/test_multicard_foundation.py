@@ -403,6 +403,7 @@ class LoadCardSpecsTest(unittest.TestCase):
             path.write_text(payload, encoding="utf-8")
         else:
             path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
         return load_card_specs(path)
 
     def test_valid_cards_file_loads_typed_specs(self):

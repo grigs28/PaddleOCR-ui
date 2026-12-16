@@ -40,6 +40,7 @@ from controller.multicard import (
     MultiCardService,
 )
 from controller.multicard_config import (
+    MAX_CARD_SPECS_BYTES,
     CardEngineSpec,
     CardSpec,
     CardSpecs,
@@ -373,6 +374,48 @@ class ProxyRoutingAndStreamingTest(FrontProxyTestBase):
         self.assertEqual(b"".join(chunks_received), b"chunk1-chunk2")
         self.assertEqual(service.release_calls, [("vl", 0)])
 
+    async def test_proxy_does_not_add_accept_encoding(self):
+        captured = {}
+
+        async def handler(request: web.Request) -> web.Response:
+            if request.path == "/health":
+                return web.Response(text="ok")
+            captured["accept_encoding"] = request.headers.get(
+                "Accept-Encoding"
+            )
+            return web.Response(text="ok")
+
+        upstream_app = web.Application()
+        upstream_app.router.add_route("*", "/{tail:.*}", handler)
+        runner, upstream_port = await start_site(upstream_app)
+        self.addAsyncCleanup(runner.cleanup)
+
+        front_vl = free_port()
+        specs = make_card_specs(
+            [0],
+            {"vl": f"127.0.0.1:{front_vl}", "v6": f"127.0.0.1:{free_port()}"},
+            {0: {"vl": upstream_port, "v6": free_port()}},
+        )
+        service = ScriptedService(
+            select_result=FakeSlot(0),
+            upstreams={
+                "vl": f"http://127.0.0.1:{upstream_port}",
+                "v6": "http://127.0.0.1:1",
+            },
+        )
+        await self.start_proxy(service, specs, select_wait_s=0.01)
+
+        async with aiohttp.ClientSession(
+            skip_auto_headers={"Accept-Encoding"}
+        ) as client:
+            async with client.get(
+                f"http://127.0.0.1:{front_vl}/echo"
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                await resp.read()
+
+        self.assertIsNone(captured["accept_encoding"])
+
     async def test_proxy_streams_response_chunks_incrementally(self):
         chunk1_sent = asyncio.Event()
         release_chunk2 = asyncio.Event()
@@ -557,6 +600,7 @@ class RealServiceProxyTest(FrontProxyTestBase):
             received=received,
             blockers=blockers,
             agent=agent,
+            proxy=proxy,
         )
 
     async def test_proxy_holds_capacity_and_releases_and_prefers_least_active(
@@ -642,6 +686,120 @@ class RealServiceProxyTest(FrontProxyTestBase):
         self.assertEqual(json.loads(body), {"error": "engine_not_loaded"})
         await h.service.release_proxy_instance("vl", 0)
 
+    async def test_proxy_cancellation_releases_proxy_active_synchronously(
+        self,
+    ):
+        h = await self._make_harness(gpus=(0,), capacity=1)
+        await h.service.ensure("vl", "seed", 5)
+        await h.service.touch("vl", "seed", "end")
+        entered = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        h.proxy._forward_to = blocked
+        task = asyncio.create_task(h.proxy._forward("vl", object()))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        states = {
+            card["gpu"]: card["vl"] for card in h.service.snapshot()["cards"]
+        }
+        self.assertEqual(states[0]["proxy_active"], 1)
+
+        # 持锁迫使异步 release 路径阻塞；同步 release 必须不受影响。
+        async with h.service._lock:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            states = {
+                card["gpu"]: card["vl"]
+                for card in h.service.snapshot()["cards"]
+            }
+            self.assertEqual(states[0]["proxy_active"], 0)
+
+    async def test_proxy_client_disconnect_releases_proxy_active(self):
+        h = await self._make_harness(gpus=(0,), capacity=1)
+        await h.service.ensure("vl", "seed", 5)
+        await h.service.touch("vl", "seed", "end")
+        h.blockers[0].clear()
+        session = aiohttp.ClientSession()
+        self.addAsyncCleanup(session.close)
+
+        async def request_once():
+            try:
+                async with session.get(
+                    f"http://{h.front['vl']}/ocr"
+                ) as resp:
+                    await resp.read()
+            except Exception:
+                pass
+
+        request_task = asyncio.create_task(request_once())
+        for _ in range(200):
+            if h.received:
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(h.received)
+        states = {
+            card["gpu"]: card["vl"] for card in h.service.snapshot()["cards"]
+        }
+        self.assertEqual(states[0]["proxy_active"], 1)
+
+        request_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request_task
+        h.blockers[0].set()
+        for _ in range(100):
+            states = {
+                card["gpu"]: card["vl"]
+                for card in h.service.snapshot()["cards"]
+            }
+            if states[0]["proxy_active"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(states[0]["proxy_active"], 0)
+
+    async def test_stale_selection_does_not_release_reused_slot(self):
+        h = await self._make_harness(gpus=(0,), capacity=1)
+        await h.service.ensure("vl", "seed", 5)
+        await h.service.touch("vl", "seed", "end")
+        stale = await h.service.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(stale)
+        self.assertEqual(stale.gpu, 0)
+        self.assertEqual(
+            h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 1
+        )
+
+        # 租约丢失清理并重新加载同一卡/同一槽位：代次必须变化。
+        card = h.service._cards[0]
+        await h.service._handle_lease_lost(card, "lease_lost")
+        await h.service.ensure("vl", "fresh", 5)
+        await h.service.touch("vl", "fresh", "end")
+        fresh = await h.service.select_proxy_instance("vl", wait_s=0)
+        self.assertIsNotNone(fresh)
+        self.assertEqual(fresh.gpu, 0)
+        self.assertGreater(fresh.epoch, stale.epoch)
+        self.assertEqual(
+            h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 1
+        )
+
+        # 旧代次释放不得误减新实例占用。
+        await h.service.release_proxy_instance(
+            "vl", 0, epoch=stale.epoch
+        )
+        self.assertEqual(
+            h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 1
+        )
+        self.assertFalse(h.service.release_proxy_selection(stale))
+        self.assertEqual(
+            h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 1
+        )
+
+        self.assertTrue(h.service.release_proxy_selection(fresh))
+        self.assertEqual(
+            h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 0
+        )
+
     async def _get(self, client, base: str, path: str):
         async with client.get(f"http://{base}{path}") as resp:
             return resp.status, await resp.text()
@@ -697,6 +855,8 @@ class ApiSnapshotCompatTest(unittest.IsolatedAsyncioTestCase):
         }
 
         class AsyncService:
+            supports_engine_both = False
+
             def __init__(self) -> None:
                 self.touch_calls = []
 
@@ -768,6 +928,21 @@ class ApiSnapshotCompatTest(unittest.IsolatedAsyncioTestCase):
             )
 
             response = await client.post(
+                "/ensure",
+                json={
+                    "engine": "both",
+                    "request_id": "req-both",
+                    "wait_s": 10,
+                },
+                headers={"X-Controller-Token": TOKEN},
+            )
+            self.assertEqual(response.status, 400)
+            self.assertEqual(
+                (await response.json())["error"],
+                "engine_both_unsupported",
+            )
+
+            response = await client.post(
                 "/warmup",
                 json={"engine": "vl"},
                 headers={"X-Controller-Token": TOKEN},
@@ -813,6 +988,7 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        os.chmod(self.cards_file, 0o600)
         self.center_token = self._write_secret("center.token")
         self.agent_token = self._write_secret("agent.token")
 
@@ -925,6 +1101,7 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
     def test_invalid_cards_file_content_fails_closed(self) -> None:
         bad = self.tmp / "bad.json"
         bad.write_text("{not json", encoding="utf-8")
+        os.chmod(bad, 0o600)
         with self.assertRaises(ConfigError):
             build_runtime(
                 self._settings(card_specs_file=bad), self._env()
@@ -934,6 +1111,7 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
         structurally_bad.write_text(
             json.dumps({"front": {}, "cards": {}}), encoding="utf-8"
         )
+        os.chmod(structurally_bad, 0o600)
         with self.assertRaises(ConfigError):
             build_runtime(
                 self._settings(card_specs_file=structurally_bad),
@@ -941,10 +1119,113 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
             )
 
 
+    def test_insecure_cards_files_fail_closed(self) -> None:
+        target = self.tmp / "target.json"
+        target.write_text(self.cards_file.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(target, 0o600)
+        link = self.tmp / "link.json"
+        link.symlink_to(target)
+        wide = self.tmp / "wide.json"
+        wide.write_text(self.cards_file.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(wide, 0o644)
+        oversized = self.tmp / "large.json"
+        oversized.write_bytes(b"{" + b" " * MAX_CARD_SPECS_BYTES)
+        os.chmod(oversized, 0o600)
+
+        for path in (link, wide, oversized):
+            with self.subTest(path=path.name):
+                with self.assertRaises(ConfigError):
+                    build_runtime(
+                        self._settings(card_specs_file=path), self._env()
+                    )
+
+
+class CardsFileSecurityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.valid_text = json.dumps(
+            {
+                "front": {
+                    "vl": {"listen": "127.0.0.1:7862"},
+                    "v6": {"listen": "127.0.0.1:5561"},
+                },
+                "cards": {
+                    "0": {
+                        "vl": {
+                            "containers": ["vl-0"],
+                            "health_urls": ["http://127.0.0.1:17862/health"],
+                            "upstream": "http://127.0.0.1:17862",
+                        },
+                        "v6": {
+                            "containers": ["v6-0"],
+                            "health_urls": ["http://127.0.0.1:15561/health"],
+                            "upstream": "http://127.0.0.1:15561",
+                        },
+                    }
+                },
+            }
+        )
+
+    def _write(self, name: str, mode: int = 0o600, text=None) -> Path:
+        path = self.tmp / name
+        path.write_text(
+            self.valid_text if text is None else text, encoding="utf-8"
+        )
+        os.chmod(path, mode)
+        return path
+
+    def test_secure_0600_regular_file_loads(self) -> None:
+        specs = load_card_specs(self._write("cards.json"))
+        self.assertEqual(set(specs.cards), {0})
+
+    def test_symlink_is_rejected(self) -> None:
+        target = self._write("target.json")
+        link = self.tmp / "link.json"
+        link.symlink_to(target)
+        with self.assertRaises(ValueError):
+            load_card_specs(link)
+
+    def test_insecure_permissions_are_rejected(self) -> None:
+        for mode in (0o644, 0o640, 0o604, 0o700, 0o400, 0o4600):
+            with self.subTest(mode=oct(mode)):
+                path = self._write(f"cards-{mode:o}.json", mode=mode)
+                with self.assertRaises(ValueError):
+                    load_card_specs(path)
+
+    def test_non_regular_files_are_rejected_without_blocking(self) -> None:
+        with self.subTest(kind="directory"):
+            with self.assertRaises(ValueError):
+                load_card_specs(self.tmp)
+        fifo = self.tmp / "cards.fifo"
+        os.mkfifo(fifo)
+        with self.subTest(kind="fifo"):
+            with self.assertRaises(ValueError):
+                load_card_specs(fifo)
+
+    def test_oversized_empty_and_relative_paths_are_rejected(self) -> None:
+        oversized = self.tmp / "large.json"
+        oversized.write_bytes(b"{" + b" " * MAX_CARD_SPECS_BYTES)
+        os.chmod(oversized, 0o600)
+        with self.assertRaises(ValueError):
+            load_card_specs(oversized)
+        empty = self._write("empty.json", text="")
+        with self.assertRaises(ValueError):
+            load_card_specs(empty)
+        valid = self._write("cards.json")
+        with self.assertRaises(ValueError):
+            load_card_specs(Path(os.path.relpath(valid, Path.cwd())))
+
+
 class DeployMulticardArtifactsTest(unittest.TestCase):
     def test_cards_example_matches_design_and_loads(self) -> None:
         self.assertTrue(CARDS_EXAMPLE.is_file())
-        specs = load_card_specs(CARDS_EXAMPLE)
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "cards.json"
+            copy.write_bytes(CARDS_EXAMPLE.read_bytes())
+            os.chmod(copy, 0o600)
+            specs = load_card_specs(copy)
         self.assertEqual(specs.front["vl"]["listen"], "127.0.0.1:7862")
         self.assertEqual(specs.front["v6"]["listen"], "127.0.0.1:5561")
         self.assertEqual(set(specs.cards), {0})

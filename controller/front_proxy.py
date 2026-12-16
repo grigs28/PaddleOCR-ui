@@ -113,6 +113,7 @@ def _default_client_factory(timeout: float) -> aiohttp.ClientSession:
     return aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=timeout),
         auto_decompress=False,
+        skip_auto_headers={"Accept-Encoding"},
     )
 
 
@@ -268,14 +269,14 @@ class FrontProxy:
     async def _forward(
         self, engine: str, request: web.Request
     ) -> web.StreamResponse:
-        slot = await self._service.select_proxy_instance(
+        selection = await self._service.select_proxy_instance(
             engine, wait_s=self._select_wait_s
         )
-        if slot is None:
+        if selection is None:
             return web.json_response(
                 {"error": "engine_not_loaded"}, status=503
             )
-        gpu = slot.gpu
+        gpu = selection.gpu
         try:
             try:
                 upstream = validate_loopback_upstream(
@@ -293,10 +294,28 @@ class FrontProxy:
                 )
             return await self._forward_to(engine, request, upstream)
         finally:
+            # 真实服务提供同步 release_proxy_selection：取消路径不依赖
+            # 可被取消的 await，进入 finally 后立即扣减代次匹配的占用。
+            await self._release_proxy(engine, selection)
+
+    async def _release_proxy(self, engine: str, selection) -> None:
+        gpu = selection.gpu
+        sync_release = getattr(
+            self._service, "release_proxy_selection", None
+        )
+        if callable(sync_release):
             try:
-                await self._service.release_proxy_instance(engine, gpu)
+                result = sync_release(selection)
             except asyncio.CancelledError:
                 raise
+            except ValueError as exc:
+                LOGGER.error(
+                    "front proxy sync release rejected engine=%s gpu=%s: %s",
+                    engine,
+                    gpu,
+                    type(exc).__name__,
+                )
+                return
             except Exception as exc:  # noqa: BLE001 - 释放失败记录类型
                 LOGGER.error(
                     "front proxy release failed engine=%s gpu=%s: %s",
@@ -304,6 +323,63 @@ class FrontProxy:
                     gpu,
                     type(exc).__name__,
                 )
+                return
+            if inspect.isawaitable(result):
+                await self._await_release(result, engine, gpu)
+            return
+
+        release = getattr(
+            self._service, "release_proxy_instance", None
+        )
+        if not callable(release):
+            LOGGER.error(
+                "front proxy service missing release method engine=%s",
+                engine,
+            )
+            return
+        epoch = getattr(selection, "epoch", None)
+        try:
+            try:
+                result = release(engine, gpu, epoch=epoch)
+            except TypeError:
+                result = release(engine, gpu)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 释放失败记录类型
+            LOGGER.error(
+                "front proxy release failed engine=%s gpu=%s: %s",
+                engine,
+                gpu,
+                type(exc).__name__,
+            )
+            return
+        if inspect.isawaitable(result):
+            await self._await_release(result, engine, gpu)
+
+    async def _await_release(self, result, engine: str, gpu: int) -> None:
+        task = asyncio.ensure_future(result)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 外层已取消：让 shield 后的释放任务尽量执行完再继续传播取消。
+            try:
+                await task
+            except BaseException as exc:  # noqa: BLE001
+                if not isinstance(exc, asyncio.CancelledError):
+                    LOGGER.error(
+                        "front proxy release failed engine=%s gpu=%s: %s",
+                        engine,
+                        gpu,
+                        type(exc).__name__,
+                    )
+            raise
+        except Exception as exc:  # noqa: BLE001 - 释放失败记录类型
+            LOGGER.error(
+                "front proxy release failed engine=%s gpu=%s: %s",
+                engine,
+                gpu,
+                type(exc).__name__,
+            )
 
     async def _forward_to(
         self, engine: str, request: web.Request, upstream: str
