@@ -48,8 +48,8 @@ Copyright (c) 2026 grigs28
            5562 网关 controller 模式转发到前端 7862/5561 并调用 7870
            ensure/touch；70 真实完成 v6 only、VL only、共卡、双卡并发、
            单卡退租与清理验证。控制器测试 476 项通过；未修改 Aster 源码、
-           UI 业务逻辑或 71 部署；本版本未 push、未部署 08、未合并
-           master。
+           UI 业务逻辑或 71 部署；已 push 到 feature/preview-performance，
+           控制器 0.3.0 与 5562 网关已部署 70，未部署 08、未合并 master。
 2026-12-13  v1.7.4 新建解析整页收尾：提交增加 try/finally、并发守卫与
            异常提示，失败文件可再次提交重试，缺 task_id 的响应按失败
            处理并保留文件，清理无引用的上传块死 CSS；OCR 逻辑、API、
