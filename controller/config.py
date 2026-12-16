@@ -77,6 +77,13 @@ class ControllerSettings(BaseSettings):
     config_ttl_s: int = Field(default=60, gt=0)
     container_backend: str = "agent"
 
+    # 租约后清卡（ImageHub 等外部占用）；默认关闭，未配置时 GPU 不空即拒绝加载。
+    card_cleanup_url: str = ""
+    card_cleanup_token_file: Path | None = None
+    card_cleanup_ca_file: str = ""
+    card_cleanup_timeout_s: float = Field(default=30.0, gt=0)
+    card_cleanup_wait_s: float = Field(default=30.0, gt=0)
+
     @field_validator("controller_token_file", mode="before")
     @classmethod
     def _normalize_controller_token_file(cls, value):
@@ -105,6 +112,30 @@ class ControllerSettings(BaseSettings):
         if isinstance(value, Path):
             normalized = _normalize_token_path_text(str(value))
             return Path(normalized) if normalized is not None else None
+        return value
+
+    @field_validator("card_cleanup_token_file", mode="before")
+    @classmethod
+    def _normalize_card_cleanup_token_file(cls, value):
+        """空串/纯空白统一视为未配置。"""
+
+        if value is None:
+            return None
+        if isinstance(value, str):
+            normalized = _normalize_token_path_text(value)
+            return Path(normalized) if normalized is not None else None
+        if isinstance(value, Path):
+            normalized = _normalize_token_path_text(str(value))
+            return Path(normalized) if normalized is not None else None
+        return value
+
+    @field_validator("card_cleanup_url", "card_cleanup_ca_file", mode="before")
+    @classmethod
+    def _strip_cleanup_text(cls, value):
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
         return value
 
     @field_validator("container_backend")

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from controller.card_cleanup import CardCleaner, CardCleanupError
 from controller.center_config import AllowedConfig
 from controller.lease import (
     LeaseConflict,
@@ -308,6 +309,7 @@ class MultiCardService:
         http_get=None,
         max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
         takeover_ok_path: str | Path | None = None,
+        card_cleaner: CardCleaner | None = None,
     ) -> None:
         if (
             not isinstance(max_activity_entries, int)
@@ -330,6 +332,11 @@ class MultiCardService:
             Path(takeover_ok_path)
             if takeover_ok_path is not None
             else None
+        )
+        self._card_cleaner = (
+            card_cleaner
+            if card_cleaner is not None
+            else CardCleaner("", None)
         )
         self._startup_failed = False
 
@@ -468,6 +475,9 @@ class MultiCardService:
             return
         if any(
             slot.state in ("stop_failed", "failed") for slot in slots
+        ) or any(
+            card.lease_state == "error"
+            for card in self._cards.values()
         ):
             self._state = "degraded"
             return
@@ -896,6 +906,40 @@ class MultiCardService:
                     )
             self._update_state_locked()
 
+    async def _discard_acquired_lease(
+        self, card: CardState, lease: LeaseInfo, message: str
+    ) -> None:
+        """清卡失败/取消后尝试释放刚拿到的租约；释放失败则卡进入 error 不可复用。"""
+
+        release_failed = False
+        try:
+            await self._lease_client.release(lease)
+        except asyncio.CancelledError:
+            release_failed = True
+        except Exception:  # noqa: BLE001 - 脱敏处理
+            release_failed = True
+        if not release_failed:
+            await self._fail_card_acquire(card, message)
+            return
+        now = self._now()
+        async with self._lock:
+            card.lease = lease
+            card.lease_state = "error"
+            card.lease_error = _sanitize(f"{message}; release_failed")
+            card.last_error = _sanitize(message)
+            card.acquire_task = None
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.state == "waiting_lease":
+                    slot.state = "stopped"
+                if slot.state == "stopped":
+                    slot.healthy = False
+                    slot.last_error = card.lease_error
+                    slot.retry_at = (
+                        now + float(self.settings.stop_retry_base_s)
+                    )
+            self._update_state_locked()
+
     async def _run_card_acquire(
         self, card: CardState, wait_s: int
     ) -> None:
@@ -953,24 +997,57 @@ class MultiCardService:
             )
             return
 
+        # 拿到租约后、启动容器前必须先确认/清空目标 GPU。
+        # 共卡加载第二个引擎复用已 held 的卡，不会再走此路径。
         async with self._lock:
-            if card.lease_state != "acquiring":
-                # 期间被 shutdown/lease lost 清理：不采用迟到租约。
-                orphan_lease = lease
-            else:
-                orphan_lease = None
-                card.lease = lease
-                card.lease_state = "held"
-                card.lease_error = None
-                card.last_error = None
-                card.renew_at = self._compute_renew_at(lease)
-                card.renew_retry_at = None
-                card.release_retry_at = None
-                card.release_backoff_s = float(
-                    self.settings.release_retry_base_s
+            still_acquiring = card.lease_state == "acquiring"
+        if still_acquiring:
+            try:
+                await self._card_cleaner.prepare(
+                    card.gpu,
+                    self._agent,
+                    int(self.settings.gpu_free_mb_threshold),
                 )
-                card.acquire_task = None
-                self._update_state_locked()
+            except asyncio.CancelledError:
+                await self._discard_acquired_lease(
+                    card, lease, "card_cleanup_cancelled"
+                )
+                raise
+            except CardCleanupError as exc:
+                await self._discard_acquired_lease(
+                    card, lease, _sanitize(exc.code)
+                )
+                return
+            except Exception:  # noqa: BLE001 - 清卡异常不得绕过
+                await self._discard_acquired_lease(
+                    card, lease, "card_cleanup_failed"
+                )
+                return
+
+        try:
+            async with self._lock:
+                if card.lease_state != "acquiring":
+                    # 期间被 shutdown/lease lost 清理：不采用迟到租约。
+                    orphan_lease = lease
+                else:
+                    orphan_lease = None
+                    card.lease = lease
+                    card.lease_state = "held"
+                    card.lease_error = None
+                    card.last_error = None
+                    card.renew_at = self._compute_renew_at(lease)
+                    card.renew_retry_at = None
+                    card.release_retry_at = None
+                    card.release_backoff_s = float(
+                        self.settings.release_retry_base_s
+                    )
+                    card.acquire_task = None
+                    self._update_state_locked()
+        except asyncio.CancelledError:
+            await self._discard_acquired_lease(
+                card, lease, "acquire_cancelled"
+            )
+            raise
         if orphan_lease is not None:
             try:
                 await self._lease_client.release(orphan_lease)

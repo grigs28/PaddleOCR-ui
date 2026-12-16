@@ -18,6 +18,9 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
+import httpx
+
+from controller.card_cleanup import CardCleaner, CardCleanupError
 from controller.center_config import AllowedConfig
 from controller.config import ControllerSettings
 from controller.lease import (
@@ -161,18 +164,31 @@ class FakeAgent:
 
 
 class BlockingGpuAgent(FakeAgent):
-    """gpu_used_mb 阻塞在事件上，用于构造退租期间并发 ensure 的 TOCTOU 窗口。"""
+    """可在后续 gpu_used_mb 调用上阻塞，用于构造退租/清卡并发窗口。"""
 
     def __init__(self) -> None:
         super().__init__()
         self.started = asyncio.Event()
         self.allow = asyncio.Event()
+        self.block = False
 
     async def gpu_used_mb(self, gpu_index=None) -> int:
         self.calls.append(gpu_index)
-        self.started.set()
-        await self.allow.wait()
+        if self.block:
+            self.started.set()
+            await self.allow.wait()
         return self.used.get(gpu_index, 0)
+
+
+class FakeCleaner:
+    def __init__(self, error=None) -> None:
+        self.error = error
+        self.calls: list[tuple[int, int]] = []
+
+    async def prepare(self, gpu, agent, threshold) -> None:
+        self.calls.append((gpu, threshold))
+        if self.error is not None:
+            raise self.error
 
 
 class FakeBackend:
@@ -243,6 +259,7 @@ class ServiceHarness:
         backend=None,
         center_config=None,
         max_activity_entries: int | None = None,
+        card_cleaner=None,
     ) -> None:
         self.clock = FakeClock()
         self.settings = make_settings(**(settings_kwargs or {}))
@@ -278,6 +295,8 @@ class ServiceHarness:
         }
         if max_activity_entries is not None:
             service_kwargs["max_activity_entries"] = max_activity_entries
+        if card_cleaner is not None:
+            service_kwargs["card_cleaner"] = card_cleaner
         self.service = MultiCardService(
             self.settings,
             self.card_specs,
@@ -582,6 +601,7 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         service = await h.start()
         await service.ensure("vl", "req-1", 5)
         await service.touch("vl", "req-1", "end")
+        agent.block = True
         h.clock.advance(6)
 
         tick_task = asyncio.create_task(service.tick())
@@ -798,6 +818,7 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         service = await h.start()
         await service.ensure("vl", "req-1", 5)
         await service.touch("vl", "req-1", "end")
+        agent.block = True
         h.clock.advance(6)
 
         tick_task = asyncio.create_task(service.tick())
@@ -1727,6 +1748,172 @@ class StartupReconcileTest(unittest.IsolatedAsyncioTestCase):
         await service.tick()
         self.assertEqual(backend.stopped, [])
         self.assertEqual(h.lease.acquire_calls, [])
+
+
+class CardCleanupIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    def _single_card_allowed(self):
+        return AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+
+    def _install_fast_sleep(self, h):
+        async def fast_sleep(_seconds):
+            h.clock.advance(1.0)
+            await asyncio.sleep(0)
+
+        h.service._sleep = fast_sleep
+
+    async def test_cleanup_posts_once_before_load_and_not_on_colocate(self):
+        agent = FakeAgent()
+        agent.used[0] = 2048
+        posts = []
+
+        def handler(request):
+            posts.append(request)
+            agent.used[0] = 0
+            return httpx.Response(200)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        cleaner = CardCleaner(
+            "https://127.0.0.1:5569/api/internal/image/release",
+            "node-secret",
+            http_client=client,
+        )
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            agent=agent,
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+
+        await service.ensure("vl", "req-1", 5)
+        await service.ensure("v6", "req-2", 5)
+
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(
+            posts[0].headers.get("X-Node-Token"), "node-secret"
+        )
+        self.assertEqual(
+            h.backend.started,
+            ["c0-vl-a", "c0-vl-b", "c0-v6"],
+        )
+        self.assertEqual(agent.calls.count(0), 2)
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertEqual(card0["v6"]["state"], "ready")
+
+    async def test_cleanup_failure_releases_lease_and_starts_nothing(self):
+        cleaner = FakeCleaner(
+            error=CardCleanupError("card_cleanup_busy")
+        )
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(cleaner.calls, [(0, 1024)])
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.acquire_calls), 1)
+        self.assertEqual(len(h.lease.release_calls), 1)
+        self.assertEqual(h.lease.release_calls[0].gpus, [0])
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["lease_error"], "card_cleanup_busy")
+        self.assertEqual(snap["leases"], [])
+
+    async def test_cleanup_exception_releases_lease_and_starts_nothing(self):
+        cleaner = FakeCleaner(error=RuntimeError("boom"))
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_error"], "card_cleanup_failed")
+
+    async def test_occupied_without_cleaner_rejected(self):
+        agent = FakeAgent()
+        agent.used[0] = 2048
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            agent=agent,
+        )
+        service = await h.start()
+        self._install_fast_sleep(h)
+
+        with self.assertRaises(CapacityWaitTimeoutError):
+            await service.ensure("vl", "req-1", 2)
+
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(
+            card0["lease_error"], "card_occupied_no_cleaner"
+        )
+
+    async def test_cleanup_cancellation_releases_lease_and_starts_nothing(self):
+        class WaitingCleaner:
+            def __init__(self):
+                self.started = asyncio.Event()
+
+            async def prepare(self, gpu, agent, threshold):
+                self.started.set()
+                await asyncio.Event().wait()
+
+        cleaner = WaitingCleaner()
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=cleaner,
+        )
+        service = await h.start()
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "req-1", 5)
+        )
+        await asyncio.wait_for(cleaner.started.wait(), 2)
+        acquire_task = service._cards[0].acquire_task
+        self.assertIsNotNone(acquire_task)
+        acquire_task.cancel()
+        await asyncio.gather(acquire_task, return_exceptions=True)
+        ensure_task.cancel()
+        await asyncio.gather(ensure_task, return_exceptions=True)
+        await asyncio.sleep(0.02)
+
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(
+            card0["lease_error"], "card_cleanup_cancelled"
+        )
 
 
 class ContainerBackendTest(unittest.IsolatedAsyncioTestCase):

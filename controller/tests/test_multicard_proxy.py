@@ -31,6 +31,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from controller.__main__ import ConfigError, build_runtime
 from controller.api import _snapshot_fields, create_app
+from controller.card_cleanup import CardCleaner
 from controller.center_config import AllowedConfig, CenterConfigClient
 from controller.config import ControllerSettings
 from controller.front_proxy import (
@@ -1373,6 +1374,111 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaises(ConfigError):
                     build_runtime(self._settings(), self._env(**overrides))
+
+    def test_cleanup_url_builds_card_cleaner_from_env_and_fails_closed(self) -> None:
+        token = self._write_secret("imagehub.token")
+        url = "https://127.0.0.1:5569/api/internal/image/release"
+        env = self._env(
+            PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+            PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+            PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S="12",
+            PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S="7",
+        )
+
+        async def scenario() -> None:
+            runtime = build_runtime(self._settings(), env)
+            try:
+                cleaner = runtime.service._card_cleaner
+                self.assertIsInstance(cleaner, CardCleaner)
+                self.assertEqual(cleaner._url, url)
+                self.assertEqual(cleaner._token, "credential-token")
+                self.assertEqual(cleaner._timeout_s, 12.0)
+                self.assertEqual(cleaner._wait_s, 7.0)
+                self.assertNotIn(
+                    "credential-token",
+                    json.dumps(runtime.service.snapshot()),
+                )
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario())
+
+        settings = self._settings(
+            card_cleanup_url=url,
+            card_cleanup_token_file=token,
+            card_cleanup_timeout_s=5,
+            card_cleanup_wait_s=6,
+        )
+
+        async def scenario_settings() -> None:
+            runtime = build_runtime(settings, self._env())
+            try:
+                cleaner = runtime.service._card_cleaner
+                self.assertEqual(cleaner._url, url)
+                self.assertEqual(cleaner._timeout_s, 5.0)
+                self.assertEqual(cleaner._wait_s, 6.0)
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario_settings())
+
+        missing = self.tmp / "missing-cleanup.token"
+        for bad_env in (
+            self._env(
+                PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(missing),
+            ),
+            self._env(
+                PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=None,
+            ),
+            self._env(
+                PADDLEOCR_CTRL_CARD_CLEANUP_URL="http://10.0.0.5:5569/release",
+                PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+            ),
+            self._env(
+                PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+                PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(
+                    self.tmp / "missing-ca.pem"
+                ),
+            ),
+            self._env(
+                PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+                PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S="-1",
+            ),
+        ):
+            env_copy = {k: v for k, v in bad_env.items() if v is not None}
+            with self.assertRaises(ConfigError):
+                build_runtime(self._settings(), env_copy)
+        # 显式空 URL 时不需要 token 文件，也不启用清理。
+        async def scenario_empty() -> None:
+            runtime = build_runtime(
+                self._settings(), self._env()
+            )
+            try:
+                cleaner = runtime.service._card_cleaner
+                self.assertEqual(cleaner._url, "")
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario_empty())
+
+        wide = self.tmp / "wide-imagehub.token"
+        wide.write_text("credential-token\n", encoding="utf-8")
+        os.chmod(wide, 0o644)
+        with self.assertRaises(ConfigError):
+            build_runtime(
+                self._settings(),
+                self._env(
+                    PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+                    PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(wide),
+                ),
+            )
 
     def test_takeover_ok_file_controls_multicard_write_gate(self) -> None:
         takeover_ok = self.tmp / "takeover.ok"

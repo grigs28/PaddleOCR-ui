@@ -30,6 +30,7 @@ from aiohttp import web
 
 from controller.agent import AgentClient
 from controller.api import create_app
+from controller.card_cleanup import CardCleaner, validate_cleanup_url
 from controller.center_config import CenterConfigClient
 from controller.config import ControllerSettings
 from controller.engines import EngineManager, EngineSpec
@@ -339,6 +340,96 @@ class Runtime:
                 LOGGER.error("close resource failed: %s", type(exc).__name__)
 
 
+def _cleanup_positive_float(
+    settings: ControllerSettings,
+    environ,
+    env_name: str,
+    attr: str,
+) -> float:
+    raw = _env(environ, env_name)
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"{env_name} 必须是数字") from exc
+        if not (value > 0):
+            raise ConfigError(f"{env_name} 必须大于 0")
+        return value
+    return float(getattr(settings, attr))
+
+
+def _load_cleanup_token(
+    settings: ControllerSettings, environ, *, required: bool
+) -> str | None:
+    raw = _env(environ, "PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE")
+    path = raw or settings.card_cleanup_token_file
+    if path is None or (isinstance(path, str) and not path):
+        if required:
+            raise ConfigError(
+                "配置清卡 URL 时必须配置 PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE"
+            )
+        return None
+    secret = read_secure_secret(path)
+    if secret is None:
+        if required:
+            raise ConfigError(
+                "PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE 文件不可用或权限不是 0600"
+            )
+        return None
+    return secret
+
+
+def _build_card_cleaner(
+    settings: ControllerSettings, environ
+) -> CardCleaner:
+    url = _env(environ, "PADDLEOCR_CTRL_CARD_CLEANUP_URL")
+    if not url:
+        url = (settings.card_cleanup_url or "").strip()
+    ca_file = _env(environ, "PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE")
+    if not ca_file:
+        ca_file = (settings.card_cleanup_ca_file or "").strip()
+    try:
+        timeout_s = _cleanup_positive_float(
+            settings,
+            environ,
+            "PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S",
+            "card_cleanup_timeout_s",
+        )
+        wait_s = _cleanup_positive_float(
+            settings,
+            environ,
+            "PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S",
+            "card_cleanup_wait_s",
+        )
+    except ConfigError:
+        raise
+    if ca_file:
+        ca_path = Path(ca_file)
+        try:
+            ok = ca_path.is_file() and os.access(ca_path, os.R_OK)
+        except OSError:
+            ok = False
+        if not ok:
+            raise ConfigError(
+                "PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE 不可用"
+            )
+    token = _load_cleanup_token(
+        settings, environ, required=bool(url)
+    )
+    try:
+        if url:
+            url = validate_cleanup_url(url)
+        return CardCleaner(
+            url,
+            token,
+            ca_file=ca_file,
+            timeout_s=timeout_s,
+            wait_s=wait_s,
+        )
+    except ValueError as exc:
+        raise ConfigError(f"清卡配置非法: {exc}") from exc
+
+
 def _build_multicard_runtime(
     settings: ControllerSettings, environ
 ) -> Runtime:
@@ -407,6 +498,7 @@ def _build_multicard_runtime(
         "PADDLEOCR_CTRL_TAKEOVER_OK_FILE",
         DEFAULT_TAKEOVER_OK_FILE,
     )
+    card_cleaner = _build_card_cleaner(settings, environ)
     service = MultiCardService(
         settings,
         card_specs,
@@ -415,6 +507,7 @@ def _build_multicard_runtime(
         backend,
         center_config,
         takeover_ok_path=takeover_ok_path,
+        card_cleaner=card_cleaner,
     )
     front_proxy = FrontProxy(service, card_specs)
     return Runtime(
