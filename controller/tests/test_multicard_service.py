@@ -762,6 +762,166 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card0["lease_state"], "held")
 
 
+class StopCancellationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_run_stop_slot_cancel_marks_retryable_stop_failed(self):
+        backend = BlockingStopBackend()
+        h = ServiceHarness(backend=backend)
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.touch("vl", "req-1", "end")
+        card = service._cards[0]
+        backend.block_names.add("c0-vl-b")
+
+        task = asyncio.create_task(service._run_stop_slot(card, "vl"))
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        slot = card.vl
+        self.assertEqual(slot.state, "stop_failed")
+        self.assertEqual(
+            slot.pending_stop, ("c0-vl-b", "c0-vl-a")
+        )
+        self.assertIsNotNone(slot.retry_at)
+        self.assertGreater(slot.stop_backoff_s, 0)
+        self.assertEqual(slot.last_error, "stopping_cancelled")
+        self.assertEqual(h.lease.release_calls, [])
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+        self.assertEqual(
+            backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+        snap = service.snapshot()
+        self.assertEqual(snap["cards"][0]["vl"]["state"], "stopped")
+        self.assertIsNone(snap["cards"][0]["lease_id"])
+
+    async def test_force_stop_slot_cancel_marks_retryable_stop_failed(self):
+        backend = BlockingStopBackend()
+        h = ServiceHarness(backend=backend)
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.touch("vl", "req-1", "end")
+        card = service._cards[0]
+        backend.block_names.add("c0-vl-b")
+
+        task = asyncio.create_task(
+            service._force_stop_slot(card, "vl")
+        )
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        slot = card.vl
+        self.assertEqual(slot.state, "stop_failed")
+        self.assertEqual(
+            slot.pending_stop, ("c0-vl-b", "c0-vl-a")
+        )
+        self.assertIsNotNone(slot.retry_at)
+        self.assertIsNotNone(slot.stop_backoff_s)
+        self.assertEqual(h.lease.release_calls, [])
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+        self.assertEqual(
+            backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+        snap = service.snapshot()
+        self.assertEqual(snap["cards"][0]["vl"]["state"], "stopped")
+        self.assertIsNone(snap["cards"][0]["lease_id"])
+
+    async def test_lease_lost_cancel_keeps_cleaning_retryable(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        backend = BlockingStopBackend()
+        h = ServiceHarness(
+            gpus=(0,), allowed=allowed, backend=backend
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        old_lease = service.snapshot()["cards"][0]["lease_id"]
+        h.lease.fail_renew[old_lease] = LeaseError(
+            "lease lost", status=404, detail="lease lost"
+        )
+        backend.block_names.add("c0-vl-b")
+        h.clock.advance(1300)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        tick_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await tick_task
+
+        card = service._cards[0]
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["lease_state"], "cleaning")
+        self.assertEqual(card0["vl"]["state"], "stop_failed")
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(
+            card.vl.pending_stop, ("c0-vl-b", "c0-vl-a")
+        )
+        self.assertIsNotNone(card.vl.retry_at)
+        self.assertIsNotNone(card.vl.stop_backoff_s)
+        self.assertEqual(h.lease.release_calls, [])
+        self.assertEqual(len(h.lease.acquire_calls), 1)
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(
+            backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+
+    async def test_cleanup_partial_start_cancel_sets_retry_fields(self):
+        backend = BlockingStopBackend()
+        h = ServiceHarness(backend=backend)
+        service = await h.start()
+        card = service._cards[0]
+        card.vl.state = "loading"
+        backend.block_names.add("c0-vl-b")
+
+        task = asyncio.create_task(
+            service._cleanup_partial_start(
+                card, "vl", ["c0-vl-a", "c0-vl-b"]
+            )
+        )
+        await asyncio.wait_for(backend.stop_started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        slot = card.vl
+        self.assertEqual(slot.state, "stop_failed")
+        self.assertEqual(
+            slot.pending_stop, ("c0-vl-b", "c0-vl-a")
+        )
+        self.assertIsNotNone(slot.retry_at)
+        self.assertIsNotNone(slot.stop_backoff_s)
+        self.assertEqual(slot.last_error, "stopping_cancelled")
+
+        backend.allow_stop.set()
+        h.clock.advance(h.settings.stop_retry_base_s + 1)
+        await service.tick()
+        self.assertEqual(
+            backend.stopped, ["c0-vl-b", "c0-vl-a"]
+        )
+        self.assertEqual(slot.state, "stopped")
+
+
 class ConfigAndLeaseLossTest(unittest.IsolatedAsyncioTestCase):
     async def test_center_config_failure_keeps_last_known_good(self):
         good = AllowedConfig(

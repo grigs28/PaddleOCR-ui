@@ -64,6 +64,14 @@ class ContainerBackendError(ServiceError):
     code = "container_backend_error"
 
 
+class _StopCancelled(Exception):
+    """停止循环被取消；``remaining`` 为尚未确认停止的容器（按停止顺序）。"""
+
+    def __init__(self, remaining: tuple[str, ...]) -> None:
+        self.remaining = remaining
+        super().__init__("stop cancelled")
+
+
 @runtime_checkable
 class ContainerBackend(Protocol):
     """受管容器启停与状态查询抽象。"""
@@ -958,24 +966,14 @@ class MultiCardService:
             async with self._lock:
                 slot.pending_stop = ()
             return True
-        remaining: tuple[str, ...] = ()
-        error: str | None = None
-        for index, name in enumerate(names):
-            try:
-                await self._backend.stop(name)
-            except asyncio.CancelledError:
-                remaining = names[index:]
-                async with self._lock:
-                    slot.pending_stop = remaining
-                    slot.state = "stop_failed"
-                    slot.healthy = False
-                    slot.last_error = "cleanup_cancelled"
-                    self._update_state_locked()
-                raise
-            except Exception as exc:  # noqa: BLE001
-                remaining = names[index:]
-                error = f"{type(exc).__name__}: {exc}"
-                break
+        try:
+            remaining, error = await self._stop_container_names(names)
+        except _StopCancelled as interrupted:
+            async with self._lock:
+                self._mark_stop_cancelled_locked(
+                    card, engine, interrupted.remaining
+                )
+            raise asyncio.CancelledError()
         async with self._lock:
             if error is None:
                 slot.pending_stop = ()
@@ -1449,12 +1447,28 @@ class MultiCardService:
         for index, name in enumerate(names):
             try:
                 await self._backend.stop(name)
+            except asyncio.CancelledError:
+                raise _StopCancelled(names[index:]) from None
             except Exception as exc:  # noqa: BLE001
                 return (
                     names[index:],
                     _sanitize(f"{type(exc).__name__}: {exc}"),
                 )
         return (), None
+
+    def _mark_stop_cancelled_locked(
+        self, card: CardState, engine: str, remaining: tuple[str, ...]
+    ) -> None:
+        slot = card.slot(engine)
+        base = float(self.settings.stop_retry_base_s)
+        slot.state = "stop_failed"
+        slot.healthy = False
+        slot.pending_stop = remaining
+        slot.last_error = "stopping_cancelled"
+        slot.stop_backoff_s = base
+        slot.retry_at = self._now() + base
+        self._finalize_cleaning_locked(card)
+        self._update_state_locked()
 
     async def _handle_lease_lost(
         self, card: CardState, reason: str
@@ -1534,7 +1548,17 @@ class MultiCardService:
                 slot.pending_stop = names
                 slot.healthy = False
                 self._update_state_locked()
-            remaining, error = await self._stop_container_names(names)
+            try:
+                remaining, error = await self._stop_container_names(
+                    names
+                )
+            except _StopCancelled as interrupted:
+                async with self._lock:
+                    if card.generation == generation:
+                        self._mark_stop_cancelled_locked(
+                            card, engine, interrupted.remaining
+                        )
+                raise asyncio.CancelledError()
             async with self._lock:
                 if card.generation != generation:
                     return
@@ -1596,7 +1620,14 @@ class MultiCardService:
             slot.state = "stopping"
             slot.pending_stop = names
             self._update_state_locked()
-        remaining, error = await self._stop_container_names(names)
+        try:
+            remaining, error = await self._stop_container_names(names)
+        except _StopCancelled as interrupted:
+            async with self._lock:
+                self._mark_stop_cancelled_locked(
+                    card, engine, interrupted.remaining
+                )
+            raise asyncio.CancelledError()
         async with self._lock:
             if error is None:
                 slot.state = "stopped"
@@ -1642,7 +1673,14 @@ class MultiCardService:
             slot.state = "stopping"
             slot.pending_stop = names
             self._update_state_locked()
-        remaining, error = await self._stop_container_names(names)
+        try:
+            remaining, error = await self._stop_container_names(names)
+        except _StopCancelled as interrupted:
+            async with self._lock:
+                self._mark_stop_cancelled_locked(
+                    card, engine, interrupted.remaining
+                )
+            raise asyncio.CancelledError()
         async with self._lock:
             if error is None:
                 slot.state = "stopped"
