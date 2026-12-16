@@ -18,7 +18,7 @@
 ### 测试
 - 控制器 `python -m unittest discover -s controller/tests -t .`：**476 项通过**（legacy 346 + 多卡 130，含基础配置/中心拉取、MultiCardService、前端代理与入口接线）；提交链 `b992cd1..0846347`（Task 1/2/3 及多轮审查修复）。
 - 70 真实联调证据、部署路径、配置阈值（`PADDLEOCR_CTRL_GPU_FREE_MB_THRESHOLD=16384`、VL vLLM `gpu-memory-utilization: 0.35`）与已知限制详见验证记录文档。
-- 本版本仅改控制器与文档/版本常量，未修改 UI 业务逻辑、后端 API 或依赖版本；未 push、未部署 08、未合并 master。
+- 本版本仅改控制器与文档/版本常量，未修改 UI 业务逻辑、后端 API 或依赖版本；已 push 到 `feature/preview-performance`，控制器 0.3.0 与 5562 网关已部署 70，未部署 08、未合并 master。
 
 ## [1.7.4] - 2026-12-13
 
