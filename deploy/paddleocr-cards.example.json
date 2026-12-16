@@ -1,0 +1,20 @@
+{
+  "front": {
+    "vl": {"listen": "127.0.0.1:7862"},
+    "v6": {"listen": "127.0.0.1:5561"}
+  },
+  "cards": {
+    "0": {
+      "vl": {
+        "containers": ["paddle-vlm-server-0", "paddle-vl18-0"],
+        "health_urls": ["http://127.0.0.1:17862/health", "http://127.0.0.1:18118/health"],
+        "upstream": "http://127.0.0.1:17862"
+      },
+      "v6": {
+        "containers": ["paddleocr-gpu-0"],
+        "health_urls": ["http://127.0.0.1:15561/health"],
+        "upstream": "http://127.0.0.1:15561"
+      }
+    }
+  }
+}

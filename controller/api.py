@@ -20,8 +20,10 @@ takeover 探针 + owner 三字段 + takeover.ok 校验时为 true；watchdog 只
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import secrets
+from typing import TYPE_CHECKING
 
 from aiohttp import web
 
@@ -39,6 +41,9 @@ from controller.service import (
     ServiceError,
     StartupIncompleteError,
 )
+
+if TYPE_CHECKING:
+    from controller.multicard import MultiCardService
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +132,19 @@ def _require_token(handler):
 
 def _snapshot_fields(snapshot: dict) -> dict:
     payload = {name: snapshot.get(name) for name in _SNAPSHOT_FIELDS}
+    # 多卡模式附加字段：仅在服务快照提供时透传，保持 legacy 输出形状不变。
+    for name in ("cards", "leases", "config"):
+        if name in snapshot:
+            payload[name] = snapshot[name]
     payload["gpu_free"] = snapshot.get("gpu_free")
     payload["gpu"] = {"free": snapshot.get("gpu_free")}
     return payload
+
+
+async def _resolve(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 def _health_payload(snapshot: dict, version: str) -> dict:
@@ -239,7 +254,9 @@ async def _handle_ensure(request: web.Request) -> web.Response:
         return _error_response(400, "bad_request")
 
     try:
-        result = await service.ensure(engine, request_id, wait_s)
+        result = await _resolve(
+            service.ensure(engine, request_id, wait_s)
+        )
     except ValueError:
         return _error_response(400, "bad_request")
     except ServiceError as exc:
@@ -264,7 +281,9 @@ async def _handle_touch(request: web.Request) -> web.Response:
         return _error_response(400, "bad_request")
 
     try:
-        result = service.touch(engine, request_id, phase)
+        result = await _resolve(
+            service.touch(engine, request_id, phase)
+        )
     except ValueError:
         return _error_response(400, "bad_request")
     except ActivityLimitError as exc:
@@ -290,8 +309,11 @@ async def _handle_warmup(request: web.Request) -> web.Response:
     except _BadRequest:
         return _error_response(400, "bad_request")
 
+    warmup = getattr(service, "warmup", None)
+    if not callable(warmup):
+        return _error_response(503, "unsupported_operation")
     try:
-        result = await service.warmup(engine)
+        result = await _resolve(warmup(engine))
     except ValueError:
         return _error_response(400, "bad_request")
     except ServiceError as exc:
@@ -313,8 +335,11 @@ async def _handle_release(request: web.Request) -> web.Response:
     except _BadRequest:
         return _error_response(400, "bad_request")
 
+    request_release = getattr(service, "request_release", None)
+    if not callable(request_release):
+        return _error_response(503, "unsupported_operation")
     try:
-        operation_id = service.request_release(force=force)
+        operation_id = await _resolve(request_release(force=force))
     except ValueError:
         return _error_response(400, "bad_request")
     except ReleaseInProgressError as exc:
@@ -333,7 +358,7 @@ async def _handle_release(request: web.Request) -> web.Response:
 
 def create_app(
     settings,
-    service: ControllerService,
+    service: "ControllerService | MultiCardService",
     *,
     version: str | None = None,
     max_body_bytes: int = MAX_BODY_BYTES,

@@ -28,9 +28,17 @@ from aiohttp import web
 
 from controller.agent import AgentClient
 from controller.api import create_app
+from controller.center_config import CenterConfigClient
 from controller.config import ControllerSettings
 from controller.engines import EngineManager, EngineSpec
+from controller.front_proxy import FrontProxy
 from controller.lease import LeaseClient
+from controller.multicard import (
+    AgentContainerBackend,
+    DockerCliBackend,
+    MultiCardService,
+)
+from controller.multicard_config import load_card_specs
 from controller.recovery import RecoveryLock
 from controller.secure_files import read_secure_secret
 from controller.service import ControllerService, ServiceError
@@ -189,18 +197,28 @@ def build_engine_specs(
 class Runtime:
     """进程内单例资源；``service`` 先 shutdown 再 aclose。"""
 
-    service: ControllerService
+    service: ControllerService | MultiCardService
     lease: LeaseClient | None
     agent: AgentClient | None
     engines: EngineManager | None
     probe: httpx.AsyncClient | None
     recovery_guard: RecoveryGuard | None
+    center_config: CenterConfigClient | None = None
+    front_proxy: FrontProxy | None = None
+    multicard: bool = False
 
     async def aclose(self) -> None:
         if self.recovery_guard is not None:
             # 幂等兜底：service.aclose 取消 release 任务后应已释放。
             self.recovery_guard.release()
-        for client in (self.probe, self.engines, self.agent, self.lease):
+        for client in (
+            self.front_proxy,
+            self.center_config,
+            self.probe,
+            self.engines,
+            self.agent,
+            self.lease,
+        ):
             if client is None:
                 continue
             try:
@@ -209,10 +227,88 @@ class Runtime:
                 LOGGER.error("close resource failed: %s", type(exc).__name__)
 
 
+def _build_multicard_runtime(
+    settings: ControllerSettings, environ
+) -> Runtime:
+    """构造多卡模式运行时；cards/中心/Agent 配置缺失时 fail-closed。"""
+
+    card_specs_file = settings.card_specs_file
+    if card_specs_file is None:
+        raise ConfigError(
+            "MULTICARD=1 时必须配置 PADDLEOCR_CTRL_CARD_SPECS_FILE"
+        )
+    try:
+        card_specs = load_card_specs(card_specs_file)
+    except OSError as exc:
+        raise ConfigError("card specs 文件不可读") from exc
+    except ValueError as exc:
+        raise ConfigError(f"card specs 文件非法: {exc}") from exc
+
+    center_url = _env(environ, "PADDLEOCR_CTRL_CENTER_URL")
+    agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
+    if not center_url:
+        raise ConfigError(
+            "MULTICARD=1 时必须配置 PADDLEOCR_CTRL_CENTER_URL"
+        )
+    if not agent_url:
+        raise ConfigError(
+            "MULTICARD=1 时必须配置 PADDLEOCR_CTRL_AGENT_URL"
+        )
+    if not center_url.startswith("https://"):
+        raise ConfigError("PADDLEOCR_CTRL_CENTER_URL 必须使用 HTTPS")
+    center_token = _load_credential(
+        environ, "PADDLEOCR_CTRL_CENTER_TOKEN_FILE", required=settings.enabled
+    )
+    agent_token = _load_credential(
+        environ, "PADDLEOCR_CTRL_AGENT_TOKEN_FILE", required=settings.enabled
+    )
+    ca_file = _env(environ, "PADDLEOCR_CTRL_CENTER_CA_FILE") or None
+
+    center_config = CenterConfigClient(
+        center_url,
+        center_token,
+        ca_file,
+        card_specs,
+    )
+    lease = LeaseClient(
+        settings,
+        center_url,
+        token=center_token,
+        ca_file=ca_file,
+    )
+    agent = AgentClient(settings, agent_url, token=agent_token)
+    if settings.container_backend == "docker":
+        backend = DockerCliBackend()
+    else:
+        backend = AgentContainerBackend(agent)
+    service = MultiCardService(
+        settings,
+        card_specs,
+        lease,
+        agent,
+        backend,
+        center_config,
+    )
+    front_proxy = FrontProxy(service, card_specs)
+    return Runtime(
+        service=service,
+        lease=lease,
+        agent=agent,
+        engines=None,
+        probe=None,
+        recovery_guard=None,
+        center_config=center_config,
+        front_proxy=front_proxy,
+        multicard=True,
+    )
+
+
 def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
     """构造真实客户端；配置缺失时 fail-closed。"""
 
     environ = os.environ if environ is None else environ
+    if settings.multicard:
+        return _build_multicard_runtime(settings, environ)
     center_url = _env(environ, "PADDLEOCR_CTRL_CENTER_URL")
     agent_url = _env(environ, "PADDLEOCR_CTRL_AGENT_URL")
     # ENABLED 启动前先校验凭据，避免带着不可用 token 进入真实动作路径。
@@ -382,18 +478,30 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
             settings.takeover,
         )
 
-        # 通过 start_startup() 统一创建 startup_reconcile 任务，避免入口与
-        # 并发 ensure 各自启动一次对账。
-        startup_task = runtime.service.start_startup()
-        try:
-            await asyncio.shield(startup_task)
-        except ServiceError as exc:
-            # 状态机已进入 fail-closed 状态；继续提供 health 供运维观测。
-            LOGGER.error("startup reconcile failed: %s", exc.code)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.error(
-                "startup reconcile failed: %s", type(exc).__name__
-            )
+        if runtime.multicard:
+            try:
+                await runtime.service.startup()
+            except ServiceError as exc:
+                LOGGER.error("multicard startup failed: %s", exc.code)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.error(
+                    "multicard startup failed: %s", type(exc).__name__
+                )
+            if runtime.front_proxy is not None:
+                await runtime.front_proxy.start()
+        else:
+            # 通过 start_startup() 统一创建 startup_reconcile 任务，避免入口与
+            # 并发 ensure 各自启动一次对账。
+            startup_task = runtime.service.start_startup()
+            try:
+                await asyncio.shield(startup_task)
+            except ServiceError as exc:
+                # 状态机已进入 fail-closed 状态；继续提供 health 供运维观测。
+                LOGGER.error("startup reconcile failed: %s", exc.code)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.error(
+                    "startup reconcile failed: %s", type(exc).__name__
+                )
 
         tick_task = asyncio.create_task(
             _tick_loop(runtime.service, stop_event), name="controller-tick"
@@ -404,6 +512,13 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
             tick_task.cancel()
             with suppress(asyncio.CancelledError):
                 await tick_task
+        if runtime.front_proxy is not None:
+            try:
+                await runtime.front_proxy.aclose()
+            except Exception as exc:  # noqa: BLE001 - 停止路径尽力而为
+                LOGGER.error(
+                    "front proxy close failed: %s", type(exc).__name__
+                )
         try:
             await runtime.service.shutdown()
         except Exception as exc:  # noqa: BLE001 - 停止路径尽力而为
