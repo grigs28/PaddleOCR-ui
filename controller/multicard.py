@@ -13,6 +13,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -62,6 +63,10 @@ class CapacityWaitTimeoutError(ServiceError):
 
 class ContainerBackendError(ServiceError):
     code = "container_backend_error"
+
+
+class StartupFailedError(ServiceError):
+    code = "startup_failed"
 
 
 class _StopCancelled(Exception):
@@ -276,7 +281,13 @@ class CardState:
 
 
 class MultiCardService:
-    """70 多卡按需模式控制器服务。"""
+    """70 多卡按需模式控制器服务。
+
+    有效写闸门 = ``settings.write_operations_available``（ENABLED=1、
+    DRY_RUN=0、TAKEOVER=1 且配置控制 token 文件）且 ``takeover_ok_path``
+    （生产为 ``PADDLEOCR_CTRL_TAKEOVER_OK_FILE``）存在；70 不依赖 5562
+    owner probe。启动对账失败会进入 degraded 并关闭写闸门。
+    """
 
     # 多卡 ensure 只支持单引擎 vl/v6；api 层对 both 返回 400。
     supports_engine_both = False
@@ -294,6 +305,7 @@ class MultiCardService:
         sleep=None,
         http_get=None,
         max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
+        takeover_ok_path: str | Path | None = None,
     ) -> None:
         if (
             not isinstance(max_activity_entries, int)
@@ -312,6 +324,12 @@ class MultiCardService:
         self._http_get = http_get
         self._http_client: httpx.AsyncClient | None = None
         self._owns_http = http_get is None
+        self._takeover_ok_path = (
+            Path(takeover_ok_path)
+            if takeover_ok_path is not None
+            else None
+        )
+        self._startup_failed = False
 
         self._cards: dict[int, CardState] = {
             gpu: CardState(
@@ -344,12 +362,26 @@ class MultiCardService:
         card_spec = self.card_specs.cards[gpu]
         return card_spec.vl if engine == "vl" else card_spec.v6
 
+    def _write_available(self) -> bool:
+        """有效写闸门：settings 写权限 + 启动对账成功 + takeover.ok 存在。"""
+
+        if self._startup_failed:
+            return False
+        if not self.settings.write_operations_available:
+            return False
+        if self._takeover_ok_path is None:
+            return True
+        try:
+            return self._takeover_ok_path.is_file()
+        except OSError:
+            return False
+
     def _require_write(self) -> None:
         if self._closed:
             raise ServiceDisabledError("控制器已关闭")
         if not self.settings.enabled:
             raise ServiceDisabledError("控制器未启用")
-        if not self.settings.write_operations_available:
+        if not self._write_available():
             raise WriteUnavailableError("写操作不可用")
 
     def _allowed_gpus(self, engine: str) -> tuple[int, ...]:
@@ -410,6 +442,9 @@ class MultiCardService:
     def _update_state_locked(self) -> None:
         if not self.settings.enabled:
             self._state = "disabled"
+            return
+        if self._startup_failed:
+            self._state = "degraded"
             return
         slots = [
             card.slot(engine)
@@ -592,23 +627,37 @@ class MultiCardService:
         return self._allowed
 
     # --------------------------------------------------------------- startup
+    async def _record_startup_failure(self, exc: BaseException) -> None:
+        message = (
+            f"startup_failed: {type(exc).__name__}: {exc}"
+            if str(exc)
+            else f"startup_failed: {type(exc).__name__}"
+        )
+        async with self._lock:
+            self._startup_failed = True
+            self._last_error = _sanitize(message)
+            self._update_state_locked()
+
     async def startup(self) -> None:
         if not self.settings.enabled:
             async with self._lock:
                 self._state = "disabled"
             return
         await self.refresh_config(force=True)
+        write_available = bool(self._write_available())
         states: dict[str, str] = {}
         try:
             states = await self._backend.list_states()
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - 启动对账失败不阻断服务
-            states = {}
+        except Exception as exc:  # noqa: BLE001 - 启动失败必须 fail-closed
+            await self._record_startup_failure(exc)
+            raise StartupFailedError("启动对账失败") from exc
         if not isinstance(states, dict):
-            states = {}
+            exc = ValueError("list_states 返回值不是映射")
+            await self._record_startup_failure(exc)
+            raise StartupFailedError("启动对账失败") from exc
         now = self._now()
-        write_available = bool(self.settings.write_operations_available)
         orphans: list[tuple[CardState, str]] = []
         async with self._lock:
             for card in self._cards.values():
@@ -1307,7 +1356,7 @@ class MultiCardService:
             async with self._lock:
                 self._state = "disabled"
             return self.snapshot()
-        if not self.settings.write_operations_available:
+        if not self._write_available():
             # 写闸门不可用：仅做只读配置刷新与内存活动过期清理，
             # 不调用租约/容器/Agent 任何写或副作用动作。
             async with self._tick_lock:
@@ -2046,7 +2095,7 @@ class MultiCardService:
             async with self._lock:
                 self._state = "disabled"
             return self.snapshot()
-        if not self.settings.write_operations_available:
+        if not self._write_available():
             async with self._lock:
                 self._last_error = "shutdown_write_unavailable"
                 self._update_state_locked()
@@ -2276,9 +2325,7 @@ class MultiCardService:
             "enabled": self.settings.enabled,
             "dry_run": self.settings.dry_run,
             "takeover": self.settings.takeover,
-            "write_operations_available": (
-                self.settings.write_operations_available
-            ),
+            "write_operations_available": self._write_available(),
             "lease": None,
             "engines": engines,
             "inflight": {
@@ -2326,9 +2373,7 @@ class MultiCardService:
             "enabled": self.settings.enabled,
             "dry_run": self.settings.dry_run,
             "takeover": self.settings.takeover,
-            "write_operations_available": (
-                self.settings.write_operations_available
-            ),
+            "write_operations_available": self._write_available(),
             "lease_held": any(
                 card.lease is not None
                 for card in self._cards.values()

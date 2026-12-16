@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import ipaddress
 import logging
 import os
 import signal
+import socket
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from aiohttp import web
@@ -120,6 +123,129 @@ def _parse_ports(value: str, default: tuple[int, ...]) -> tuple[int, ...]:
             raise ConfigError(f"健康端口越界: {port}")
         ports.append(port)
     return tuple(ports) or default
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_base_url(url: str, label: str) -> tuple[str, object]:
+    if not isinstance(url, str):
+        raise ValueError(f"{label} 必须是字符串")
+    text = url.strip()
+    if not text:
+        raise ValueError(f"{label} 不能为空")
+    if any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or ch.isspace()
+        or ch == "\\"
+        for ch in text
+    ):
+        raise ValueError(f"{label} 含非法字符")
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"{label} 只支持 http/https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label} 不得包含 userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{label} 不得包含 query/fragment")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{label} 缺少主机")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} 端口非法") from exc
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"{label} 不得包含路径")
+    return text.rstrip("/"), parsed
+
+
+def validate_center_url(url: str) -> str:
+    """校验中心地址：必须为合法 HTTPS 基址。"""
+
+    text, parsed = _validate_base_url(url, "PADDLEOCR_CTRL_CENTER_URL")
+    if parsed.scheme.lower() != "https":
+        raise ValueError("PADDLEOCR_CTRL_CENTER_URL 必须使用 HTTPS")
+    return text
+
+
+def _parse_agent_allowed_hosts(environ) -> frozenset[str]:
+    raw = _env(environ, "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST")
+    if not raw:
+        return frozenset()
+    hosts: set[str] = set()
+    for item in raw.split(","):
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            ip = ipaddress.ip_address(text)
+        except ValueError as exc:
+            raise ConfigError(
+                "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST 必须是字面 IP"
+            ) from exc
+        hosts.add(str(ip))
+    return frozenset(hosts)
+
+
+def _is_local_interface_address(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_multicast:
+        return False
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.bind((host, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def validate_agent_url(
+    url: str, *, allowed_hosts: frozenset[str] = frozenset()
+) -> str:
+    """校验 Agent 地址。
+
+    HTTPS 允许任意合法主机；HTTP 只允许回环地址，或本机已配置的字面接口 IP，
+    或 ``PADDLEOCR_CTRL_AGENT_ALLOWED_HOST`` 中的字面 IP 白名单。
+    """
+
+    text, parsed = _validate_base_url(url, "PADDLEOCR_CTRL_AGENT_URL")
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return text
+    host = parsed.hostname or ""
+    if _is_loopback_host(host):
+        return text
+    if "%" in host:
+        raise ValueError("PADDLEOCR_CTRL_AGENT_URL HTTP 主机非法")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(
+            "HTTP Agent 只允许回环或本机字面接口 IP"
+        ) from exc
+    if ip.is_unspecified or ip.is_multicast:
+        raise ValueError("HTTP Agent 主机不能是未指定或组播地址")
+    canonical = str(ip)
+    if canonical in allowed_hosts or _is_local_interface_address(canonical):
+        return text
+    raise ValueError(
+        "HTTP Agent 主机不是本机接口 IP 且不在允许列表"
+    )
 
 
 def _load_credential(environ, name: str, *, required: bool) -> str | None:
@@ -254,8 +380,17 @@ def _build_multicard_runtime(
         raise ConfigError(
             "MULTICARD=1 时必须配置 PADDLEOCR_CTRL_AGENT_URL"
         )
-    if not center_url.startswith("https://"):
-        raise ConfigError("PADDLEOCR_CTRL_CENTER_URL 必须使用 HTTPS")
+    allowed_agent_hosts = _parse_agent_allowed_hosts(environ)
+    try:
+        center_url = validate_center_url(center_url)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
+        agent_url = validate_agent_url(
+            agent_url, allowed_hosts=allowed_agent_hosts
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     center_token = _load_credential(
         environ, "PADDLEOCR_CTRL_CENTER_TOKEN_FILE", required=settings.enabled
     )
@@ -281,6 +416,11 @@ def _build_multicard_runtime(
         backend = DockerCliBackend()
     else:
         backend = AgentContainerBackend(agent)
+    takeover_ok_path = _env(
+        environ,
+        "PADDLEOCR_CTRL_TAKEOVER_OK_FILE",
+        DEFAULT_TAKEOVER_OK_FILE,
+    )
     service = MultiCardService(
         settings,
         card_specs,
@@ -288,6 +428,7 @@ def _build_multicard_runtime(
         agent,
         backend,
         center_config,
+        takeover_ok_path=takeover_ok_path,
     )
     front_proxy = FrontProxy(service, card_specs)
     return Runtime(
@@ -482,11 +623,14 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
             try:
                 await runtime.service.startup()
             except ServiceError as exc:
+                # 启动对账失败不得进入可写状态：进程退出等待运维处理。
                 LOGGER.error("multicard startup failed: %s", exc.code)
+                raise
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error(
                     "multicard startup failed: %s", type(exc).__name__
                 )
+                raise
             if runtime.front_proxy is not None:
                 await runtime.front_proxy.start()
         else:
@@ -562,6 +706,9 @@ def main() -> int:
     except ConfigError as exc:
         LOGGER.error("controller configuration error: %s", exc)
         return 2
+    except ServiceError as exc:
+        LOGGER.error("controller startup failed: %s", exc.code)
+        return 1
     except KeyboardInterrupt:
         return 0
     finally:

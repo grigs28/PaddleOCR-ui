@@ -124,6 +124,11 @@ def _parse_engine_spec(raw, label: str) -> CardEngineSpec:
     upstream = _validate_http_loopback_url(
         raw.get("upstream"), f"{label}.upstream"
     )
+    parsed_upstream = urlsplit(upstream)
+    if parsed_upstream.path not in ("", "/"):
+        raise ValueError(f"{label}.upstream 不能包含路径")
+    if parsed_upstream.query or parsed_upstream.fragment:
+        raise ValueError(f"{label}.upstream 不能包含 query 或 fragment")
     return CardEngineSpec(
         containers=tuple(parsed_containers),
         health_urls=tuple(parsed_health_urls),
@@ -172,6 +177,62 @@ def _parse_cards(raw) -> dict[int, CardSpec]:
     return cards
 
 
+def _split_listen(text: str) -> tuple[str, int]:
+    if text.startswith("["):
+        host, _sep, port_text = text[1:].partition("]:")
+    else:
+        host, _sep, port_text = text.rpartition(":")
+    return host, int(port_text)
+
+
+def _canonical_host(host: str) -> str:
+    text = host.strip().lower()
+    if text == "localhost":
+        return "127.0.0.1"
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
+
+
+def _validate_unique_layout(front, cards) -> None:
+    front_keys: dict[tuple[str, int], str] = {}
+    for engine in ("vl", "v6"):
+        host, port = _split_listen(front[engine]["listen"])
+        key = (_canonical_host(host), port)
+        if key in front_keys:
+            raise ValueError(
+                f"front.{engine}.listen 与 {front_keys[key]} 冲突"
+            )
+        front_keys[key] = f"front.{engine}.listen"
+
+    seen_upstreams: dict[tuple[str, int], str] = {}
+    seen_containers: dict[str, str] = {}
+    for gpu in sorted(cards):
+        card = cards[gpu]
+        for engine in ("vl", "v6"):
+            spec = card.vl if engine == "vl" else card.v6
+            label = f"cards.{gpu}.{engine}"
+            parsed = urlsplit(spec.upstream)
+            port = parsed.port if parsed.port is not None else 80
+            key = (_canonical_host(parsed.hostname or ""), port)
+            if key in front_keys:
+                raise ValueError(
+                    f"{label}.upstream 与 {front_keys[key]} 冲突"
+                )
+            if key in seen_upstreams:
+                raise ValueError(
+                    f"{label}.upstream 与 {seen_upstreams[key]}.upstream 重复"
+                )
+            seen_upstreams[key] = label
+            for container in spec.containers:
+                if container in seen_containers:
+                    raise ValueError(
+                        f"{label}.containers 容器名重复: {container}"
+                    )
+                seen_containers[container] = label
+
+
 def parse_card_specs(payload) -> CardSpecs:
     """校验并解析 ``cards.json`` 内容（已解码 JSON 对象）。"""
 
@@ -179,11 +240,12 @@ def parse_card_specs(payload) -> CardSpecs:
         raise ValueError("cards.json 顶层必须是 JSON 对象")
     front = _parse_front(payload.get("front"))
     cards = _parse_cards(payload.get("cards"))
+    _validate_unique_layout(front, cards)
     return CardSpecs(front=front, cards=cards)
 
 
-def _read_card_specs_text(path: str | Path) -> str:
-    """按受控文件规则读取 ``cards.json``。
+def _read_card_specs_bytes(path: str | Path) -> bytes:
+    """按受控文件规则以二进制读取 ``cards.json``。
 
     只接受绝对路径的普通文件：``lstat`` + ``O_NOFOLLOW`` 拒绝符号链接/FIFO，
     要求属主为当前用户、权限精确 0600、大小 1..64 KiB；不合规抛 ``ValueError``。
@@ -243,16 +305,17 @@ def _read_card_specs_text(path: str | Path) -> str:
         ) from exc
     finally:
         os.close(fd)
-    try:
-        return bytes(data).decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("cards.json 不是有效 UTF-8") from exc
+    return bytes(data)
 
 
 def load_card_specs(path: str | Path) -> CardSpecs:
     """读取并校验 ``cards.json``；文件缺失保留 ``OSError``，不安全/非法抛 ``ValueError``。"""
 
-    text = _read_card_specs_text(path)
+    data = _read_card_specs_bytes(path)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("cards.json 不是有效 UTF-8") from exc
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:

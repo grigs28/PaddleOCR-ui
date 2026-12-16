@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import socket
@@ -32,12 +33,18 @@ from controller.__main__ import ConfigError, build_runtime
 from controller.api import _snapshot_fields, create_app
 from controller.center_config import AllowedConfig, CenterConfigClient
 from controller.config import ControllerSettings
-from controller.front_proxy import FrontProxy, NO_INSTANCE_WAIT_S
+from controller.front_proxy import (
+    FrontProxy,
+    NO_INSTANCE_WAIT_S,
+    build_upstream_target,
+    validate_request_path,
+)
 from controller.lease import LeaseClient, LeaseInfo
 from controller.multicard import (
     AgentContainerBackend,
     DockerCliBackend,
     MultiCardService,
+    StartupFailedError,
 )
 from controller.multicard_config import (
     MAX_CARD_SPECS_BYTES,
@@ -46,6 +53,7 @@ from controller.multicard_config import (
     CardSpecs,
     load_card_specs,
 )
+from controller.service import WriteUnavailableError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy"
@@ -149,6 +157,8 @@ class FakeBackend:
     def __init__(self) -> None:
         self.started: list[str] = []
         self.stopped: list[str] = []
+        self.states: dict[str, str] = {}
+        self.fail_list = False
 
     async def start(self, name: str) -> None:
         self.started.append(name)
@@ -157,7 +167,9 @@ class FakeBackend:
         self.stopped.append(name)
 
     async def list_states(self) -> dict[str, str]:
-        return {}
+        if self.fail_list:
+            raise RuntimeError("docker ps failed")
+        return dict(self.states)
 
 
 class FakeCenterConfig:
@@ -518,9 +530,82 @@ class ProxyRoutingAndStreamingTest(FrontProxyTestBase):
         self.assertEqual(service.release_calls, [("vl", 0)])
 
 
+    def test_request_path_and_target_validation(self) -> None:
+        upstream = "http://127.0.0.1:17862"
+        self.assertEqual(
+            build_upstream_target(upstream, "/echo?foo=bar&x=1"),
+            "http://127.0.0.1:17862/echo?foo=bar&x=1",
+        )
+        self.assertEqual(
+            build_upstream_target(upstream, "/a%2Fb?x=%20"),
+            "http://127.0.0.1:17862/a%2Fb?x=%20",
+        )
+        for bad_path in (
+            "http://evil.example/x",
+            "//evil.example/x",
+            "/\\evil",
+            "/a b",
+            "/a\x00",
+            "/path#frag",
+            "",
+            "relative",
+        ):
+            with self.subTest(path=bad_path):
+                with self.assertRaises(ValueError):
+                    validate_request_path(bad_path)
+                with self.assertRaises(ValueError):
+                    build_upstream_target(upstream, bad_path)
+        for bad_upstream in (
+            "http://127.0.0.1:17862/api",
+            "http://user:pw@127.0.0.1:17862",
+            "http://127.0.0.1:17862?x=1",
+            "http://10.0.0.1:17862",
+        ):
+            with self.subTest(upstream=bad_upstream):
+                with self.assertRaises(ValueError):
+                    build_upstream_target(bad_upstream, "/x")
+
+    async def test_proxy_rejects_non_origin_form_raw_path(self):
+        front_vl = free_port()
+        specs = make_card_specs(
+            [],
+            {"vl": f"127.0.0.1:{front_vl}", "v6": f"127.0.0.1:{free_port()}"},
+            {},
+        )
+        service = ScriptedService(
+            select_result=FakeSlot(0),
+            upstreams={"vl": "http://127.0.0.1:17862"},
+        )
+        await self.start_proxy(service, specs, select_wait_s=0.01)
+
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", front_vl
+        )
+        try:
+            writer.write(
+                b"GET //evil.example/x HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=2)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        self.assertTrue(response.startswith(b"HTTP/1.1 400"), response[:80])
+        self.assertEqual(service.select_calls, [])
+        self.assertEqual(service.release_calls, [])
+
+
 class RealServiceProxyTest(FrontProxyTestBase):
     async def _make_harness(
-        self, *, gpus=(0,), capacity: int = 1, select_wait_s: float = 0.05
+        self,
+        *,
+        gpus=(0,),
+        capacity: int = 1,
+        select_wait_s: float = 0.05,
+        backend=None,
+        takeover_ok_path=None,
+        start_service: bool = True,
     ):
         upstream_ports = {}
         received: list[tuple[int, str]] = []
@@ -560,7 +645,7 @@ class RealServiceProxyTest(FrontProxyTestBase):
         settings = make_settings(instance_capacity=capacity)
         lease = FakeLeaseClient(settings.lease_ttl_s)
         agent = FakeAgent()
-        backend = FakeBackend()
+        backend = backend if backend is not None else FakeBackend()
         center_config = FakeCenterConfig(
             AllowedConfig(
                 server_id="server-70",
@@ -579,9 +664,11 @@ class RealServiceProxyTest(FrontProxyTestBase):
             center_config,
             sleep=asyncio.sleep,
             http_get=healthy_get,
+            takeover_ok_path=takeover_ok_path,
         )
-        await service.startup()
         self.addAsyncCleanup(service.aclose)
+        if start_service:
+            await service.startup()
         proxy = FrontProxy(
             service, specs, select_wait_s=select_wait_s
         )
@@ -699,7 +786,12 @@ class RealServiceProxyTest(FrontProxyTestBase):
             await asyncio.Event().wait()
 
         h.proxy._forward_to = blocked
-        task = asyncio.create_task(h.proxy._forward("vl", object()))
+        fake_request = SimpleNamespace(
+            raw_path="/ocr", method="GET", headers={}
+        )
+        task = asyncio.create_task(
+            h.proxy._forward("vl", fake_request)
+        )
         await asyncio.wait_for(entered.wait(), timeout=2)
         states = {
             card["gpu"]: card["vl"] for card in h.service.snapshot()["cards"]
@@ -799,6 +891,68 @@ class RealServiceProxyTest(FrontProxyTestBase):
         self.assertEqual(
             h.service.snapshot()["cards"][0]["vl"]["proxy_active"], 0
         )
+
+    async def test_startup_without_takeover_ok_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            takeover_ok = Path(tmp) / "takeover.ok"
+            backend = FakeBackend()
+            h = await self._make_harness(
+                gpus=(0,),
+                backend=backend,
+                takeover_ok_path=takeover_ok,
+                start_service=False,
+            )
+            running = h.specs.cards[0].vl.containers[0]
+            backend.states = {running: "running"}
+            await h.service.startup()
+            self.assertEqual(backend.stopped, [])
+            snap = h.service.snapshot()
+            self.assertFalse(snap["write_operations_available"])
+            self.assertEqual(snap["cards"][0]["vl"]["state"], "stop_failed")
+            self.assertEqual(
+                snap["cards"][0]["vl"]["last_error"], "write_unavailable"
+            )
+            self.assertFalse(
+                h.service.health_snapshot()["write_operations_available"]
+            )
+            with self.assertRaises(WriteUnavailableError):
+                await h.service.ensure("vl", "req-1", 5)
+
+            takeover_ok.write_text("ok\n", encoding="utf-8")
+            self.assertTrue(
+                h.service.snapshot()["write_operations_available"]
+            )
+            await h.service.tick()
+            self.assertEqual(backend.stopped, [running])
+            self.assertEqual(backend.started, [])
+
+    async def test_startup_failure_does_not_enter_writable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            takeover_ok = Path(tmp) / "takeover.ok"
+            takeover_ok.write_text("ok\n", encoding="utf-8")
+            backend = FakeBackend()
+            backend.fail_list = True
+            h = await self._make_harness(
+                gpus=(0,),
+                backend=backend,
+                takeover_ok_path=takeover_ok,
+                start_service=False,
+            )
+            with self.assertRaises(StartupFailedError):
+                await h.service.startup()
+
+            snap = h.service.snapshot()
+            self.assertFalse(snap["write_operations_available"])
+            self.assertEqual(snap["state"], "degraded")
+            self.assertIn("startup_failed", snap["last_error"])
+            with self.assertRaises(WriteUnavailableError):
+                await h.service.ensure("vl", "req-1", 5)
+            await h.service.touch("vl", "req-1", "start") if False else None
+            with self.assertRaises(WriteUnavailableError):
+                await h.service.touch("vl", "req-1", "start")
+            await h.service.tick()
+            self.assertEqual(backend.started, [])
+            self.assertEqual(backend.stopped, [])
 
     async def _get(self, client, base: str, path: str):
         async with client.get(f"http://{base}{path}") as resp:
@@ -1140,6 +1294,112 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
                     )
 
 
+    def test_agent_and_center_url_validation(self) -> None:
+        accepted = (
+            ("loopback_ipv4", {}),
+            (
+                "loopback_ipv6",
+                {"PADDLEOCR_CTRL_AGENT_URL": "http://[::1]:5578"},
+            ),
+            (
+                "localhost_http",
+                {"PADDLEOCR_CTRL_AGENT_URL": "http://localhost:5578"},
+            ),
+            (
+                "lan_allowlisted",
+                {
+                    "PADDLEOCR_CTRL_AGENT_URL": "http://192.168.0.70:5578",
+                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST": "192.168.0.70",
+                },
+            ),
+            (
+                "https_agent",
+                {
+                    "PADDLEOCR_CTRL_AGENT_URL": "https://agent.example:5578"
+                },
+            ),
+        )
+        rejected = (
+            ("http_domain", {"PADDLEOCR_CTRL_AGENT_URL": "http://agent.local:5578"}),
+            ("http_external_ip", {"PADDLEOCR_CTRL_AGENT_URL": "http://8.8.8.8:5578"}),
+            ("http_unspecified", {"PADDLEOCR_CTRL_AGENT_URL": "http://0.0.0.0:5578"}),
+            ("http_multicast", {"PADDLEOCR_CTRL_AGENT_URL": "http://224.0.0.1:5578"}),
+            ("lan_without_allowlist", {"PADDLEOCR_CTRL_AGENT_URL": "http://192.168.0.70:5578"}),
+            ("agent_userinfo", {"PADDLEOCR_CTRL_AGENT_URL": "http://user:pw@127.0.0.1:5578"}),
+            ("agent_query", {"PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578?x=1"}),
+            ("agent_fragment", {"PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578#f"}),
+            ("agent_path", {"PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:5578/agent"}),
+            ("agent_scheme", {"PADDLEOCR_CTRL_AGENT_URL": "ftp://127.0.0.1:5578"}),
+            ("agent_port", {"PADDLEOCR_CTRL_AGENT_URL": "http://127.0.0.1:99999"}),
+            (
+                "allowlist_domain",
+                {
+                    "PADDLEOCR_CTRL_AGENT_URL": "http://192.168.0.70:5578",
+                    "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST": "agent.local",
+                },
+            ),
+            ("center_http", {"PADDLEOCR_CTRL_CENTER_URL": "http://127.0.0.1:8443"}),
+            ("center_userinfo", {"PADDLEOCR_CTRL_CENTER_URL": "https://u@127.0.0.1:8443"}),
+            ("center_query", {"PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443?x=1"}),
+            ("center_fragment", {"PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443#f"}),
+            ("center_path", {"PADDLEOCR_CTRL_CENTER_URL": "https://127.0.0.1:8443/api"}),
+            ("center_no_host", {"PADDLEOCR_CTRL_CENTER_URL": "https://"}),
+        )
+
+        async def build_ok():
+            for name, overrides in accepted:
+                with self.subTest(name=name):
+                    runtime = build_runtime(
+                        self._settings(), self._env(**overrides)
+                    )
+                    try:
+                        self.assertIsInstance(
+                            runtime.service, MultiCardService
+                        )
+                    finally:
+                        await runtime.service.aclose()
+                        await runtime.aclose()
+
+        asyncio.run(build_ok())
+
+        for name, overrides in rejected:
+            with self.subTest(name=name):
+                with self.assertRaises(ConfigError):
+                    build_runtime(self._settings(), self._env(**overrides))
+
+    def test_takeover_ok_file_controls_multicard_write_gate(self) -> None:
+        takeover_ok = self.tmp / "takeover.ok"
+        settings = self._settings(
+            enabled=True,
+            dry_run=False,
+            takeover=True,
+            controller_token_file="/etc/paddleocr/controller.token",
+        )
+        env = self._env(
+            PADDLEOCR_CTRL_TAKEOVER_OK_FILE=str(takeover_ok)
+        )
+
+        async def scenario() -> None:
+            runtime = build_runtime(settings, env)
+            try:
+                self.assertFalse(
+                    runtime.service.snapshot()[
+                        "write_operations_available"
+                    ]
+                )
+                takeover_ok.write_text("ok\n", encoding="utf-8")
+                self.assertTrue(
+                    runtime.service.snapshot()[
+                        "write_operations_available"
+                    ]
+                )
+            finally:
+                await runtime.service.aclose()
+                await runtime.aclose()
+
+        asyncio.run(scenario())
+
+
 class CardsFileSecurityTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1194,6 +1454,83 @@ class CardsFileSecurityTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_card_specs(path)
 
+    def _load_payload(self, payload) -> None:
+        path = self._write(
+            "layout.json", text=json.dumps(payload)
+        )
+        load_card_specs(path)
+
+    def test_front_and_upstream_uniqueness_and_conflicts(self) -> None:
+        base = json.loads(self.valid_text)
+
+        def case(name: str, mutate) -> None:
+            payload = copy.deepcopy(base)
+            mutate(payload)
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    self._load_payload(payload)
+
+        case(
+            "same_front_listen",
+            lambda p: p["front"]["v6"].update(listen="127.0.0.1:7862"),
+        )
+        case(
+            "front_localhost_conflict",
+            lambda p: p["front"]["v6"].update(listen="localhost:7862"),
+        )
+        case(
+            "same_card_upstream",
+            lambda p: p["cards"]["0"]["v6"].update(
+                upstream="http://127.0.0.1:17862"
+            ),
+        )
+        case(
+            "upstream_equals_front",
+            lambda p: p["cards"]["0"]["vl"].update(
+                upstream="http://127.0.0.1:7862"
+            ),
+        )
+        case(
+            "duplicate_container",
+            lambda p: p["cards"]["0"]["v6"].update(containers=["vl-0"]),
+        )
+        case(
+            "upstream_path",
+            lambda p: p["cards"]["0"]["vl"].update(
+                upstream="http://127.0.0.1:17862/api"
+            ),
+        )
+        case(
+            "upstream_query",
+            lambda p: p["cards"]["0"]["vl"].update(
+                upstream="http://127.0.0.1:17862?x=1"
+            ),
+        )
+
+        payload = copy.deepcopy(base)
+        payload["cards"]["1"] = copy.deepcopy(payload["cards"]["0"])
+        payload["cards"]["1"]["vl"].update(
+            containers=["vl-1"],
+            upstream="http://127.0.0.1:27862",
+            health_urls=["http://127.0.0.1:27862/health"],
+        )
+        payload["cards"]["1"]["v6"].update(
+            containers=["v6-1"],
+            upstream="http://127.0.0.1:25561",
+            health_urls=["http://127.0.0.1:25561/health"],
+        )
+        payload["cards"]["1"]["vl"]["upstream"] = "http://127.0.0.1:17862"
+        with self.subTest(name="duplicate_upstream_across_cards"):
+            with self.assertRaises(ValueError):
+                self._load_payload(payload)
+
+    def test_invalid_utf8_bytes_are_rejected(self) -> None:
+        path = self.tmp / "bad-utf8.json"
+        path.write_bytes(b"\xff\xfe{}")
+        os.chmod(path, 0o600)
+        with self.assertRaises(ValueError):
+            load_card_specs(path)
+
     def test_non_regular_files_are_rejected_without_blocking(self) -> None:
         with self.subTest(kind="directory"):
             with self.assertRaises(ValueError):
@@ -1246,6 +1583,7 @@ class DeployMulticardArtifactsTest(unittest.TestCase):
             "PADDLEOCR_CTRL_INSTANCE_CAPACITY",
             "PADDLEOCR_CTRL_CONFIG_TTL_S",
             "PADDLEOCR_CTRL_CONTAINER_BACKEND",
+            "PADDLEOCR_CTRL_AGENT_ALLOWED_HOST",
         ):
             self.assertIn(key, source)
         active_lines = [

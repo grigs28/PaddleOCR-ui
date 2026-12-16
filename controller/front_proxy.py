@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 from multidict import CIMultiDict
+from yarl import URL
 
 LOGGER = logging.getLogger("paddleocr.controller.front_proxy")
 
@@ -106,7 +107,60 @@ def validate_loopback_upstream(url) -> str:
         parsed.port
     except ValueError as exc:
         raise ValueError("upstream 端口非法") from exc
+    if parsed.path not in ("", "/"):
+        raise ValueError("upstream 不能包含路径")
     return text.rstrip("/")
+
+
+def validate_request_path(raw_path) -> str:
+    """只接受 origin-form 请求路径，拒绝绝对形式、``//``、控制字符与反斜杠。"""
+
+    if not isinstance(raw_path, str) or not raw_path:
+        raise ValueError("请求路径不能为空")
+    if not raw_path.startswith("/") or raw_path.startswith("//"):
+        raise ValueError("请求路径必须是 origin-form")
+    if "#" in raw_path:
+        raise ValueError("请求路径不能包含 fragment")
+    for ch in raw_path:
+        if (
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or ch.isspace()
+            or ch == "\\"
+        ):
+            raise ValueError("请求路径含非法字符")
+    return raw_path
+
+
+def build_upstream_target(upstream: str, raw_path: str) -> str:
+    """基于已验证 upstream 构造目标 URL，并断言 scheme/host/port 未变化。"""
+
+    base = URL(upstream)
+    if (
+        base.scheme != "http"
+        or base.host is None
+        or not _is_loopback_host(base.host)
+        or base.user is not None
+        or base.password is not None
+        or base.query_string
+        or base.fragment
+        or base.raw_path not in ("", "/")
+    ):
+        raise ValueError("upstream 必须是 http 回环 origin")
+    path = validate_request_path(raw_path)
+    try:
+        target = base.join(URL(path))
+    except Exception as exc:  # noqa: BLE001 - yarl 解析失败视为非法路径
+        raise ValueError("目标地址构造失败") from exc
+    if (
+        target.scheme != base.scheme
+        or target.host != base.host
+        or target.port != base.port
+        or target.fragment
+        or target.raw_path_qs != path
+    ):
+        raise ValueError("目标地址与已验证 upstream 不一致")
+    return str(target)
 
 
 def _default_client_factory(timeout: float) -> aiohttp.ClientSession:
@@ -269,6 +323,12 @@ class FrontProxy:
     async def _forward(
         self, engine: str, request: web.Request
     ) -> web.StreamResponse:
+        try:
+            validate_request_path(request.raw_path)
+        except ValueError:
+            return web.json_response(
+                {"error": "bad_request"}, status=400
+            )
         selection = await self._service.select_proxy_instance(
             engine, wait_s=self._select_wait_s
         )
@@ -389,7 +449,17 @@ class FrontProxy:
             return web.json_response(
                 {"error": "proxy_not_started"}, status=503
             )
-        target = f"{upstream}{request.raw_path}"
+        try:
+            target = build_upstream_target(upstream, request.raw_path)
+        except ValueError as exc:
+            LOGGER.warning(
+                "front proxy invalid target engine=%s: %s",
+                engine,
+                type(exc).__name__,
+            )
+            return web.json_response(
+                {"error": "bad_request"}, status=400
+            )
         headers = _copy_headers(request.headers, REQUEST_SKIP_HEADERS)
         data = (
             _iter_request_body(request) if request.can_read_body else None
