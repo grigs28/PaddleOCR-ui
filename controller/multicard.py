@@ -27,6 +27,8 @@ from controller.lease import (
 )
 from controller.multicard_config import CardSpecs
 from controller.service import (
+    DEFAULT_MAX_ACTIVITY_ENTRIES,
+    ActivityLimitError,
     EngineLoadTimeoutError,
     EngineNotLoadedError,
     LeaseWaitTimeoutError,
@@ -260,7 +262,14 @@ class MultiCardService:
         clock=None,
         sleep=None,
         http_get=None,
+        max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
     ) -> None:
+        if (
+            not isinstance(max_activity_entries, int)
+            or isinstance(max_activity_entries, bool)
+            or max_activity_entries <= 0
+        ):
+            raise ValueError("max_activity_entries 必须是正整数")
         self.settings = settings
         self.card_specs = card_specs
         self._lease_client = lease_client
@@ -285,6 +294,7 @@ class MultiCardService:
         self._waiters = {engine: 0 for engine in ENGINE_ORDER}
         self._request_slots: dict[tuple[str, str], int] = {}
         self._request_seen: dict[tuple[str, str], float] = {}
+        self._max_activity_entries = max_activity_entries
         self._allowed = AllowedConfig()
         self._config_last_attempt: float | None = None
         self._config_error: str | None = None
@@ -335,6 +345,36 @@ class MultiCardService:
             1 - self.settings.renew_at_ratio
         )
         return float(lease.expires_at) - margin
+
+    def _lease_identity_matches(
+        self, card: CardState, lease_id: str, lease_epoch: int
+    ) -> bool:
+        lease = card.lease
+        return (
+            lease is not None
+            and lease.lease_id == lease_id
+            and lease.epoch == lease_epoch
+        )
+
+    def _release_preconditions_locked(self, card: CardState) -> bool:
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state != "stopped":
+                return False
+            if (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            ):
+                return False
+            if (
+                slot.active != 0
+                or slot.active_rids
+                or slot.proxy_active != 0
+            ):
+                return False
+        if any(self._waiters[engine] > 0 for engine in ENGINE_ORDER):
+            return False
+        return True
 
     def _update_state_locked(self) -> None:
         if not self.settings.enabled:
@@ -392,7 +432,11 @@ class MultiCardService:
             card = self._cards.get(existing_gpu)
             if card is not None:
                 slot = card.slot(engine)
-                if slot.state == "ready" and card.lease is not None:
+                if (
+                    slot.state == "ready"
+                    and card.lease is not None
+                    and card.lease_state == "held"
+                ):
                     return slot
             self._request_slots.pop(key, None)
             self._request_seen.pop(key, None)
@@ -400,7 +444,7 @@ class MultiCardService:
         capacity = self.settings.instance_capacity
         candidates: list[tuple[int, int, EngineSlot]] = []
         for card in self._cards.values():
-            if card.lease is None:
+            if card.lease is None or card.lease_state != "held":
                 continue
             slot = card.slot(engine)
             if slot.state != "ready":
@@ -416,12 +460,42 @@ class MultiCardService:
     def _register_request_locked(
         self, engine: str, request_id: str, slot: EngineSlot
     ) -> None:
+        """统一登记/刷新 active request_id，校验卡 lease、实例状态与容量。"""
+
+        card = self._cards.get(slot.gpu)
+        if (
+            card is None
+            or card.slot(engine) is not slot
+            or slot.state != "ready"
+            or card.lease is None
+            or card.lease_state != "held"
+        ):
+            raise EngineNotLoadedError(
+                "引擎未加载或正在停止，请重新 ensure"
+            )
         key = (engine, request_id)
+        is_new_entry = key not in self._request_slots
+        if (
+            is_new_entry
+            and len(self._request_slots)
+            >= self._max_activity_entries
+        ):
+            raise ActivityLimitError("活动条目已达上限")
         old_gpu = self._request_slots.get(key)
+        if is_new_entry or old_gpu != slot.gpu:
+            target_active = slot.active
+            if request_id in slot.active_rids:
+                target_active -= 1
+            if target_active >= self.settings.instance_capacity:
+                raise EngineNotLoadedError(
+                    "目标引擎容量已满，请重新 ensure"
+                )
         if old_gpu is not None and old_gpu != slot.gpu:
             old_card = self._cards.get(old_gpu)
             if old_card is not None:
-                old_card.slot(engine).active_rids.discard(request_id)
+                old_slot = old_card.slot(engine)
+                old_slot.active_rids.discard(request_id)
+                old_slot.last_activity = self._now()
         now = self._now()
         slot.active_rids.add(request_id)
         slot.last_activity = now
@@ -584,7 +658,7 @@ class MultiCardService:
             slot = card.slot(engine)
             if slot.state not in ("waiting_lease", "loading", "ready"):
                 continue
-            if card.lease is not None or card.lease_state == "acquiring":
+            if card.lease_state in ("held", "acquiring"):
                 provided += 1
         while provided < needed:
             slot = self._pick_co_location_locked(engine, allowed)
@@ -622,7 +696,11 @@ class MultiCardService:
             card = self._cards.get(gpu)
             if card is None:
                 continue
+            if card.lease_state not in ("held", "acquiring"):
+                continue
             if card.lease is None and card.lease_state != "acquiring":
+                continue
+            if card.lease_state == "held" and card.lease is None:
                 continue
             slot = card.slot(engine)
             if slot.state != "stopped":
@@ -939,34 +1017,31 @@ class MultiCardService:
                     card = self._cards.get(gpu)
                     if card is not None:
                         candidate = card.slot(engine)
-                        if candidate.state == "ready":
+                        if (
+                            candidate.state == "ready"
+                            and card.lease is not None
+                            and card.lease_state == "held"
+                        ):
                             slot = candidate
+                        else:
+                            candidate.active_rids.discard(request_id)
+                            self._request_slots.pop(key, None)
+                            self._request_seen.pop(key, None)
                 if slot is None:
+                    # 未知 request_id 只允许 heartbeat 在已有实例且容量
+                    # 未满时恢复登记；start 必须先 ensure 登记。
+                    if phase != "heartbeat":
+                        raise EngineNotLoadedError(
+                            "请求未登记，请先 ensure"
+                        )
                     slot = self._find_ready_capacity_slot_locked(
                         engine, request_id
                     )
                     if slot is None:
-                        # heartbeat 可对已加载引擎恢复登记，但容量满或未加载
-                        # 时仍必须拒绝，由网关重新 ensure。
-                        for card in self._cards.values():
-                            candidate = card.slot(engine)
-                            if (
-                                candidate.state == "ready"
-                                and card.lease is not None
-                            ):
-                                slot = candidate
-                                break
-                    if slot is None:
                         raise EngineNotLoadedError(
-                            "引擎未加载或正在停止，请重新 ensure"
+                            "引擎未加载、容量已满或正在停止，请重新 ensure"
                         )
-                    self._register_request_locked(
-                        engine, request_id, slot
-                    )
-                else:
-                    slot.active_rids.add(request_id)
-                    slot.last_activity = now
-                    self._request_seen[key] = now
+                self._register_request_locked(engine, request_id, slot)
                 active_count = self._engine_active_count_locked(engine)
             else:
                 gpu = self._request_slots.pop(key, None)
@@ -1003,7 +1078,7 @@ class MultiCardService:
                 capacity = self.settings.instance_capacity
                 candidates: list[tuple[int, int, int, EngineSlot]] = []
                 for card in self._cards.values():
-                    if card.lease is None:
+                    if card.lease is None or card.lease_state != "held":
                         continue
                     slot = card.slot(engine)
                     if slot.state != "ready":
@@ -1154,25 +1229,32 @@ class MultiCardService:
                 )
             else:
                 async with self._lock:
-                    card.lease_error = _sanitize(
-                        f"renew_error_http_{status}"
-                        if status is not None
-                        else str(exc)
-                    )
-                    card.renew_retry_at = (
-                        now + float(self.settings.stop_retry_base_s)
-                    )
+                    if self._lease_identity_matches(
+                        card, lease.lease_id, lease.epoch
+                    ):
+                        card.lease_error = _sanitize(
+                            f"renew_error_http_{status}"
+                            if status is not None
+                            else str(exc)
+                        )
+                        card.renew_retry_at = (
+                            now
+                            + float(self.settings.stop_retry_base_s)
+                        )
             return
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 网络错误保留租约重试
             async with self._lock:
-                card.lease_error = _sanitize(
-                    f"{type(exc).__name__}: {exc}"
-                )
-                card.renew_retry_at = (
-                    now + float(self.settings.stop_retry_base_s)
-                )
+                if self._lease_identity_matches(
+                    card, lease.lease_id, lease.epoch
+                ):
+                    card.lease_error = _sanitize(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    card.renew_retry_at = (
+                        now + float(self.settings.stop_retry_base_s)
+                    )
             return
 
         if not isinstance(renewed, LeaseInfo) or (
@@ -1183,7 +1265,12 @@ class MultiCardService:
             return
 
         async with self._lock:
-            if card.lease is lease:
+            if (
+                card.lease_state == "held"
+                and self._lease_identity_matches(
+                    card, lease.lease_id, lease.epoch
+                )
+            ):
                 card.lease = renewed
                 card.lease_error = None
                 card.renew_at = self._compute_renew_at(renewed)
@@ -1373,28 +1460,32 @@ class MultiCardService:
             lease = card.lease
             if lease is None or card.lease_state != "held":
                 return False
-            for engine in ENGINE_ORDER:
-                slot = card.slot(engine)
-                if slot.state != "stopped":
-                    return False
-                if (
-                    slot.load_task is not None
-                    and not slot.load_task.done()
-                ):
-                    return False
             if (
                 card.release_retry_at is not None
                 and now < card.release_retry_at
             ):
                 return False
+            if not self._release_preconditions_locked(card):
+                return False
+            lease_id = lease.lease_id
+            lease_epoch = lease.epoch
+            # 预留 releasing，阻止并发 ensure/共卡/新卡选择该卡。
+            card.lease_state = "releasing"
+            card.lease_error = None
+            self._update_state_locked()
 
         try:
             used = await self._agent.gpu_used_mb(card.gpu)
         except asyncio.CancelledError:
+            await self._rollback_release(
+                card, lease_id, lease_epoch, clear_error=True
+            )
             raise
         except Exception as exc:  # noqa: BLE001 - GPU 查询失败不得退租
             await self._defer_release(
                 card,
+                lease_id,
+                lease_epoch,
                 now,
                 f"{type(exc).__name__}: {exc}",
                 gpu_free=None,
@@ -1407,25 +1498,59 @@ class MultiCardService:
             and not isinstance(used, bool)
             and used <= threshold
         )
+
+        # 锁内重新校验租约身份、槽状态、加载任务、活动与 waiter，
+        # 防止等待 GPU/release 期间被新请求使用后仍退租。
         async with self._lock:
             self._last_gpu_free = gpu_free
-        if not gpu_free:
-            await self._defer_release(card, now, "gpu_busy", gpu_free=False)
-            return False
+            valid = (
+                card.lease_state == "releasing"
+                and self._lease_identity_matches(
+                    card, lease_id, lease_epoch
+                )
+                and self._release_preconditions_locked(card)
+            )
+            if not valid:
+                self._rollback_release_locked(card, lease_id, lease_epoch)
+                if (
+                    card.lease is not None
+                    and self._lease_identity_matches(
+                        card, lease_id, lease_epoch
+                    )
+                ):
+                    card.lease_error = "release_aborted_busy"
+                self._update_state_locked()
+                return False
+            if not gpu_free:
+                self._defer_release_locked(
+                    card,
+                    lease_id,
+                    lease_epoch,
+                    now,
+                    "gpu_busy",
+                    gpu_free=False,
+                )
+                return False
 
         try:
             await self._lease_client.release(lease)
-        except LeaseConflict as exc:
+        except LeaseConflict:
             # 租约已不存在/已释放，本地清理即可。
-            await self._clear_card_lease(card, lease, error=None)
+            await self._clear_card_lease(
+                card, lease_id, lease_epoch, error=None
+            )
             return True
         except LeaseError as exc:
             status = getattr(exc, "status", None)
             if status in (404, 409):
-                await self._clear_card_lease(card, lease, error=None)
+                await self._clear_card_lease(
+                    card, lease_id, lease_epoch, error=None
+                )
                 return True
             await self._defer_release(
                 card,
+                lease_id,
+                lease_epoch,
                 now,
                 f"release_error_http_{status}"
                 if status is not None
@@ -1434,46 +1559,113 @@ class MultiCardService:
             )
             return False
         except asyncio.CancelledError:
+            await self._rollback_release(
+                card, lease_id, lease_epoch, clear_error=True
+            )
             raise
         except Exception as exc:  # noqa: BLE001
             await self._defer_release(
                 card,
+                lease_id,
+                lease_epoch,
                 now,
                 f"{type(exc).__name__}: {exc}",
                 gpu_free=True,
             )
             return False
 
-        await self._clear_card_lease(card, lease, error=None)
+        await self._clear_card_lease(
+            card, lease_id, lease_epoch, error=None
+        )
         return True
+
+    def _rollback_release_locked(
+        self, card: CardState, lease_id: str, lease_epoch: int
+    ) -> None:
+        if card.lease_state != "releasing":
+            return
+        if card.lease is None:
+            card.lease_state = "idle"
+        else:
+            card.lease_state = "held"
+
+    async def _rollback_release(
+        self,
+        card: CardState,
+        lease_id: str,
+        lease_epoch: int,
+        *,
+        clear_error: bool,
+    ) -> None:
+        async with self._lock:
+            if card.lease_state == "releasing":
+                self._rollback_release_locked(card, lease_id, lease_epoch)
+                if clear_error:
+                    card.lease_error = None
+                self._update_state_locked()
+
+    def _defer_release_locked(
+        self,
+        card: CardState,
+        lease_id: str,
+        lease_epoch: int,
+        now: float,
+        message: str,
+        *,
+        gpu_free: bool | None,
+    ) -> None:
+        if not self._lease_identity_matches(card, lease_id, lease_epoch):
+            if card.lease_state == "releasing" and card.lease is None:
+                card.lease_state = "idle"
+            if gpu_free is not None:
+                self._last_gpu_free = gpu_free
+            self._update_state_locked()
+            return
+        if card.lease_state == "releasing":
+            card.lease_state = "held"
+        base = float(self.settings.release_retry_base_s)
+        backoff = (
+            card.release_backoff_s
+            if card.release_backoff_s is not None
+            else base
+        )
+        card.lease_error = _sanitize(message)
+        card.release_retry_at = now + backoff
+        card.release_backoff_s = min(backoff * 2, MAX_BACKOFF_S)
+        if gpu_free is not None:
+            self._last_gpu_free = gpu_free
+        self._update_state_locked()
 
     async def _defer_release(
         self,
         card: CardState,
+        lease_id: str,
+        lease_epoch: int,
         now: float,
         message: str,
         *,
         gpu_free: bool | None,
     ) -> None:
         async with self._lock:
-            base = float(self.settings.release_retry_base_s)
-            backoff = (
-                card.release_backoff_s
-                if card.release_backoff_s is not None
-                else base
+            self._defer_release_locked(
+                card,
+                lease_id,
+                lease_epoch,
+                now,
+                message,
+                gpu_free=gpu_free,
             )
-            card.lease_error = _sanitize(message)
-            card.release_retry_at = now + backoff
-            card.release_backoff_s = min(backoff * 2, MAX_BACKOFF_S)
-            if gpu_free is not None:
-                self._last_gpu_free = gpu_free
-            self._update_state_locked()
 
     async def _clear_card_lease(
-        self, card: CardState, lease: LeaseInfo, *, error: str | None
+        self,
+        card: CardState,
+        lease_id: str,
+        lease_epoch: int,
+        *,
+        error: str | None,
     ) -> None:
         async with self._lock:
-            if card.lease is lease:
+            if self._lease_identity_matches(card, lease_id, lease_epoch):
                 card.lease = None
                 card.lease_state = "idle"
                 card.renew_at = None
@@ -1482,6 +1674,10 @@ class MultiCardService:
                 card.release_backoff_s = None
                 card.lease_error = error
                 card.last_error = None
+            elif card.lease_state == "releasing":
+                card.lease_state = (
+                    "idle" if card.lease is None else "held"
+                )
             self._update_state_locked()
 
     # --------------------------------------------------------------- cleanup

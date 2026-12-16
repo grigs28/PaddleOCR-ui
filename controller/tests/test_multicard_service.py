@@ -31,6 +31,7 @@ from controller.multicard import (
 )
 from controller.multicard_config import CardEngineSpec, CardSpec, CardSpecs
 from controller.service import (
+    ActivityLimitError,
     EngineNotLoadedError,
     ServiceDisabledError,
     WriteUnavailableError,
@@ -154,6 +155,21 @@ class FakeAgent:
         return self.used.get(gpu_index, 0)
 
 
+class BlockingGpuAgent(FakeAgent):
+    """gpu_used_mb 阻塞在事件上，用于构造退租期间并发 ensure 的 TOCTOU 窗口。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.allow = asyncio.Event()
+
+    async def gpu_used_mb(self, gpu_index=None) -> int:
+        self.calls.append(gpu_index)
+        self.started.set()
+        await self.allow.wait()
+        return self.used.get(gpu_index, 0)
+
+
 class FakeBackend:
     def __init__(self) -> None:
         self.started: list[str] = []
@@ -205,6 +221,7 @@ class ServiceHarness:
         agent=None,
         backend=None,
         center_config=None,
+        max_activity_entries: int | None = None,
     ) -> None:
         self.clock = FakeClock()
         self.settings = make_settings(**(settings_kwargs or {}))
@@ -233,6 +250,13 @@ class ServiceHarness:
                 return result
             return await healthy_getter(url)
 
+        service_kwargs = {
+            "clock": self.clock,
+            "sleep": asyncio.sleep,
+            "http_get": getter,
+        }
+        if max_activity_entries is not None:
+            service_kwargs["max_activity_entries"] = max_activity_entries
         self.service = MultiCardService(
             self.settings,
             self.card_specs,
@@ -240,9 +264,7 @@ class ServiceHarness:
             self.agent,
             self.backend,
             self.center_config,
-            clock=self.clock,
-            sleep=asyncio.sleep,
-            http_get=getter,
+            **service_kwargs,
         )
 
     async def start(self) -> MultiCardService:
@@ -508,6 +530,82 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.lease.release_calls, [])
         self.assertIsNotNone(service.snapshot()["cards"][0]["lease_id"])
 
+    async def test_release_reserves_card_and_aborts_when_ensure_arrives(self):
+        agent = BlockingGpuAgent()
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        h = ServiceHarness(
+            gpus=(0,), allowed=allowed, agent=agent
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.touch("vl", "req-1", "end")
+        h.clock.advance(6)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(agent.started.wait(), 2)
+        self.assertEqual(
+            service.snapshot()["cards"][0]["lease_state"], "releasing"
+        )
+
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "req-2", 5)
+        )
+        for _ in range(100):
+            if service._waiters["vl"] > 0:
+                break
+            await asyncio.sleep(0.005)
+        self.assertGreater(service._waiters["vl"], 0)
+
+        agent.allow.set()
+        await asyncio.wait_for(tick_task, 2)
+        await asyncio.wait_for(ensure_task, 2)
+
+        self.assertEqual(h.lease.release_calls, [])
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_state"], "held")
+        self.assertIsNotNone(card0["lease_id"])
+        self.assertEqual(card0["vl"]["state"], "ready")
+        self.assertEqual(card0["vl"]["active"], 1)
+
+    async def test_release_identity_mismatch_keeps_current_lease(self):
+        from controller.lease import LeaseInfo
+
+        agent = BlockingGpuAgent()
+        h = ServiceHarness(agent=agent)
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.touch("vl", "req-1", "end")
+        h.clock.advance(6)
+
+        tick_task = asyncio.create_task(service.tick())
+        await asyncio.wait_for(agent.started.wait(), 2)
+        card = service._cards[0]
+        original = card.lease
+        self.assertIsNotNone(original)
+        card.lease = LeaseInfo(
+            lease_id="lease-new",
+            epoch=original.epoch + 1,
+            server_id=original.server_id,
+            gpus=[0],
+            workers=1,
+            expires_at=original.expires_at + 100,
+            group_id=original.group_id,
+        )
+
+        agent.allow.set()
+        await asyncio.wait_for(tick_task, 2)
+
+        self.assertEqual(h.lease.release_calls, [])
+        card0 = service.snapshot()["cards"][0]
+        self.assertEqual(card0["lease_id"], "lease-new")
+        self.assertEqual(card0["lease_state"], "held")
+
 
 class ConfigAndLeaseLossTest(unittest.IsolatedAsyncioTestCase):
     async def test_center_config_failure_keeps_last_known_good(self):
@@ -752,15 +850,86 @@ class SnapshotAndTouchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["inflight"]["vl"], 0)
         self.assertEqual(snap["cards"][0]["vl"]["active"], 0)
 
-    async def test_touch_unknown_heartbeat_registers_when_loaded(self):
+    async def test_unknown_start_rejected_even_with_free_capacity(self):
+        h = ServiceHarness(settings_kwargs={"instance_capacity": 2})
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+
+        with self.assertRaises(EngineNotLoadedError):
+            await service.touch("vl", "req-9", "start")
+        self.assertEqual(service.snapshot()["inflight"]["vl"], 1)
+
+    async def test_unknown_heartbeat_requires_free_capacity(self):
         h = ServiceHarness()
         service = await h.start()
         await service.ensure("vl", "req-1", 5)
 
-        result = await service.touch("vl", "req-9", "heartbeat")
-        self.assertEqual(result["active_count"], 2)
-        await service.touch("vl", "req-9", "end")
+        with self.assertRaises(EngineNotLoadedError):
+            await service.touch("vl", "req-9", "heartbeat")
         self.assertEqual(service.snapshot()["inflight"]["vl"], 1)
+
+        h2 = ServiceHarness(settings_kwargs={"instance_capacity": 2})
+        service2 = await h2.start()
+        await service2.ensure("vl", "req-1", 5)
+        result = await service2.touch("vl", "req-9", "heartbeat")
+        self.assertEqual(result["active_count"], 2)
+        await service2.touch("vl", "req-9", "end")
+        self.assertEqual(service2.snapshot()["inflight"]["vl"], 1)
+
+    async def test_activity_limit_rejects_new_entries(self):
+        h = ServiceHarness(
+            settings_kwargs={"instance_capacity": 2},
+            max_activity_entries=1,
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+
+        with self.assertRaises(ActivityLimitError):
+            await service.ensure("vl", "req-2", 5)
+        with self.assertRaises(ActivityLimitError):
+            await service.touch("vl", "req-3", "heartbeat")
+        self.assertEqual(service.snapshot()["inflight"]["vl"], 1)
+        self.assertEqual(service.snapshot()["ensure_waiters"], 0)
+
+    async def test_tick_cleans_stale_activity_entries(self):
+        allowed = AllowedConfig(
+            server_id="server-70",
+            epoch=1,
+            revision=1,
+            vl_gpus=(0,),
+            v6_gpus=(0,),
+        )
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=allowed,
+            settings_kwargs={
+                "instance_capacity": 2,
+                "activity_stale_s": 10,
+                "idle_grace_s": 5,
+            },
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        await service.ensure("vl", "req-2", 5)
+        self.assertEqual(service.snapshot()["inflight"]["vl"], 2)
+
+        h.clock.advance(8)
+        await service.touch("vl", "req-1", "heartbeat")
+        h.clock.advance(5)
+        await service.tick()
+
+        snap = service.snapshot()
+        self.assertEqual(snap["inflight"]["vl"], 1)
+        self.assertEqual(snap["cards"][0]["vl"]["active"], 1)
+        # req-2 已被清理，end 幂等；req-1 仍在。
+        await service.touch("vl", "req-2", "end")
+        self.assertEqual(
+            service.snapshot()["inflight"]["vl"], 1
+        )
+        await service.touch("vl", "req-1", "end")
+        self.assertEqual(
+            service.snapshot()["inflight"]["vl"], 0
+        )
 
     async def test_touch_rejected_when_engine_not_loaded(self):
         h = ServiceHarness()
