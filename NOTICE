@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.0
+PaddleOCR Web UI v1.8.1
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,15 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-17  v1.8.1 控制器 0.3.1 租约后清卡：多卡与 legacy 控制器在拿到
+           租约后先确认/清空分配 GPU（CardCleaner + ImageHub 内部释放
+           接口，token 0600 文件、CA 安全加载、清卡预算锚定租约 TTL），
+           显存达标才加载模型；清卡失败/过期/取消不启动容器并释放租约；
+           共卡第二引擎不重复清卡；恢复 70 默认阈值 1024 与 VL vLLM 0.4；
+           70 自动清卡加载 v6/VL、共卡与 5562 推理复验通过；71 legacy
+           同步接入并修复关闭/迟到租约/fatal 状态；控制器测试 542 项通过。
+           未修改 Aster 源码、UI 业务逻辑或依赖；已 push 到
+           feature/preview-performance，未合并 master。
 2026-12-17  v1.8.0 独立 PaddleOCR 域控制器升级 0.3.0：新增多卡按需
            模式（PADDLEOCR_CTRL_MULTICARD=1），70 使用多卡、71 保持
            legacy 单卡；控制器从中心 /api/cluster/config 拉取 PADDLEOCR

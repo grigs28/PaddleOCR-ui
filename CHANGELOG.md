@@ -4,6 +4,18 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.1] - 2026-12-17
+
+### 变更
+- 租约后清卡（控制器 0.3.1）：多卡模式（70）与 legacy 单卡模式（71）在拿到租约后、启动任何模型容器前，通过 `CardCleaner` 先读取目标物理 GPU 已用显存；超过 `gpu_free_mb_threshold`（默认 1024 MiB）时调用本机受控清卡接口（70 为 ImageHub `POST https://127.0.0.1:5569/api/internal/image/release`，`X-Node-Token` 来自 0600 token 文件，CA 以安全方式一次加载）清空分配的 GPU，并轮询至显存达标后才加载模型；清卡失败/超时/取消/期间租约过期则不启动容器并释放刚拿到的租约（404/409 视为已释放；真实释放失败 fail-closed 保留租约并进入 error/degraded）。
+- 清卡配置：新增 `PADDLEOCR_CTRL_CARD_CLEANUP_URL`、`CARD_CLEANUP_TOKEN_FILE`、`CARD_CLEANUP_CA_FILE`、`CARD_CLEANUP_TIMEOUT_S`、`CARD_CLEANUP_WAIT_S`；未配置 URL 时 GPU 空闲可继续、被占用按 `card_occupied_no_cleaner` 拒绝加载（fail-closed），并忽略遗留的 CA/数值环境变量。
+- 安全与状态机加固：清卡预算与 HTTP 超时锚定租约剩余 TTL，开始在清卡前/后与容器启动前复核租约有效期；清卡/获取失败采用指数退避；同卡已持有租约时 VL/v6 共卡加载不重复清卡；多卡 error 卡使整体 `degraded`，新领租约要求两槽均 stopped 无残留，注入 http client 禁重定向，CA 安全读取禁符号链接/可写权限，错误码与 token 脱敏；legacy 修复关闭/取消期间存活 ensure 重启 acquire、无 waiter 迟到租约清卡/adopt、fatal 状态被覆盖等问题。
+- 70 验证：恢复默认释放阈值 `1024` 与 VL vLLM `gpu-memory-utilization: 0.4`（移除 16384/0.35 绕行）；预热 ImageHub qwen 占用 GPU0/1 后，控制器租到卡自动调用 ImageHub release 清卡（GPU0 17011→493 MiB）并加载 v6（4.35s）、VL（60.94s，0.4 可用）；VL+v6 共卡仅一条租约且不重复清卡；5562 网关真实 `/ocr` 与 `/layout-parsing` 推理均 200；空闲后停止容器并退租，最终 idle/leases 空/GPU 恢复空闲。71 legacy 同步接入清卡并完成测试/审查/部署验证。
+
+### 测试
+- 控制器 `python -m unittest discover -s controller/tests -t .`：**542 项通过**（legacy + 多卡，含清卡 14+5 项与 legacy 清卡/关闭/迟到租约等回归）。
+- 本轮仅改控制器与文档/版本常量，未修改 Aster 源码、UI 业务逻辑、后端 API 或依赖；已 push `feature/preview-performance`，未合并 master。
+
 ## [1.8.0] - 2026-12-17
 
 ### 变更
