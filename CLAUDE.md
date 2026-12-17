@@ -218,7 +218,7 @@ bash start.sh
 | PaddleOCR-VL（1.8） | `OCR_SERVICE_URL` | `http://localhost:5564` |
 | ACADxPDF（DWG↔PDF/DXF） | `ACAD_SERVICE_URL` / `ACAD_SERVICE_APIKEY` | `http://192.168.0.5:5557` |
 | PP-OCRv6 | `PPOCRV6_SERVICE_URL` / `PPOCRV6_ENABLED` | `http://192.168.0.71:5561` / 默认 `false` |
-| MinerU | `MINERU_SERVICE_URL` | `http://192.168.0.71:5555` |
+| MinerU | `MINERU_SERVICE_URL` | 代码默认 `http://192.168.0.71:5555`；08 生产指向 50 多服务器路由 `https://192.168.0.50:8443/mineru` |
 | OOS SSO | `YZ_LOGIN_URL` | `http://localhost:5551` |
 
 ## 注意事项

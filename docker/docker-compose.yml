@@ -14,10 +14,12 @@ services:
       - ../.env
     environment:
       - TZ=Asia/Shanghai
+      - SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     volumes:
       - ./data:/app/data
       - ../.env:/app/.env   # 管理面板在线配置直接写宿主机 .env，容器重建不丢
       - /etc/localtime:/etc/localtime:ro   # 容器时区与宿主机一致（UTC→CST）
+      - /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem:/etc/ssl/certs/ca-certificates.crt:ro  # 信任中心 50 TProxy CA
     restart: unless-stopped
     healthcheck:
       # 镜像未安装 curl，用 Python 自带的 urllib 做健康检查

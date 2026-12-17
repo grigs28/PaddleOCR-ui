@@ -48,6 +48,9 @@ Copyright (c) 2026 grigs28
            同步接入并修复关闭/迟到租约/fatal 状态；控制器测试 542 项通过。
            未修改 Aster 源码、UI 业务逻辑或依赖；已 push 到
            feature/preview-performance，未合并 master。
+           08 生产 WebUI 的 MinerU 已改为走中心 50 多服务器路由
+           https://192.168.0.50:8443/mineru，compose 挂载系统 CA 包并设置
+           SSL_CERT_FILE 以信任中心 TProxy CA；OCR/VL/v6 地址不变。
 2026-12-17  v1.8.0 独立 PaddleOCR 域控制器升级 0.3.0：新增多卡按需
            模式（PADDLEOCR_CTRL_MULTICARD=1），70 使用多卡、71 保持
            legacy 单卡；控制器从中心 /api/cluster/config 拉取 PADDLEOCR
