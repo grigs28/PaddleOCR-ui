@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from controller.lease import LeaseConflict, LeaseError
 from controller.service import (
     ControllerService,
     LeaseWaitTimeoutError,
+    OwnerMismatchError,
     ServiceError,
 )
 from controller.tests.test_service import (
@@ -240,6 +242,188 @@ class LegacyCleanupTest(ServiceTestBase):
             service.snapshot()["lease"]["lease_id"], "lease-1"
         )
 
+    async def test_release_error_retry_preserves_error_until_release_succeeds(
+        self,
+    ):
+        cleaner = FakeCleaner(
+            errors=[CardCleanupError("card_cleanup_busy")]
+        )
+        self.lease.release_queue = [RuntimeError("release failed 1")]
+        service = self.make_service(card_cleaner=cleaner)
+
+        with self.assertRaises(ServiceError):
+            await service.ensure("vl", "r1", 5)
+
+        snap = service.snapshot()
+        original_error = snap["last_error"]
+        self.assertEqual(snap["state"], "error")
+        self.assertEqual(snap["lease"]["lease_id"], "lease-1")
+        self.assertIn("card_cleanup_busy", original_error)
+        self.assertIn("release_failed", original_error)
+        self.assertEqual(self.engines.start_calls, [])
+
+        # error 状态下再次 release 失败：必须仍保持 error 且保留 lease。
+        self.lease.release_queue = [RuntimeError("release failed 2")]
+        operation_id = service.request_release(force=True)
+        await service.wait_operation(operation_id)
+
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "error")
+        self.assertEqual(snap["lease"]["lease_id"], "lease-1")
+        self.assertEqual(snap["last_error"], original_error)
+        self.assertEqual(self.engines.start_calls, [])
+        with self.assertRaises(ServiceError):
+            await service.ensure("vl", "r2", 5)
+        self.assertEqual(self.engines.start_calls, [])
+
+        # release 成功后恢复 idle，重新 ensure 会重新清卡并加载。
+        operation_id = service.request_release(force=True)
+        await service.wait_operation(operation_id)
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "idle")
+        self.assertIsNone(snap["lease"])
+
+        await service.ensure("vl", "r3", 30)
+        self.assertEqual(len(cleaner.calls), 2)
+        self.assertEqual(self.lease.acquire_calls, [600, 600])
+        self.assertEqual(self.engines.start_calls, ["vl"])
+
+    async def test_cleanup_cancel_preserves_owner_mismatch(self):
+        cleaner = FakeCleaner(block_event=asyncio.Event())
+        service = self.make_service(card_cleaner=cleaner)
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "r1", 600)
+        )
+        await asyncio.wait_for(cleaner.entered.wait(), 2)
+        service._enter_owner_mismatch("owner_mismatch")
+        acquire_task = service._acquire_task
+        self.assertIsNotNone(acquire_task)
+        acquire_task.cancel()
+        await asyncio.gather(acquire_task, return_exceptions=True)
+
+        with self.assertRaises(OwnerMismatchError):
+            await asyncio.wait_for(ensure_task, 2)
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "owner_mismatch")
+        self.assertEqual(snap["last_error"], "owner_mismatch")
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(len(self.lease.release_calls), 1)
+        self.assertEqual(self.engines.start_calls, [])
+
+    async def test_shutdown_during_cleanup_preserves_owner_mismatch(self):
+        cleaner = FakeCleaner(block_event=asyncio.Event())
+        service = self.make_service(card_cleaner=cleaner)
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "r1", 600)
+        )
+        await asyncio.wait_for(cleaner.entered.wait(), 2)
+        service._enter_owner_mismatch("owner_mismatch")
+        snap = await service.shutdown()
+
+        self.assertEqual(snap["state"], "owner_mismatch")
+        self.assertEqual(snap["last_error"], "owner_mismatch")
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(len(self.lease.release_calls), 1)
+        self.assertEqual(self.engines.start_calls, [])
+        with self.assertRaises(OwnerMismatchError):
+            await asyncio.wait_for(ensure_task, 2)
+
+    async def test_cleanup_failure_stops_retry_when_no_waiters(self):
+        block = asyncio.Event()
+        cleaner = FakeCleaner(
+            error=CardCleanupError("card_cleanup_busy"),
+            block_event=block,
+        )
+        service = self.make_service(card_cleaner=cleaner)
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        self.assertEqual(service.snapshot()["ensure_waiters"], 0)
+        acquire_task = service._acquire_task
+        self.assertIsNotNone(acquire_task)
+        block.set()
+        await asyncio.wait_for(
+            asyncio.gather(acquire_task, return_exceptions=True), 2
+        )
+
+        self.assertEqual(len(self.lease.acquire_calls), 1)
+        self.assertEqual(len(cleaner.calls), 1)
+        self.assertEqual(len(self.lease.release_calls), 1)
+        self.assertTrue(acquire_task.done())
+        snap = service.snapshot()
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["last_error"], "card_cleanup_busy")
+        self.assertEqual(self.engines.start_calls, [])
+
+    async def test_secret_cleanup_code_not_exposed_in_snapshot(self):
+        secret = "sk-secret-token-0123456789"
+        cleaner = FakeCleaner(error=CardCleanupError(secret))
+        service = self.make_service(card_cleaner=cleaner)
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        await self.yield_loop()
+
+        snap = service.snapshot()
+        self.assertEqual(snap["last_error"], "card_cleanup_failed")
+        self.assertNotIn(secret, json.dumps(snap))
+        self.assertEqual(self.engines.start_calls, [])
+
+    async def test_default_cleaner_occupied_gpu_fails_closed(self):
+        class OccupiedAgent(type(self.agent)):
+            def __init__(self, clock):
+                super().__init__(clock=clock)
+
+            async def gpu_used_mb(self, gpu_index):
+                return 2048
+
+        agent = OccupiedAgent(self.clock)
+        service = self.make_service(
+            agent=agent,
+            card_cleaner=CardCleaner("", None),
+        )
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        await self.yield_loop()
+
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertGreaterEqual(len(self.lease.release_calls), 1)
+        snap = service.snapshot()
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(
+            snap["last_error"], "card_occupied_no_cleaner"
+        )
+        self.assertNotIn(snap["state"], ("loading", "error"))
+
+    async def test_wait_for_fallback_uses_cleanup_wait_limit(self):
+        class SlowCleaner:
+            def __init__(self):
+                self.wait_values = []
+
+            async def prepare(
+                self, gpu, agent, threshold, *, wait_s=None
+            ):
+                self.wait_values.append(wait_s)
+                await asyncio.sleep(2)
+
+        cleaner = SlowCleaner()
+        settings = make_settings(card_cleanup_wait_s=0.05)
+        service = self.make_service(
+            settings=settings, card_cleaner=cleaner
+        )
+        lease = make_lease(self.clock, expires_in=3600)
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        code = await service._prepare_cleanup_after_acquire(lease)
+        elapsed = loop.time() - started
+
+        self.assertEqual(code, "card_cleanup_timeout")
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(cleaner.wait_values, [0.05])
+
     async def test_cleanup_cancellation_releases_lease_without_start(self):
         cleaner = FakeCleaner(block_event=asyncio.Event())
         service = self.make_service(card_cleaner=cleaner)
@@ -266,20 +450,45 @@ class LegacyCleanupTest(ServiceTestBase):
         cleaner = FakeCleaner(block_event=asyncio.Event())
         service = self.make_service(card_cleaner=cleaner)
         ensure_task = asyncio.create_task(
-            service.ensure("vl", "r1", 30)
+            service.ensure("vl", "r1", 600)
         )
         await asyncio.wait_for(cleaner.entered.wait(), 2)
         acquire_task = service._acquire_task
-        ensure_task.cancel()
-        await asyncio.gather(ensure_task, return_exceptions=True)
         await service.aclose()
 
+        with self.assertRaises(ServiceError) as ctx:
+            await asyncio.wait_for(ensure_task, 2)
+        self.assertEqual(ctx.exception.code, "closing")
         self.assertEqual(self.engines.start_calls, [])
+        self.assertEqual(len(self.lease.acquire_calls), 1)
+        self.assertEqual(len(cleaner.calls), 1)
         self.assertEqual(len(self.lease.release_calls), 1)
         snap = service.snapshot()
         self.assertIsNone(snap["lease"])
         self.assertEqual(snap["state"], "idle")
         self.assertEqual(snap["last_error"], "card_cleanup_cancelled")
+        self.assertTrue(acquire_task.done())
+
+    async def test_shutdown_during_cleanup_with_live_ensure_no_restart(self):
+        cleaner = FakeCleaner(block_event=asyncio.Event())
+        service = self.make_service(card_cleaner=cleaner)
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "r1", 600)
+        )
+        await asyncio.wait_for(cleaner.entered.wait(), 2)
+        acquire_task = service._acquire_task
+        snap = await service.shutdown()
+
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["last_error"], "card_cleanup_cancelled")
+        with self.assertRaises(ServiceError) as ctx:
+            await asyncio.wait_for(ensure_task, 2)
+        self.assertEqual(ctx.exception.code, "closing")
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertEqual(len(self.lease.acquire_calls), 1)
+        self.assertEqual(len(cleaner.calls), 1)
+        self.assertEqual(len(self.lease.release_calls), 1)
         self.assertTrue(acquire_task.done())
 
 
