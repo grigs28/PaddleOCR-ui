@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import re
 import uuid
@@ -28,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from controller.activity import ActivityRegistry
+from controller.card_cleanup import CardCleaner, CardCleanupError
 from controller.engines import (
     ENGINE_ORDER,
     V6_CONTAINER,
@@ -36,6 +38,7 @@ from controller.engines import (
 )
 from controller.lease import (
     MAX_EXPIRES_AT,
+    LeaseConflict,
     LeaseError,
     LeaseInfo,
     LeaseProtocolError,
@@ -60,6 +63,14 @@ STARTUP_PENDING_STATES = frozenset({"startup_incomplete", "takeover_pending"})
 ENGINE_LOADING_STATES = frozenset({"waiting_lease", "loading"})
 FATAL_ENGINE_STOP_ERRORS = frozenset({"stop_failed", "reconcile_failed"})
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+CLEANUP_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+def _safe_cleanup_code(value) -> str:
+    text = str(value) if value is not None else ""
+    if CLEANUP_CODE_RE.match(text):
+        return text
+    return "card_cleanup_failed"
 DEFAULT_MAX_ACTIVITY_ENTRIES = 10000
 SAFE_OPERATION_ERROR_CODES = frozenset(
     {"stop_failed", "gpu_busy", "reconcile_failed", "owner_mismatch"}
@@ -282,6 +293,7 @@ class ControllerService:
         owner_recheck_s: float = 30.0,
         max_activity_entries: int = DEFAULT_MAX_ACTIVITY_ENTRIES,
         recovery_guard=None,
+        card_cleaner: CardCleaner | None = None,
     ) -> None:
         if not isinstance(max_activity_entries, int) or max_activity_entries <= 0:
             raise ValueError("max_activity_entries 必须是正整数")
@@ -325,6 +337,7 @@ class ControllerService:
         self._recovery_guard = (
             recovery_guard if recovery_guard is not None else _NullRecoveryGuard()
         )
+        self._card_cleaner = card_cleaner
 
         self._engine_runtimes: dict[str, EngineRuntime] = {
             engine: EngineRuntime(engine) for engine in self._containers
@@ -598,6 +611,108 @@ class ControllerService:
             self._state = "acquiring"
         self._acquire_task = asyncio.create_task(self._run_acquire())
 
+    async def _call_cleanup_prepare(
+        self, wait_s: float, remaining_ttl: float
+    ) -> None:
+        prepare = self._card_cleaner.prepare
+        threshold = int(self.settings.gpu_free_mb_threshold)
+        kwargs: dict[str, float] = {}
+        try:
+            signature = inspect.signature(prepare)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is None:
+            kwargs["wait_s"] = wait_s
+        else:
+            params = signature.parameters
+            if "wait_s" in params:
+                kwargs["wait_s"] = wait_s
+            elif "max_wait_s" in params:
+                kwargs["max_wait_s"] = wait_s
+            elif any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            ):
+                kwargs["wait_s"] = wait_s
+        await asyncio.wait_for(
+            prepare(
+                self.settings.gpu,
+                self._agent,
+                threshold,
+                **kwargs,
+            ),
+            timeout=remaining_ttl,
+        )
+
+    async def _prepare_cleanup_after_acquire(
+        self, lease: LeaseInfo
+    ) -> str | None:
+        expiry = datetime.fromtimestamp(lease.expires_at, tz=timezone.utc)
+        now = self._now()
+        if now >= expiry:
+            return "lease_expired"
+        remaining_ttl = (expiry - now).total_seconds()
+        if remaining_ttl <= 0:
+            return "lease_expired"
+        wait_limit = min(
+            float(self.settings.card_cleanup_wait_s), remaining_ttl
+        )
+        try:
+            await self._call_cleanup_prepare(wait_limit, remaining_ttl)
+        except asyncio.TimeoutError:
+            return "card_cleanup_timeout"
+        except asyncio.CancelledError:
+            raise
+        except CardCleanupError as exc:
+            return _safe_cleanup_code(exc.code)
+        except Exception:  # noqa: BLE001 - 清卡异常不得绕过
+            return "card_cleanup_failed"
+        if self._now() >= expiry:
+            return "lease_expired"
+        return None
+
+    def _enter_cleanup_release_error(
+        self, lease: LeaseInfo, code: str
+    ) -> None:
+        safe = _safe_cleanup_code(code)
+        self._lease = lease
+        self._startup_stored = None
+        self._startup_pending_lease = None
+        self._renew_at = None
+        self._renew_not_before = None
+        self._renew_failed = False
+        self._state = "error"
+        self._last_error = f"{safe}; release_failed"
+        self._persist_state()
+
+    async def _discard_unadopted_lease(
+        self, lease: LeaseInfo, code: str
+    ) -> tuple[bool, bool]:
+        """释放刚拿到但未采用的租约；返回 (released, cancelled)。"""
+
+        released = False
+        try:
+            await self._lease_client.release(lease)
+            released = True
+        except asyncio.CancelledError:
+            self._enter_cleanup_release_error(lease, code)
+            return False, True
+        except LeaseConflict:
+            released = True
+        except LeaseError as exc:
+            if getattr(exc, "status", None) in (404, 409):
+                released = True
+        except Exception:  # noqa: BLE001 - 真实释放失败 fail-closed
+            released = False
+        if not released:
+            self._enter_cleanup_release_error(lease, code)
+            return False, False
+        self._lease = None
+        self._last_error = _safe_cleanup_code(code)
+        self._refresh_domain_state()
+        self._persist_state()
+        return True, False
+
     async def _run_acquire(self) -> None:
         deadline = self._now() + timedelta(seconds=self.settings.lease_wait_total_s)
         while True:
@@ -640,8 +755,46 @@ class ControllerService:
 
             if lease is None:
                 return
-            self._adopt_lease(lease)
-            return
+            if self._card_cleaner is None:
+                self._adopt_lease(lease)
+                return
+            lease_handled = False
+            try:
+                cleanup_code = await self._prepare_cleanup_after_acquire(
+                    lease
+                )
+                if cleanup_code is not None:
+                    released, cancelled = await self._discard_unadopted_lease(
+                        lease, cleanup_code
+                    )
+                    lease_handled = True
+                    if cancelled:
+                        raise asyncio.CancelledError()
+                    if not released:
+                        return
+                    await self._sleep(self._acquire_backoff_s)
+                    self._acquire_backoff_s = min(
+                        self._acquire_backoff_s * 2,
+                        self._renew_backoff_max_s,
+                    )
+                    continue
+                self._adopt_lease(lease)
+                return
+            except asyncio.CancelledError:
+                if not lease_handled:
+                    released, _ = await self._discard_unadopted_lease(
+                        lease, "card_cleanup_cancelled"
+                    )
+                    if released:
+                        self._state = "idle"
+                        self._last_error = "card_cleanup_cancelled"
+                        self._persist_state()
+                elif self._lease is None:
+                    # 已在失败退避期间取消：租约已释放，恢复 idle。
+                    self._state = "idle"
+                    self._last_error = "card_cleanup_cancelled"
+                    self._persist_state()
+                raise
 
     def _adopt_lease(self, lease: LeaseInfo) -> None:
         self._lease = lease

@@ -582,6 +582,7 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
         DEFAULT_RECOVERY_LOCK_FILE,
     )
     recovery_guard = RecoveryGuard(RecoveryLock(recovery_lock_path))
+    card_cleaner = _build_card_cleaner(settings, environ)
     service = ControllerService(
         settings,
         lease=lease,
@@ -598,6 +599,7 @@ def build_runtime(settings: ControllerSettings, environ=None) -> Runtime:
         stop_retry_base_s=settings.stop_retry_base_s,
         release_retry_base_s=settings.release_retry_base_s,
         recovery_guard=recovery_guard,
+        card_cleaner=card_cleaner,
     )
     return Runtime(
         service=service,
