@@ -455,7 +455,7 @@ class EnsureTest(ServiceTestBase):
         self.assertEqual(snapshot["engines"]["vl"]["inflight"], 0)
         self.assertEqual(service.activity.active_count(), 0)
 
-    async def test_shared_acquire_continues_after_request_wait_timeout(self):
+    async def test_late_acquire_without_waiter_is_released_not_adopted(self):
         self.lease.acquire_gate = asyncio.Event()
         service = self.make_service()
         with self.assertRaises(LeaseWaitTimeoutError):
@@ -463,12 +463,14 @@ class EnsureTest(ServiceTestBase):
         self.assertEqual(self.engines.start_calls, [])
         self.lease.acquire_gate.set()
         await self.yield_loop()
-        self.assertIsNotNone(service.snapshot()["lease"])
+        self.assertIsNone(service.snapshot()["lease"])
+        self.assertEqual(len(self.lease.release_calls), 1)
+        self.assertEqual(len(self.lease.acquire_calls), 1)
 
         snapshot = await service.ensure("vl", "r2", 5)
         self.assertEqual(snapshot["state"], "ready")
         self.assertEqual(self.engines.start_calls, ["vl"])
-        self.assertEqual(len(self.lease.acquire_calls), 1)
+        self.assertEqual(len(self.lease.acquire_calls), 2)
 
     async def test_engine_load_timeout_is_distinct(self):
         self.engines.start_queue = [EngineStartTimeout("vl", 900)]

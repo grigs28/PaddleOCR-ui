@@ -19,6 +19,7 @@ from controller.service import (
     ServiceError,
 )
 from controller.tests.test_service import (
+    FakeLeaseClient,
     ServiceTestBase,
     make_lease,
     make_settings,
@@ -242,6 +243,80 @@ class LegacyCleanupTest(ServiceTestBase):
             service.snapshot()["lease"]["lease_id"], "lease-1"
         )
 
+    async def test_late_acquire_after_timeout_no_cleaner_or_adopt(self):
+        self.lease.acquire_gate = asyncio.Event()
+        cleaner = FakeCleaner()
+        service = self.make_service(card_cleaner=cleaner)
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        acquire_task = service._acquire_task
+        self.lease.acquire_gate.set()
+        await asyncio.wait_for(acquire_task, 2)
+
+        self.assertEqual(cleaner.calls, [])
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertEqual(len(self.lease.release_calls), 1)
+        snap = service.snapshot()
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["last_error"], "card_cleanup_cancelled")
+
+    async def test_cleanup_success_after_timeout_releases_without_adopt(self):
+        block = asyncio.Event()
+        cleaner = FakeCleaner(block_event=block)
+        service = self.make_service(card_cleaner=cleaner)
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        self.assertEqual(len(cleaner.calls), 1)
+        acquire_task = service._acquire_task
+        block.set()
+        await asyncio.wait_for(acquire_task, 2)
+
+        self.assertEqual(len(cleaner.calls), 1)
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertEqual(len(self.lease.release_calls), 1)
+        snap = service.snapshot()
+        self.assertIsNone(snap["lease"])
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["last_error"], "card_cleanup_cancelled")
+
+    async def test_acquire_error_backoff_stops_when_no_waiters(self):
+        class FailThenBlockLease(FakeLeaseClient):
+            def __init__(self, clock):
+                super().__init__(clock)
+                self.first = True
+
+            async def acquire(self, wait_s: int):
+                self.acquire_calls.append(wait_s)
+                if self.first:
+                    self.first = False
+                    raise LeaseError("temporary network error")
+                await asyncio.Event().wait()
+
+        lease = FailThenBlockLease(self.clock)
+        cleaner = FakeCleaner()
+        service = self.make_service(
+            lease=lease, card_cleaner=cleaner
+        )
+
+        with self.assertRaises(LeaseWaitTimeoutError):
+            await service.ensure("vl", "r1", 1)
+        acquire_task = service._acquire_task
+        await asyncio.wait_for(
+            asyncio.gather(acquire_task, return_exceptions=True), 2
+        )
+
+        self.assertEqual(len(lease.acquire_calls), 1)
+        self.assertEqual(cleaner.calls, [])
+        self.assertEqual(lease.release_calls, [])
+        self.assertEqual(self.engines.start_calls, [])
+        self.assertTrue(acquire_task.done())
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "idle")
+        self.assertIsNone(snap["lease"])
+
     async def test_release_error_retry_preserves_error_until_release_succeeds(
         self,
     ):
@@ -271,6 +346,7 @@ class LegacyCleanupTest(ServiceTestBase):
         self.assertEqual(snap["state"], "error")
         self.assertEqual(snap["lease"]["lease_id"], "lease-1")
         self.assertEqual(snap["last_error"], original_error)
+        self.assertIsNone(snap["release_retry_at"])
         self.assertEqual(self.engines.start_calls, [])
         with self.assertRaises(ServiceError):
             await service.ensure("vl", "r2", 5)

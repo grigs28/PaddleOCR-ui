@@ -708,7 +708,7 @@ class ControllerService:
         self._persist_state()
 
     def _recover_cancelled_cleanup_state(self) -> None:
-        if self._state in FATAL_DOMAIN_STATES:
+        if self._state not in ("acquiring", "idle", "ready"):
             return
         self._state = "idle"
         self._last_error = "card_cleanup_cancelled"
@@ -737,16 +737,38 @@ class ControllerService:
             self._enter_cleanup_release_error(lease, code)
             return False, False
         self._lease = None
-        if self._state not in FATAL_DOMAIN_STATES:
+        if self._state in ("acquiring", "idle", "ready"):
             self._last_error = _safe_cleanup_code(code)
         self._refresh_domain_state()
         self._persist_state()
         return True, False
 
     def _stop_acquire_without_waiters(self) -> None:
-        if self._state not in FATAL_DOMAIN_STATES:
+        if self._state in ("acquiring", "idle", "ready"):
             self._state = "idle"
         self._persist_state()
+
+    def _should_stop_acquire_without_waiters(self) -> bool:
+        return (
+            self._ensure_waiters == 0
+            and not self._closing
+            and self._state not in FATAL_DOMAIN_STATES
+        )
+
+    async def _discard_lease_without_adopt(
+        self, lease: LeaseInfo, code: str = "card_cleanup_cancelled"
+    ) -> tuple[bool, bool]:
+        """释放未采用租约；非 fatal/非释放中状态恢复 idle。"""
+
+        released, cancelled = await self._discard_unadopted_lease(
+            lease, code
+        )
+        if released or cancelled:
+            if self._state in ("acquiring", "idle", "ready"):
+                self._state = "idle"
+                self._last_error = "card_cleanup_cancelled"
+                self._persist_state()
+        return released, cancelled
 
     async def _run_acquire(self) -> None:
         deadline = self._now() + timedelta(seconds=self.settings.lease_wait_total_s)
@@ -763,6 +785,9 @@ class ControllerService:
                 *BLOCKED_RELEASE_STATES,
             ):
                 return
+            if self._should_stop_acquire_without_waiters():
+                self._stop_acquire_without_waiters()
+                return
             now = self._now()
             if now >= deadline:
                 return
@@ -771,19 +796,34 @@ class ControllerService:
                     self.settings.lease_wait_chunk_s
                 )
             except LeaseWaitTimeout:
-                if self._closing or self._now() >= deadline:
+                if self._closing or self._state in FATAL_DOMAIN_STATES:
+                    return
+                if self._should_stop_acquire_without_waiters():
+                    self._stop_acquire_without_waiters()
+                    return
+                if self._now() >= deadline:
                     return
                 await self._sleep(self._poll_interval_s)
                 continue
             except asyncio.CancelledError:
                 raise
             except LeaseError:
+                if self._closing or self._state in FATAL_DOMAIN_STATES:
+                    return
+                if self._should_stop_acquire_without_waiters():
+                    self._stop_acquire_without_waiters()
+                    return
                 await self._sleep(self._acquire_backoff_s)
                 self._acquire_backoff_s = min(
                     self._acquire_backoff_s * 2, self._renew_backoff_max_s
                 )
                 continue
             except Exception:  # noqa: BLE001 - 可重试异常，退避后继续
+                if self._closing or self._state in FATAL_DOMAIN_STATES:
+                    return
+                if self._should_stop_acquire_without_waiters():
+                    self._stop_acquire_without_waiters()
+                    return
                 await self._sleep(self._acquire_backoff_s)
                 self._acquire_backoff_s = min(
                     self._acquire_backoff_s * 2, self._renew_backoff_max_s
@@ -792,11 +832,24 @@ class ControllerService:
 
             if lease is None:
                 return
-            if self._closing or self._state in FATAL_DOMAIN_STATES:
-                # 关闭或期间进入 fatal 状态：不采用迟到租约。
-                await self._discard_unadopted_lease(
+            if (
+                self._closing
+                or self._state in FATAL_DOMAIN_STATES
+                or self._state in BLOCKED_RELEASE_STATES
+            ):
+                # 关闭/ fatal / 释放中：不采用迟到租约。
+                _, cancelled = await self._discard_lease_without_adopt(
                     lease, "card_cleanup_cancelled"
                 )
+                if cancelled:
+                    raise asyncio.CancelledError()
+                return
+            if self._should_stop_acquire_without_waiters():
+                _, cancelled = await self._discard_lease_without_adopt(
+                    lease, "card_cleanup_cancelled"
+                )
+                if cancelled:
+                    raise asyncio.CancelledError()
                 return
             if self._card_cleaner is None:
                 self._adopt_lease(lease)
@@ -815,7 +868,11 @@ class ControllerService:
                         raise asyncio.CancelledError()
                     if not released:
                         return
-                    if self._closing or self._state in FATAL_DOMAIN_STATES:
+                    if (
+                        self._closing
+                        or self._state in FATAL_DOMAIN_STATES
+                        or self._state in BLOCKED_RELEASE_STATES
+                    ):
                         return
                     if self._ensure_waiters == 0:
                         self._stop_acquire_without_waiters()
@@ -825,14 +882,23 @@ class ControllerService:
                         self._acquire_backoff_s * 2,
                         self._renew_backoff_max_s,
                     )
-                    if self._closing or self._state in FATAL_DOMAIN_STATES:
+                    if (
+                        self._closing
+                        or self._state in FATAL_DOMAIN_STATES
+                        or self._state in BLOCKED_RELEASE_STATES
+                    ):
                         return
                     if self._ensure_waiters == 0:
                         self._stop_acquire_without_waiters()
                         return
                     continue
-                if self._closing or self._state in FATAL_DOMAIN_STATES:
-                    released, cancelled = await self._discard_unadopted_lease(
+                if (
+                    self._closing
+                    or self._state in FATAL_DOMAIN_STATES
+                    or self._state in BLOCKED_RELEASE_STATES
+                    or self._should_stop_acquire_without_waiters()
+                ):
+                    released, cancelled = await self._discard_lease_without_adopt(
                         lease, "card_cleanup_cancelled"
                     )
                     lease_handled = True
@@ -843,11 +909,9 @@ class ControllerService:
                 return
             except asyncio.CancelledError:
                 if not lease_handled:
-                    released, _ = await self._discard_unadopted_lease(
+                    await self._discard_lease_without_adopt(
                         lease, "card_cleanup_cancelled"
                     )
-                    if released:
-                        self._recover_cancelled_cleanup_state()
                 elif self._lease is None:
                     # 已在失败退避期间取消：租约已释放，恢复非 fatal 状态。
                     self._recover_cancelled_cleanup_state()
@@ -1595,9 +1659,13 @@ class ControllerService:
                 # fail-closed 等待运维，且进入 mismatch 时已取消既有 retry。
                 self._schedule_release_retry()
             if self._state == "owner_mismatch":
-                pass
+                if origin_fatal:
+                    self._release_retry_at = None
+                    self._cancel_release_retry()
             elif origin_fatal:
                 self._state = origin_state
+                self._release_retry_at = None
+                self._cancel_release_retry()
                 if origin_error is not None:
                     self._last_error = origin_error
             elif self._state in BLOCKED_RELEASE_STATES or self._state not in (
