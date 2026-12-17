@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
@@ -137,6 +138,26 @@ class ControllerSettings(BaseSettings):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @field_validator(
+        "card_cleanup_timeout_s",
+        "card_cleanup_wait_s",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_cleanup_numbers(cls, value):
+        """遗留非法超时/等待值归一回默认；配置 URL 时由入口基于原始 env 严格拒绝。"""
+
+        default = 30.0
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(number) or number <= 0:
+            return default
+        return number
 
     @field_validator("container_backend")
     @classmethod

@@ -2114,6 +2114,70 @@ class CardCleanupIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(card.acquire_backoff_s)
         self.assertIsNone(card.acquire_retry_at)
 
+    async def test_cleanup_wait_for_remaining_ttl_fallback(self):
+        class SlowCleaner:
+            async def prepare(
+                self, gpu, agent, threshold, *, wait_s=None
+            ):
+                await asyncio.sleep(0.3)
+
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            card_cleaner=SlowCleaner(),
+        )
+        h.lease.ttl_s = 0.05
+        service = await h.start()
+
+        async def tick_sleep(_seconds):
+            h.clock.advance(0.01)
+            await asyncio.sleep(0.005)
+
+        service._sleep = tick_sleep
+        ensure_task = asyncio.create_task(
+            service.ensure("vl", "req-1", 5)
+        )
+        for _ in range(200):
+            if h.lease.release_calls:
+                break
+            await asyncio.sleep(0.005)
+        ensure_task.cancel()
+        await asyncio.gather(ensure_task, return_exceptions=True)
+
+        self.assertEqual(h.backend.started, [])
+        self.assertEqual(len(h.lease.release_calls), 1)
+        card0 = service.snapshot()["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(card0["lease_error"], "card_cleanup_timeout")
+
+    async def test_slot_load_rechecks_lease_expiry_before_first_start(self):
+        h = ServiceHarness(
+            gpus=(0,),
+            allowed=self._single_card_allowed(),
+            settings_kwargs={"lease_ttl_s": 10},
+        )
+        service = await h.start()
+        await service.ensure("vl", "req-1", 5)
+        card = service._cards[0]
+        async with service._lock:
+            card.v6.state = "waiting_lease"
+        h.clock.advance(11)
+        started_before = list(h.backend.started)
+
+        await service._run_slot_load(
+            card, "v6", None, card.generation
+        )
+
+        self.assertEqual(h.backend.started, started_before)
+        snap = service.snapshot()
+        card0 = snap["cards"][0]
+        self.assertIsNone(card0["lease_id"])
+        self.assertEqual(card0["vl"]["state"], "stopped")
+        self.assertEqual(card0["v6"]["state"], "stopped")
+        self.assertEqual(card0["lease_state"], "idle")
+        self.assertEqual(h.lease.release_calls, [])
+
     async def test_cleanup_cancellation_releases_lease_and_starts_nothing(self):
         class WaitingCleaner:
             def __init__(self):

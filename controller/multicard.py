@@ -1101,9 +1101,17 @@ class MultiCardService:
             still_acquiring = card.lease_state == "acquiring"
         if still_acquiring:
             try:
-                await self._prepare_acquired_card(
-                    card, cleanup_wait_s
+                await asyncio.wait_for(
+                    self._prepare_acquired_card(
+                        card, cleanup_wait_s
+                    ),
+                    timeout=remaining_ttl,
                 )
+            except asyncio.TimeoutError:
+                await self._discard_acquired_lease(
+                    card, lease, "card_cleanup_timeout"
+                )
+                return
             except asyncio.CancelledError:
                 await self._discard_acquired_lease(
                     card, lease, "card_cleanup_cancelled"
@@ -1264,6 +1272,7 @@ class MultiCardService:
             except Exception:  # noqa: BLE001 - acquire 失败已记录到卡状态
                 pass
 
+        lease_expired = False
         async with self._lock:
             if card.generation != generation:
                 if slot.load_task is asyncio.current_task():
@@ -1283,11 +1292,20 @@ class MultiCardService:
                     slot.load_task = None
                 self._update_state_locked()
                 return
-            slot.state = "loading"
-            slot.healthy = False
-            slot.pending_stop = ()
-            slot.proxy_epoch += 1
-            self._update_state_locked()
+            if self._now() >= float(card.lease.expires_at):
+                # 置 loading / 首次 start 前再次确认租约未过期。
+                lease_expired = True
+                if slot.load_task is asyncio.current_task():
+                    slot.load_task = None
+            else:
+                slot.state = "loading"
+                slot.healthy = False
+                slot.pending_stop = ()
+                slot.proxy_epoch += 1
+                self._update_state_locked()
+        if lease_expired:
+            await self._handle_lease_lost(card, "lease_expired")
+            return
 
         spec = self._engine_spec(card.gpu, engine)
         started: list[str] = []

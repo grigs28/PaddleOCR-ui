@@ -17,6 +17,7 @@ import asyncio
 import fcntl
 import ipaddress
 import logging
+import math
 import os
 import signal
 import sys
@@ -352,7 +353,7 @@ def _cleanup_positive_float(
             value = float(raw)
         except ValueError as exc:
             raise ConfigError(f"{env_name} 必须是数字") from exc
-        if not (value > 0):
+        if not math.isfinite(value) or not (value > 0):
             raise ConfigError(f"{env_name} 必须大于 0")
         return value
     return float(getattr(settings, attr))

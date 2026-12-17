@@ -121,18 +121,25 @@ class ConfigTest(unittest.TestCase):
                     settings = ControllerSettings.from_env()
                 self.assertIsNone(settings.card_cleanup_token_file)
 
-    def test_invalid_cleanup_numeric_values_rejected(self):
-        for key, values in {
-            "PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S": ("0", "-1"),
-            "PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S": ("0", "-1"),
-        }.items():
+    def test_invalid_cleanup_numeric_values_normalized_without_url(self):
+        cases = {
+            "PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S": (
+                "card_cleanup_timeout_s",
+                ("0", "-1", "not-a-number"),
+            ),
+            "PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S": (
+                "card_cleanup_wait_s",
+                ("0", "-1", "not-a-number"),
+            ),
+        }
+        for key, (attr, values) in cases.items():
             for value in values:
                 with self.subTest(key=key, value=value):
                     with mock.patch.dict(
                         os.environ, {key: value}, clear=True
                     ):
-                        with self.assertRaises(ValueError):
-                            ControllerSettings.from_env()
+                        settings = ControllerSettings.from_env()
+                    self.assertEqual(getattr(settings, attr), 30.0)
 
 
 class CleanupUrlValidationTest(unittest.TestCase):
@@ -385,7 +392,9 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *args):
                 return False
 
-            async def post(self, url, json=None, headers=None):
+            async def post(
+                self, url, json=None, headers=None, timeout=None
+            ):
                 return mock.Mock(status_code=200)
 
         with mock.patch(
@@ -397,7 +406,7 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
                 "node-secret",
                 ca_file=str(ca_path),
                 timeout_s=12,
-                wait_s=3,
+                wait_s=30,
             )
             await cleaner.prepare(0, SequenceAgent([2048, 0]), 1024)
 
@@ -406,14 +415,19 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(calls[0]["verify"], cleaner._ssl_context)
         self.assertFalse(calls[0]["follow_redirects"])
         self.assertFalse(calls[0]["trust_env"])
-        self.assertEqual(calls[0]["timeout"], 12.0)
+        self.assertAlmostEqual(calls[0]["timeout"], 12.0, delta=0.1)
 
     async def test_injected_client_disables_redirects(self):
         calls = []
 
         class FakeClient:
             async def post(
-                self, url, json=None, headers=None, follow_redirects=None
+                self,
+                url,
+                json=None,
+                headers=None,
+                follow_redirects=None,
+                timeout=None,
             ):
                 calls.append(
                     {
@@ -421,6 +435,7 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
                         "json": json,
                         "headers": headers,
                         "follow_redirects": follow_redirects,
+                        "timeout": timeout,
                     }
                 )
                 return mock.Mock(status_code=200)
@@ -433,9 +448,131 @@ class CardCleanerPrepareTest(unittest.IsolatedAsyncioTestCase):
         await cleaner.prepare(0, SequenceAgent([2048, 0]), 1024)
         self.assertEqual(len(calls), 1)
         self.assertIs(calls[0]["follow_redirects"], False)
+        self.assertAlmostEqual(calls[0]["timeout"], 30.0, delta=0.1)
         self.assertEqual(
             calls[0]["headers"], {CLEANUP_TOKEN_HEADER: "node-secret"}
         )
+
+    async def test_post_timeout_capped_by_remaining_budget(self):
+        clock = FakeClock()
+
+        async def fake_sleep(seconds):
+            clock.advance(seconds)
+
+        class RecordingClient:
+            def __init__(self):
+                self.timeouts = []
+
+            async def post(
+                self,
+                url,
+                json=None,
+                headers=None,
+                follow_redirects=None,
+                timeout=None,
+            ):
+                self.timeouts.append(timeout)
+                return mock.Mock(status_code=200)
+
+        client = RecordingClient()
+        cleaner = CardCleaner(
+            "https://127.0.0.1:5569/release",
+            "node-secret",
+            http_client=client,
+            timeout_s=10,
+            wait_s=30,
+            clock=clock,
+            sleep=fake_sleep,
+        )
+        with self.assertRaises(CardCleanupError) as ctx:
+            await cleaner.prepare(
+                0, SequenceAgent([2048]), 1024, wait_s=0.75
+            )
+        self.assertEqual(ctx.exception.code, "card_cleanup_timeout")
+        self.assertEqual(client.timeouts, [0.75])
+        self.assertLessEqual(clock.now, 1000.75 + 1e-9)
+
+    async def test_slow_post_does_not_extend_polling_deadline(self):
+        clock = FakeClock()
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        class SlowClient:
+            def __init__(self):
+                self.timeouts = []
+
+            async def post(
+                self,
+                url,
+                json=None,
+                headers=None,
+                follow_redirects=None,
+                timeout=None,
+            ):
+                self.timeouts.append(timeout)
+                clock.advance(1.5)
+                return mock.Mock(status_code=200)
+
+        client = SlowClient()
+        cleaner = CardCleaner(
+            "https://127.0.0.1:5569/release",
+            "node-secret",
+            http_client=client,
+            timeout_s=30,
+            wait_s=30,
+            poll_interval_s=0.5,
+            clock=clock,
+            sleep=fake_sleep,
+        )
+        with self.assertRaises(CardCleanupError) as ctx:
+            await cleaner.prepare(
+                0, SequenceAgent([2048]), 1024, wait_s=2
+            )
+        self.assertEqual(ctx.exception.code, "card_cleanup_timeout")
+        self.assertEqual(client.timeouts, [2.0])
+        self.assertEqual(sleeps, [0.5])
+        self.assertLessEqual(clock.now, 1002.0 + 1e-9)
+
+    async def test_poll_sleep_clamped_to_remaining_deadline(self):
+        clock = FakeClock()
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        class FastClient:
+            async def post(
+                self,
+                url,
+                json=None,
+                headers=None,
+                follow_redirects=None,
+                timeout=None,
+            ):
+                return mock.Mock(status_code=200)
+
+        cleaner = CardCleaner(
+            "https://127.0.0.1:5569/release",
+            "node-secret",
+            http_client=FastClient(),
+            timeout_s=30,
+            wait_s=30,
+            poll_interval_s=1,
+            clock=clock,
+            sleep=fake_sleep,
+        )
+        with self.assertRaises(CardCleanupError) as ctx:
+            await cleaner.prepare(
+                0, SequenceAgent([2048]), 1024, wait_s=0.3
+            )
+        self.assertEqual(ctx.exception.code, "card_cleanup_timeout")
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.3, places=3)
+        self.assertLessEqual(clock.now, 1000.3 + 1e-9)
 
 
 class CleanupCaSecurityTest(unittest.TestCase):
@@ -468,8 +605,17 @@ class CleanupCaSecurityTest(unittest.TestCase):
                     load_cleanup_ca(str(self.ca))
 
     def test_rejects_unexpected_owner(self):
+        import stat as stat_module
+
+        euid = os.geteuid()
+        fake_uid = 54321 if euid != 54321 else 54322
+        info = mock.Mock(
+            st_mode=stat_module.S_IFREG | 0o644,
+            st_uid=fake_uid,
+            st_size=os.path.getsize(self.ca),
+        )
         with mock.patch(
-            "controller.card_cleanup.os.geteuid", return_value=12345
+            "controller.card_cleanup.os.fstat", return_value=info
         ):
             with self.assertRaises(ValueError):
                 load_cleanup_ca(str(self.ca))

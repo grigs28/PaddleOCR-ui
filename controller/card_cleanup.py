@@ -214,7 +214,14 @@ class CardCleaner:
             raise CardCleanupError("card_cleanup_failed_gpu")
         return used
 
-    async def _request_cleanup(self) -> None:
+    async def _request_cleanup(
+        self, timeout_s: float | None = None
+    ) -> None:
+        request_timeout = (
+            self._timeout_s
+            if timeout_s is None
+            else float(timeout_s)
+        )
         headers = {CLEANUP_TOKEN_HEADER: self._token or ""}
         try:
             if self._http_client is not None:
@@ -223,6 +230,7 @@ class CardCleaner:
                     json={},
                     headers=headers,
                     follow_redirects=False,
+                    timeout=request_timeout,
                 )
             else:
                 async with httpx.AsyncClient(
@@ -232,11 +240,14 @@ class CardCleaner:
                         else True
                     ),
                     follow_redirects=False,
-                    timeout=self._timeout_s,
+                    timeout=request_timeout,
                     trust_env=False,
                 ) as client:
                     response = await client.post(
-                        self._url, json={}, headers=headers
+                        self._url,
+                        json={},
+                        headers=headers,
+                        timeout=request_timeout,
                     )
         except asyncio.CancelledError:
             raise
@@ -259,19 +270,19 @@ class CardCleaner:
         gpu: int,
         agent,
         threshold: int,
-        wait_s: float | None = None,
+        deadline: float,
     ) -> None:
-        effective_wait = (
-            self._wait_s if wait_s is None else float(wait_s)
-        )
-        deadline = float(self._clock()) + effective_wait
         while True:
             used = await self._read_used(gpu, agent)
+            now = float(self._clock())
             if used <= threshold:
-                return
-            if float(self._clock()) >= deadline:
+                if now <= deadline:
+                    return
                 raise CardCleanupError("card_cleanup_timeout")
-            await self._sleep(self._poll_interval_s)
+            if now >= deadline:
+                raise CardCleanupError("card_cleanup_timeout")
+            remaining = deadline - now
+            await self._sleep(min(self._poll_interval_s, remaining))
 
     async def prepare(
         self,
@@ -299,12 +310,18 @@ class CardCleaner:
             ):
                 raise ValueError("wait_s/max_wait_s 不得为负数")
             effective_wait = min(effective_wait, float(value))
+        started = float(self._clock())
+        deadline = started + effective_wait
         used = await self._read_used(gpu, agent)
         if used <= threshold:
             return
         if not self._url:
             raise CardCleanupError("card_occupied_no_cleaner")
-        await self._request_cleanup()
+        remaining = deadline - float(self._clock())
+        if remaining <= 0:
+            raise CardCleanupError("card_cleanup_timeout")
+        request_timeout = min(self._timeout_s, remaining)
+        await self._request_cleanup(request_timeout)
         await self._wait_until_free(
-            gpu, agent, threshold, effective_wait
+            gpu, agent, threshold, deadline
         )

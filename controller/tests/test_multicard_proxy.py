@@ -1532,15 +1532,22 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
 
     def test_unconfigured_cleanup_ignores_leftover_env(self) -> None:
         env = self._env(
+            PADDLEOCR_CTRL_MULTICARD="1",
+            PADDLEOCR_CTRL_CARD_SPECS_FILE=str(self.cards_file),
             PADDLEOCR_CTRL_CARD_CLEANUP_CA_FILE=str(
                 self.tmp / "missing-ca.pem"
             ),
             PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S="-1",
             PADDLEOCR_CTRL_CARD_CLEANUP_WAIT_S="not-a-number",
         )
+        with mock.patch.dict(os.environ, env, clear=True):
+            settings = ControllerSettings.from_env()
+        self.assertEqual(settings.card_cleanup_timeout_s, 30.0)
+        self.assertEqual(settings.card_cleanup_wait_s, 30.0)
+        self.assertTrue(settings.multicard)
 
         async def scenario() -> None:
-            runtime = build_runtime(self._settings(), env)
+            runtime = build_runtime(settings, env)
             try:
                 cleaner = runtime.service._card_cleaner
                 self.assertEqual(cleaner._url, "")
@@ -1549,6 +1556,20 @@ class BuildRuntimeMulticardTest(unittest.TestCase):
                 await runtime.aclose()
 
         asyncio.run(scenario())
+
+        token = self._write_secret("imagehub-strict.token")
+        url = "https://127.0.0.1:5569/api/internal/image/release"
+        bad_env = self._env(
+            PADDLEOCR_CTRL_MULTICARD="1",
+            PADDLEOCR_CTRL_CARD_SPECS_FILE=str(self.cards_file),
+            PADDLEOCR_CTRL_CARD_CLEANUP_URL=url,
+            PADDLEOCR_CTRL_CARD_CLEANUP_TOKEN_FILE=str(token),
+            PADDLEOCR_CTRL_CARD_CLEANUP_TIMEOUT_S="not-a-number",
+        )
+        with mock.patch.dict(os.environ, bad_env, clear=True):
+            strict_settings = ControllerSettings.from_env()
+        with self.assertRaises(ConfigError):
+            build_runtime(strict_settings, bad_env)
 
     def test_takeover_ok_file_controls_multicard_write_gate(self) -> None:
         takeover_ok = self.tmp / "takeover.ok"
