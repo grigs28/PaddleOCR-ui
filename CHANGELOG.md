@@ -16,7 +16,7 @@
 
 ### 测试
 - 控制器 `python -m unittest discover -s controller/tests -t .`：**638 项通过**（新增 PA adopt/heartbeat/ingress/整卡 15 秒生命周期与多轮审查回归）。
-- 后端 `python -m unittest discover -s backend/tests -q`：**103 项通过**（1 项跳过；新增 WebUI API Key/白名单/重定向安全测试 25 项）。
+- 后端 `python -m unittest discover -s backend/tests -q`：**105 项通过**（1 项跳过；新增 WebUI API Key/白名单/重定向安全测试 25 项与 50 网关健康响应兼容测试）。
 - 未修改 Aster 源码、UI 业务逻辑或依赖版本；已 push `feature/preview-performance`，未合并 master。
 
 ## [1.8.1] - 2026-12-17
