@@ -14,8 +14,15 @@ class OCRClient:
 
     @property
     def base_url(self) -> str:
-        # 每次读取 settings：管理面板改地址后无需重建单例
-        return get_settings().ocr_service_url
+        # 每次读取 settings：管理面板改地址后无需重建单例；去尾斜杠避免拼接出 //
+        return get_settings().ocr_service_url.rstrip("/")
+
+    @staticmethod
+    def _auth_headers(settings=None) -> dict:
+        """PaddleOCR 服务鉴权头：仅当配置了 ocr_api_key 时附带 X-Api-Key。"""
+        settings = settings or get_settings()
+        key = str(getattr(settings, "ocr_api_key", "") or "").strip()
+        return {"X-Api-Key": key} if key else {}
 
     @property
     def _b64_chunk(self) -> int:
@@ -100,12 +107,15 @@ class OCRClient:
             retry_delay = 0.0
             retry_reason = ""
             try:
+                headers = self._auth_headers(settings)
+                post_kwargs = {
+                    "json": payload,
+                    "timeout": aiohttp.ClientTimeout(total=attempt_timeout),
+                }
+                if headers:
+                    post_kwargs["headers"] = headers
                 async with aiohttp.ClientSession() as client:
-                    async with client.post(
-                        url,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=attempt_timeout),
-                    ) as resp:
+                    async with client.post(url, **post_kwargs) as resp:
                         if resp.status == 200:
                             try:
                                 return await resp.json()
@@ -270,7 +280,7 @@ class OCRClient:
         payload = {"file": file_b64, "fileType": 0 if is_pdf else 1}
         # 与 VL 共用 503/504 退避重试与总预算，覆盖 5562 冷启动
         data = await self._post_json_with_retry(
-            f"{settings.ppocrv6_service_url}/ocr",
+            f"{settings.ppocrv6_service_url.rstrip('/')}/ocr",
             payload,
             timeout=900,
             service_label="PP-OCRv6",
@@ -310,10 +320,16 @@ class OCRClient:
     async def health_check(self) -> bool:
         """检查 OCR 服务健康状态"""
         try:
+            settings = get_settings()
+            get_kwargs = {
+                "timeout": aiohttp.ClientTimeout(total=settings.ocr_health_timeout),
+            }
+            headers = self._auth_headers(settings)
+            if headers:
+                get_kwargs["headers"] = headers
             async with aiohttp.ClientSession() as client:
                 async with client.get(
-                    f"{self.base_url}/health",
-                    timeout=aiohttp.ClientTimeout(total=get_settings().ocr_health_timeout),
+                    f"{self.base_url}/health", **get_kwargs,
                 ) as resp:
                     data = await resp.json()
                     return data.get("errorCode") == 0
