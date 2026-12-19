@@ -331,8 +331,17 @@ class OCRClient:
                 get_kwargs["headers"] = headers
             async with aiohttp.ClientSession() as client:
                 async with client.get(url, **get_kwargs) as resp:
+                    status = getattr(resp, "status", None)
+                    if isinstance(status, int) and not (200 <= status < 300):
+                        return False
                     data = await resp.json()
-                    return data.get("errorCode") == 0
+                    if not isinstance(data, dict):
+                        return False
+                    if "errorCode" in data:
+                        return data.get("errorCode") == 0
+                    # 新网关（Aster /paddleocr/health 等）返回 200 + 健康 JSON，
+                    # 无旧 PaddleX errorCode 字段。
+                    return True
         except Exception:
             return False
 

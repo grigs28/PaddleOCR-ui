@@ -589,5 +589,33 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ak-hidden", repr(res))
 
 
+    async def test_health_check_accepts_new_gateway_health_without_error_code(self):
+        calls = []
+        settings = _settings(ocr_api_key="ak-health-secret")
+        payload = {
+            "ok": True, "gateway": "0.4.0", "domain": "PADDLEOCR",
+            "controller": {"ok": True, "state": "idle"},
+            "engines_state": "known",
+            "engines": {"vl": {"ready": False, "state": "idle"},
+                        "v6": {"ready": False, "state": "idle"}},
+            "serving": 0, "waiting": 0, "oldest_wait_s": 0.0,
+        }
+        responses = [FakeResponse(200, payload=payload)]
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(calls, responses)):
+            self.assertTrue(await ocr_client.ocr_client.health_check())
+        self.assertEqual(calls[0]["url"], "https://192.168.0.50:8443/paddleocr/health")
+        self.assertEqual(calls[0]["kwargs"]["headers"], {"X-Api-Key": "ak-health-secret"})
+
+    async def test_health_check_non_2xx_with_error_code_zero_is_false(self):
+        calls = []
+        settings = _settings(ocr_api_key="ak-health-secret")
+        responses = [FakeResponse(500, payload={"errorCode": 0})]
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(calls, responses)):
+            self.assertFalse(await ocr_client.ocr_client.health_check())
+
 if __name__ == "__main__":
     unittest.main()
