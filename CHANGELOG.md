@@ -4,6 +4,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.2] - 2026-12-19
+
+### 变更
+- PaddleOCR 控制器升级 **0.4.0**，接入 Aster 0.40.21 PA 中心 placement/adopt 契约：PA 一张卡对应一份域级 GPU 组租约（`group_id = grp-` + `sha256(["PADDLEOCR", sorted(gpus)])[:40]`），VL/v6 共卡共享同一 `lease_id/epoch`；新增 `/api/cluster/lease/adopt` 客户端（严格 9 字段请求、canonical `lease_shape` 校验、not_admitted/普通错误语义、adopt 失败绝不回退 acquire）与模型级心跳（每 5s 上报 `models[]`，同卡 vl/v6 同 `group_id`、`placement_adopt=1/center_placement=1/available/loaded/actual_gpus` 等）。
+- 新增本机 5562 PA 入口 `controller/pa_ingress.py`（`PADDLEOCR_CTRL_INGRESS_LISTEN`，70/71 替代旧 Aster gateway）：解析 `X-Aster-Placement-*` 头 → adopt → 指定 GPU 组加载/排队 → 流式转发 VL `/layout-parsing` 与 v6 `/ocr`；保留 `/health` 兼容字段；非 placement 直连兼容现有 ensure/touch；严格路径/Host/回环 upstream/去逐跳头/禁重定向；错误脱敏且不泄漏令牌。
+- **整卡 VL/v6 生命周期**：`idle_grace_s` 上限放开到 300 秒（70/71 配 15 秒）；一张卡 VL/v6 均空闲满 15 秒 → 先停该卡全部容器（v6 再 VL 逆序）→ Agent 确认 `gpu_used_mb <= 1024` → 整组 release；任一阶段失败保留租约并指数退避持续重试直到最终退租（残余租约队列覆盖 adopt/清卡/orphan/error/stopping 等，404/409/410/Conflict 视为已释放）；其它卡不受影响；不依赖全局 waiters。
+- 独立审查与自动安全审查修复：残余租约永久 error 泄漏、placement reservation 唯一 key/重复计数、idle stop 取消状态恢复、stopping/releasing 预拒绝与慢 adopt RTT 保护、ensure 停止中等待重取、placement_active 与 direct ensure 容量、`lease_shape` 严格类型、非 2xx 状态分类、`/health` 异常结构、心跳绝对节拍、IPv6 校验等。
+- 08 WebUI 支持 Aster API Key：新增 `OCR_API_KEY` 与不可在线编辑的 `OCR_API_ALLOWED_ORIGINS`（默认 `https://192.168.0.50:8443`），仅 HTTPS 且 origin 命中白名单才附带 `X-Api-Key`，PA 请求/健康检查/管理面板测试连接统一处理并禁重定向；`.env` 可将 `OCR_SERVICE_URL`/`PPOCRV6_SERVICE_URL` 指向 `https://192.168.0.50:8443/paddleocr`。
+- 71 切换为与 70 相同的多卡控制器模式（`PADDLEOCR_CTRL_MULTICARD=1`、cards.json、停用 legacy watchdog/Aster gateway、15 秒整卡空闲）；部署与验证记录见 `docs/superpowers/2026-12-19-PaddleOCR-PA接入50验证记录.md`；Aster 侧配合事项（Agent 签名清单 5562、节点 BFF PA 心跳 `models[]` 覆盖、API Key、nginx/64MiB/900s 限制）见外部文档《PaddleOCR 接入 Aster 0.40.21：节点侧改造与 Aster 侧待配合事项》。
+
+### 测试
+- 控制器 `python -m unittest discover -s controller/tests -t .`：**638 项通过**（新增 PA adopt/heartbeat/ingress/整卡 15 秒生命周期与多轮审查回归）。
+- 后端 `python -m unittest discover -s backend/tests -q`：**103 项通过**（1 项跳过；新增 WebUI API Key/白名单/重定向安全测试 25 项）。
+- 未修改 Aster 源码、UI 业务逻辑或依赖版本；已 push `feature/preview-performance`，未合并 master。
+
 ## [1.8.1] - 2026-12-17
 
 ### 变更

@@ -21,7 +21,7 @@ from unittest import mock
 import httpx
 
 from controller.card_cleanup import CardCleaner, CardCleanupError
-from controller.center_config import AllowedConfig
+from controller.center_config import AllowedConfig, make_group_id
 from controller.config import ControllerSettings
 from controller.lease import (
     LeaseConflict,
@@ -330,7 +330,7 @@ class EnsureRoutingTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "wait_s": 5,
                     "gpus": [0],
-                    "group_id": "paddleocr-gpu-0",
+                    "group_id": make_group_id("PADDLEOCR", [0]),
                 }
             ],
         )
@@ -377,7 +377,8 @@ class EnsureRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(h.lease.acquire_calls), 1)
         self.assertEqual(h.lease.acquire_calls[0]["gpus"], [0])
         self.assertEqual(
-            h.lease.acquire_calls[0]["group_id"], "paddleocr-gpu-0"
+            h.lease.acquire_calls[0]["group_id"],
+            make_group_id("PADDLEOCR", [0]),
         )
         self.assertEqual(
             h.backend.started, ["c0-vl-a", "c0-vl-b", "c0-v6"]
@@ -471,7 +472,10 @@ class MultiCardConcurrencyTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             [call["group_id"] for call in h.lease.acquire_calls],
-            ["paddleocr-gpu-0", "paddleocr-gpu-1"],
+            [
+                make_group_id("PADDLEOCR", [0]),
+                make_group_id("PADDLEOCR", [1]),
+            ],
         )
         self.assertEqual(
             h.backend.started,
@@ -605,6 +609,7 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         )
         service = await h.start()
         await service.ensure("vl", "req-1", 5)
+        first_lease_id = service.snapshot()["cards"][0]["lease_id"]
         await service.touch("vl", "req-1", "end")
         agent.block = True
         h.clock.advance(6)
@@ -628,10 +633,13 @@ class IdleReleaseTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(tick_task, 2)
         await asyncio.wait_for(ensure_task, 2)
 
-        self.assertEqual(h.lease.release_calls, [])
+        # 新契约：释放/停止期间不回退释放；等待者在卡释放后重新 acquire。
+        self.assertEqual(len(h.lease.release_calls), 1)
+        self.assertEqual(len(h.lease.acquire_calls), 2)
         card0 = service.snapshot()["cards"][0]
         self.assertEqual(card0["lease_state"], "held")
         self.assertIsNotNone(card0["lease_id"])
+        self.assertNotEqual(card0["lease_id"], first_lease_id)
         self.assertEqual(card0["vl"]["state"], "ready")
         self.assertEqual(card0["vl"]["active"], 1)
 
@@ -1461,7 +1469,9 @@ class SnapshotAndTouchTest(unittest.IsolatedAsyncioTestCase):
             "v6",
         ):
             self.assertIn(key, card0)
-        self.assertEqual(card0["group_id"], "paddleocr-gpu-0")
+        self.assertEqual(
+            card0["group_id"], make_group_id("PADDLEOCR", [0])
+        )
         self.assertEqual(card0["epoch"], 3)
         self.assertIsNotNone(card0["expires_at"])
         for engine in ("vl", "v6"):

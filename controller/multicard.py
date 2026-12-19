@@ -1,15 +1,22 @@
 """多卡按需控制器核心。
 
-每张物理卡一个独立单卡租约（``group_id = "paddleocr-gpu-<gpu>"``），
-每卡最多 1 个 VL + 1 个 v6 实例，可共卡；按需加载、空闲回收，
-只有实例全部停止且 GPU 显存达标后才释放该卡租约。
+每张物理卡一个独立域级单卡租约（``group_id = grp-<sha256>``，与中心
+0.40.x PA 域级算法一致），每卡最多 1 个 VL + 1 个 v6 实例，可共卡；
+按需加载、整卡空闲回收：两引擎都空闲满 ``idle_grace_s`` 后先停 v6 再逆序
+停 VL 容器，只有全部实例停止且 GPU 显存达标后才释放该卡租约。
+
+支持中心 PA placement adopt（``POST /api/cluster/lease/adopt``）并上报模型级
+心跳；placement 流量绝不回退 acquire(default)。
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import math
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,8 +26,14 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from controller import __version__ as CONTROLLER_VERSION
 from controller.card_cleanup import CardCleaner, CardCleanupError
-from controller.center_config import AllowedConfig
+from controller.center_config import (
+    AllowedConfig,
+    lease_shape_for_gpus,
+    make_group_id,
+    placement_group_id,
+)
 from controller.lease import (
     LeaseConflict,
     LeaseError,
@@ -40,6 +53,7 @@ from controller.service import (
     WriteUnavailableError,
 )
 
+LOGGER = logging.getLogger("paddleocr.controller.multicard")
 ENGINE_ORDER = ("vl", "v6")
 ALLOWED_TOUCH_PHASES = frozenset({"start", "heartbeat", "end"})
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -48,6 +62,9 @@ RUNNING_STATES = frozenset({"running", "restarting"})
 CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 POLL_INTERVAL_S = 0.02
 HEALTH_POLL_INTERVAL_S = 1.0
+PLACEMENT_ID_RE = re.compile(r"plc_[A-Za-z0-9._:-]{1,127}")
+IDLE_STOP_ENGINE_ORDER = ("v6", "vl")
+RUNNING_OR_PAUSED_STATES = frozenset({"running", "restarting", "paused"})
 HEALTH_HTTP_TIMEOUT_S = 5.0
 DOCKER_CMD_TIMEOUT_S = 60.0
 MAX_ERROR_LEN = 200
@@ -68,6 +85,65 @@ class ContainerBackendError(ServiceError):
 
 class StartupFailedError(ServiceError):
     code = "startup_failed"
+
+
+class PlacementError(ServiceError):
+    """placement 路径错误；入口层按 ``http_status``/``code`` 映射脱敏响应。"""
+
+    code = "placement_unavailable"
+    http_status = 503
+
+
+class PlacementRejectedError(PlacementError):
+    code = "placement_rejected"
+    http_status = 400
+
+
+class PlacementNotAdmittedError(PlacementError):
+    """adopt 前失败/拒绝或中心明确拒绝：入口层返回严格 not_admitted。
+
+    ``executed`` 恒为 False（节点尚未 adopt/执行），``retryable`` 对应
+    ``X-Aster-Not-Admitted-Retryable``。中心网络超时/断连不得使用此异常。
+    """
+
+    code = "not_admitted"
+    http_status = 400
+
+    def __init__(
+        self,
+        message: str = "not_admitted",
+        *,
+        http_status: int = 400,
+        retryable: bool = False,
+        placement_id: str = "",
+    ) -> None:
+        self.http_status = int(http_status)
+        self.retryable = bool(retryable)
+        self.placement_id = str(placement_id or "")
+        self.executed = False
+        super().__init__(message, code="not_admitted")
+
+
+class PlacementConflictError(PlacementError):
+    code = "placement_conflict"
+    http_status = 409
+
+
+class PlacementUnavailableError(PlacementError):
+    code = "placement_unavailable"
+    http_status = 503
+
+
+class PlacementTimeoutError(PlacementError):
+    code = "placement_timeout"
+    http_status = 504
+
+
+class PlacementAdoptError(PlacementError):
+    """中心 adopt 失败；保留稳定 code/status，不携带中心正文或令牌。"""
+
+    code = "placement_unavailable"
+    http_status = 503
 
 
 class _StopCancelled(Exception):
@@ -210,6 +286,9 @@ class EngineSlot:
     healthy: bool = False
     active_rids: set[str] = field(default_factory=set)
     proxy_active: int = 0
+    # placement 路径的转发占用与等待队列（不与 ensure/代理预约混用）。
+    placement_active: set[str] = field(default_factory=set)
+    pending_placements: dict[str, float] = field(default_factory=dict)
     # 实例代次：租约丢失/清理/重新加载时递增，代理释放需匹配代次。
     proxy_epoch: int = 0
     last_activity: float | None = None
@@ -228,8 +307,12 @@ class EngineSlot:
     @property
     def active(self) -> int:
         # ensure 登记的 active_rids 与代理转发期间的 proxy_active 对应同一批
-        # 请求的预约/转发阶段，容量按两者较大值计算，避免同一请求重复计数。
-        return max(len(self.active_rids), self.proxy_active)
+        # 请求的预约/转发阶段，容量按两者较大值计算，避免同一请求重复计数；
+        # placement_active 是独立的已获容量转发请求，需累加。
+        return (
+            max(len(self.active_rids), self.proxy_active)
+            + len(self.placement_active)
+        )
 
     def summary(self) -> dict:
         return {
@@ -239,6 +322,8 @@ class EngineSlot:
             "active": self.active,
             "active_requests": len(self.active_rids),
             "proxy_active": self.proxy_active,
+            "placement_active": len(self.placement_active),
+            "pending_placements": len(self.pending_placements),
             "last_error": self.last_error,
         }
 
@@ -259,6 +344,30 @@ class ProxySelection:
 
 
 @dataclass
+class PlacementReservation:
+    """placement 请求在某卡槽位取得的转发占用；释放需匹配代次与 token。"""
+
+    engine: str
+    gpu: int
+    epoch: int
+    token: str
+    lease_id: str
+    lease_epoch: int
+
+
+@dataclass
+class ResidualLease:
+    """待释放残余租约的持久内存重试记录（不随卡状态丢失）。"""
+
+    lease: LeaseInfo
+    reason: str
+    card_gpu: int | None = None
+    retry_at: float | None = None
+    backoff_s: float | None = None
+    attempts: int = 0
+
+
+@dataclass
 class CardState:
     gpu: int
     group_id: str
@@ -276,6 +385,10 @@ class CardState:
     acquire_retry_at: float | None = None
     last_error: str | None = None
     generation: int = 0
+    # 确保等待者登记到卡：engine -> {waiter_key: since}，用于空闲/释放判定与心跳 queue。
+    pending_ensure: dict[str, dict[object, float]] = field(default_factory=dict)
+    # 已进入 adopt RTT、尚未绑定/登记的 in-flight placement 请求数（阻止空闲停止/退租）。
+    adopting_inflight: int = 0
 
     def slot(self, engine: str) -> EngineSlot:
         if engine == "vl":
@@ -345,13 +458,19 @@ class MultiCardService:
         self._cards: dict[int, CardState] = {
             gpu: CardState(
                 gpu=gpu,
-                group_id=f"paddleocr-gpu-{gpu}",
+                group_id=make_group_id(settings.domain, [gpu]),
                 vl=EngineSlot("vl", gpu),
                 v6=EngineSlot("v6", gpu),
             )
             for gpu in sorted(card_specs.cards)
         }
+        self._adopt_locks: dict[int, asyncio.Lock] = {
+            gpu: asyncio.Lock() for gpu in self._cards
+        }
         self._waiters = {engine: 0 for engine in ENGINE_ORDER}
+        self._waiter_since: dict[str, list[float]] = {
+            engine: [] for engine in ENGINE_ORDER
+        }
         self._request_slots: dict[tuple[str, str], int] = {}
         self._request_seen: dict[tuple[str, str], float] = {}
         self._max_activity_entries = max_activity_entries
@@ -364,6 +483,11 @@ class MultiCardService:
         self._lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
         self._closed = False
+        self._heartbeat_error: str | None = None
+        self._heartbeat_ok_at: float | None = None
+        self._residual_leases: dict[tuple[str, int], ResidualLease] = {}
+        self._adopts_idle = asyncio.Event()
+        self._adopts_idle.set()
 
     # ------------------------------------------------------------- utilities
     def _now(self) -> float:
@@ -430,7 +554,76 @@ class MultiCardService:
             and lease.epoch == lease_epoch
         )
 
+    def _card_pending_work_locked(self, card: CardState) -> bool:
+        if int(card.adopting_inflight) > 0:
+            return True
+        if any(
+            card.pending_ensure.get(engine)
+            for engine in ENGINE_ORDER
+        ):
+            return True
+        for engine in ENGINE_ORDER:
+            if card.slot(engine).pending_placements:
+                return True
+        return False
+
+    def _card_accepting_new_work_locked(self, card: CardState) -> bool:
+        """卡当前可接新工作（租约 held 且未在停止/退租/退避中）。"""
+
+        if self._closed or not self.settings.enabled:
+            return False
+        if not self._write_allowed():
+            return False
+        if card.lease is None or card.lease_state != "held":
+            return False
+        if card.release_retry_at is not None:
+            return False
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state in ("stopping", "stop_failed", "failed"):
+                return False
+        return True
+
+    def _slot_has_activity_locked(self, slot: EngineSlot) -> bool:
+        return bool(
+            slot.active != 0
+            or slot.active_rids
+            or slot.proxy_active != 0
+            or slot.placement_active
+            or slot.pending_placements
+            or (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            )
+        )
+
+    def _card_idle_for_stop_locked(self, card: CardState) -> bool:
+        """整卡两槽均无活动/等待/加载/错误且租约 held 或正在卡级停止。"""
+
+        if card.lease is None:
+            return False
+        if card.lease_state not in ("held", "stopping"):
+            return False
+        if card.release_retry_at is not None:
+            return False
+        if self._card_pending_work_locked(card):
+            return False
+        allowed_states = (
+            ("ready", "stopped", "stop_failed", "failed")
+            if card.lease_state == "stopping"
+            else ("ready", "stopped")
+        )
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state not in allowed_states:
+                return False
+            if self._slot_has_activity_locked(slot):
+                return False
+        return True
+
     def _release_preconditions_locked(self, card: CardState) -> bool:
+        if self._card_pending_work_locked(card):
+            return False
         for engine in ENGINE_ORDER:
             slot = card.slot(engine)
             if slot.state != "stopped":
@@ -444,10 +637,10 @@ class MultiCardService:
                 slot.active != 0
                 or slot.active_rids
                 or slot.proxy_active != 0
+                or slot.placement_active
+                or slot.pending_placements
             ):
                 return False
-        if any(self._waiters[engine] > 0 for engine in ENGINE_ORDER):
-            return False
         return True
 
     def _update_state_locked(self) -> None:
@@ -476,7 +669,12 @@ class MultiCardService:
             slot.state in ("waiting_lease", "loading", "stopping")
             for slot in slots
         ) or any(
-            card.lease_state == "acquiring"
+            card.lease_state in (
+                "acquiring",
+                "adopting",
+                "releasing",
+                "stopping",
+            )
             for card in self._cards.values()
         )
         if pending:
@@ -500,7 +698,7 @@ class MultiCardService:
     ) -> int:
         allowed_set = set(allowed)
         return sum(
-            len(card.slot(engine).active_rids)
+            card.slot(engine).active
             for card in self._cards.values()
             if card.gpu in allowed_set
         )
@@ -528,8 +726,7 @@ class MultiCardService:
                 slot = card.slot(engine)
                 if (
                     slot.state == "ready"
-                    and card.lease is not None
-                    and card.lease_state == "held"
+                    and self._card_accepting_new_work_locked(card)
                 ):
                     return slot
             self._request_slots.pop(key, None)
@@ -541,7 +738,7 @@ class MultiCardService:
         for card in self._cards.values():
             if card.gpu not in allowed:
                 continue
-            if card.lease is None or card.lease_state != "held":
+            if not self._card_accepting_new_work_locked(card):
                 continue
             slot = card.slot(engine)
             if slot.state != "ready":
@@ -564,8 +761,7 @@ class MultiCardService:
             card is None
             or card.slot(engine) is not slot
             or slot.state != "ready"
-            or card.lease is None
-            or card.lease_state != "held"
+            or not self._card_accepting_new_work_locked(card)
         ):
             raise EngineNotLoadedError(
                 "引擎未加载或正在停止，请重新 ensure"
@@ -607,6 +803,8 @@ class MultiCardService:
                 self._request_seen.pop(key, None)
         slot.active_rids.clear()
         slot.proxy_active = 0
+        slot.placement_active.clear()
+        slot.pending_placements.clear()
         slot.proxy_epoch += 1
 
     # ------------------------------------------------------------ config pull
@@ -734,8 +932,11 @@ class MultiCardService:
             raise ValueError("wait_s 必须是正整数")
         self._require_write()
 
+        waiter_key = object()
+        reserved_since: dict[int, float] = {}
         async with self._lock:
             self._waiters[engine] += 1
+            self._waiter_since.setdefault(engine, []).append(self._now())
         deadline = self._now() + wait_s
         try:
             while True:
@@ -749,6 +950,9 @@ class MultiCardService:
                         self._register_request_locked(
                             engine, request_id, slot
                         )
+                        self._set_ensure_reservations_locked(
+                            engine, waiter_key, {}, reserved_since
+                        )
                         self._last_error = None
                         self._update_state_locked()
                         return self._snapshot_locked()
@@ -760,6 +964,12 @@ class MultiCardService:
                         raise NoAllowedGpuError("没有允许的 GPU")
 
                     self._ensure_instances_locked(engine, wait_s)
+                    desired = self._ensure_reservation_targets_locked(
+                        engine, allowed, reserved_since
+                    )
+                    self._set_ensure_reservations_locked(
+                        engine, waiter_key, desired, reserved_since
+                    )
 
                     if self._now() >= deadline:
                         if self._has_pending_engine_locked(engine):
@@ -770,30 +980,111 @@ class MultiCardService:
                 await self._sleep(POLL_INTERVAL_S)
         finally:
             async with self._lock:
+                self._set_ensure_reservations_locked(
+                    engine, waiter_key, {}, reserved_since
+                )
                 self._waiters[engine] = max(
                     0, self._waiters[engine] - 1
                 )
+                since = self._waiter_since.get(engine)
+                if since:
+                    since.pop()
                 self._update_state_locked()
+
+    def _ensure_reservation_targets_locked(
+        self,
+        engine: str,
+        allowed: tuple[int, ...],
+        reserved_since: dict[int, float],
+    ) -> dict[int, float]:
+        """登记等待者到卡的 pending_ensure（仅可服务/加载中的卡）。
+
+        统一契约：stopping/releasing/cleaning/error/stop_failed 卡不可服务，
+        不登记 pending_ensure（否则会阻塞其退租并造成死锁）；等待者应在释放
+        完成后重新 acquire 或选择其它可用卡。
+        """
+
+        now = self._now()
+        capacity = self.settings.instance_capacity
+        targets: dict[int, float] = {}
+        for gpu in allowed:
+            card = self._cards.get(gpu)
+            if card is None or card.release_retry_at is not None:
+                continue
+            slot = card.slot(engine)
+            serving = False
+            if card.lease_state == "acquiring":
+                serving = slot.state in ("waiting_lease", "loading")
+            elif card.lease_state == "held":
+                serving = self._card_accepting_new_work_locked(card) and (
+                    slot.state in ("waiting_lease", "loading")
+                    or (
+                        slot.state == "ready"
+                        and slot.active >= capacity
+                    )
+                )
+            if serving:
+                targets[gpu] = reserved_since.get(gpu, now)
+        for gpu in list(targets):
+            reserved_since.setdefault(gpu, targets[gpu])
+        for gpu in list(reserved_since):
+            if gpu not in targets:
+                reserved_since.pop(gpu, None)
+        return targets
+
+    def _set_ensure_reservations_locked(
+        self,
+        engine: str,
+        waiter_key: object,
+        desired: dict[int, float],
+        reserved_since: dict[int, float],
+    ) -> None:
+        for gpu, card in self._cards.items():
+            mapping = card.pending_ensure.get(engine)
+            if not mapping:
+                continue
+            if gpu not in desired:
+                mapping.pop(waiter_key, None)
+                if not mapping:
+                    card.pending_ensure.pop(engine, None)
+        for gpu, since in desired.items():
+            card = self._cards.get(gpu)
+            if card is None:
+                continue
+            mapping = card.pending_ensure.setdefault(engine, {})
+            if waiter_key not in mapping:
+                mapping[waiter_key] = since
 
     def _ensure_instances_locked(self, engine: str, wait_s: int) -> None:
         allowed = self._allowed_gpus(engine)
         if not allowed:
             return
         allowed_set = set(allowed)
+        capacity = self.settings.instance_capacity
         demand = (
             self._engine_active_allowed_locked(engine, allowed)
             + self._waiters[engine]
         )
         needed = min(len(allowed), max(1, demand))
+        # 只统计可接单卡上仍有容量的 ready 实例或加载中实例；容量已满的
+        # ready 卡不当作可服务/免费实例（placement_active 已计入 slot.active）。
         provided = 0
         for card in self._cards.values():
             if card.gpu not in allowed_set:
                 continue
-            slot = card.slot(engine)
-            if slot.state not in ("waiting_lease", "loading", "ready"):
+            if card.release_retry_at is not None:
                 continue
-            if card.lease_state in ("held", "acquiring"):
-                provided += 1
+            slot = card.slot(engine)
+            if card.lease_state == "acquiring":
+                if slot.state in ("waiting_lease", "loading"):
+                    provided += 1
+            elif card.lease_state == "held" and self._card_accepting_new_work_locked(
+                card
+            ):
+                if slot.state in ("waiting_lease", "loading"):
+                    provided += 1
+                elif slot.state == "ready" and slot.active < capacity:
+                    provided += 1
         while provided < needed:
             slot = self._pick_co_location_locked(engine, allowed)
             if slot is None:
@@ -834,10 +1125,15 @@ class MultiCardService:
                 continue
             if card.lease_state not in ("held", "acquiring"):
                 continue
-            if card.lease is None and card.lease_state != "acquiring":
-                continue
-            if card.lease_state == "held" and card.lease is None:
-                continue
+            if card.lease_state == "held":
+                if (
+                    card.lease is None
+                    or not self._card_accepting_new_work_locked(card)
+                ):
+                    continue
+            elif card.lease_state == "acquiring":
+                if card.lease is not None:
+                    continue
             slot = card.slot(engine)
             if slot.state != "stopped":
                 continue
@@ -874,8 +1170,12 @@ class MultiCardService:
                 slot.active != 0
                 or slot.active_rids
                 or slot.proxy_active != 0
+                or slot.placement_active
+                or slot.pending_placements
             ):
                 return False
+        if self._card_pending_work_locked(card):
+            return False
         return True
 
     def _pick_new_card_locked(
@@ -918,6 +1218,916 @@ class MultiCardService:
             return slot
         return None
 
+    # ------------------------------------------------------------- placement
+    def _validate_placement_payload(self, placement: dict) -> dict:
+        """校验并规范化 placement adopt 请求（入口与 service 双重 fail-closed）。
+
+        任何校验失败都在调中心 adopt 之前抛出 ``PlacementNotAdmittedError``。
+        """
+
+        raw_pid = ""
+        if isinstance(placement, dict):
+            value = placement.get("placement_id")
+            if isinstance(value, str):
+                raw_pid = value.strip()[:256]
+
+        def reject(message: str):
+            raise PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=400,
+                retryable=False,
+                placement_id=raw_pid,
+            )
+
+        if not isinstance(placement, dict):
+            reject("placement 必须是对象")
+
+        def req_str(name: str, *, max_len: int = 256) -> str:
+            value = placement.get(name)
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > max_len
+                or value != value.strip()
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+            ):
+                reject(f"{name} 非法")
+            return value
+
+        placement_id = req_str("placement_id", max_len=256)
+        if not PLACEMENT_ID_RE.fullmatch(placement_id):
+            reject("placement_id 非法")
+        request_id = req_str("request_id")
+        attempt_id = req_str("attempt_id")
+        domain = placement.get("domain", "PADDLEOCR")
+        if (
+            not isinstance(domain, str)
+            or domain.strip().upper() != "PADDLEOCR"
+        ):
+            reject("domain 非法")
+        model = placement.get("model")
+        if model not in ENGINE_ORDER:
+            reject("model 非法")
+        raw_gpus = placement.get("gpus")
+        if not isinstance(raw_gpus, (list, tuple)) or not raw_gpus:
+            reject("gpus 非法")
+        gpus: list[int] = []
+        for item in raw_gpus:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                reject("gpus 非法")
+            if item in gpus:
+                reject("gpus 非法")
+            gpus.append(item)
+        if len(gpus) != 1:
+            reject("gpus 必须是单卡")
+        gpu = gpus[0]
+        card = self._cards.get(gpu)
+        if card is None:
+            reject("gpu 不在本机卡片配置中")
+        group_id = req_str("group_id", max_len=64)
+        expected_group = placement_group_id([gpu])
+        if group_id != expected_group or card.group_id != expected_group:
+            reject("group_id 不匹配")
+        workers = placement.get("workers")
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            reject("workers 非法")
+        if "mem_budget_mb" not in placement or placement.get(
+            "mem_budget_mb"
+        ) is None:
+            mem = 0
+        else:
+            mem = placement.get("mem_budget_mb")
+            if isinstance(mem, bool) or not isinstance(mem, int) or mem < 0:
+                reject("mem_budget_mb 非法")
+        return {
+            "placement_id": placement_id,
+            "request_id": request_id,
+            "attempt_id": attempt_id,
+            "domain": "PADDLEOCR",
+            "model": model,
+            "group_id": group_id,
+            "gpus": gpus,
+            "workers": workers,
+            "mem_budget_mb": mem,
+        }
+
+    def _map_adopt_rejection(self, exc: LeaseError, placement_id: str) -> PlacementError:
+        """中心明确拒绝 adopt 时映射为严格 not_admitted（executed=false）。
+
+        网络超时/断连（status is None）与协议解析错误不在此处理：前者结果不确定，
+        后者中心已返回 200，均必须返回普通错误而非 not_admitted。
+        """
+
+        status = getattr(exc, "status", None)
+        if status is None:
+            return PlacementUnavailableError(
+                "adopt_unavailable", code="adopt_unavailable"
+            )
+        if status in (404, 409, 410):
+            return PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=400,
+                retryable=False,
+                placement_id=placement_id,
+            )
+        if status == 400:
+            return PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=400,
+                retryable=False,
+                placement_id=placement_id,
+            )
+        if status == 429:
+            return PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=429,
+                retryable=True,
+                placement_id=placement_id,
+            )
+        if status == 503:
+            return PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=503,
+                retryable=True,
+                placement_id=placement_id,
+            )
+        # 其它中心状态码统一按 503 not_admitted 返回。
+        return PlacementNotAdmittedError(
+            "not_admitted",
+            http_status=503,
+            retryable=True,
+            placement_id=placement_id,
+        )
+
+    @staticmethod
+    def _residual_key(lease: LeaseInfo) -> tuple[str, int]:
+        return (str(lease.lease_id), int(lease.epoch))
+
+    async def _attempt_release_lease(
+        self, lease: LeaseInfo, *, context: str
+    ) -> bool:
+        """尝试释放租约；404/409/410/LeaseConflict 视为已释放，其它失败返回 False。"""
+
+        try:
+            await self._lease_client.release(lease)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except LeaseConflict:
+            return True
+        except LeaseError as exc:
+            status = getattr(exc, "status", None)
+            if status in (404, 409, 410):
+                return True
+            LOGGER.warning(
+                "lease release failed (%s): %s",
+                context,
+                (
+                    f"http_{status}"
+                    if isinstance(status, int)
+                    and not isinstance(status, bool)
+                    else type(exc).__name__
+                ),
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001 - 脱敏
+            LOGGER.warning(
+                "lease release failed (%s): %s", context, type(exc).__name__
+            )
+            return False
+
+    def _schedule_residual_lease_locked(
+        self,
+        lease: LeaseInfo,
+        context: str,
+        *,
+        card_gpu: int | None = None,
+        immediate: bool = False,
+    ) -> ResidualLease:
+        key = self._residual_key(lease)
+        existing = self._residual_leases.get(key)
+        if existing is not None:
+            if existing.card_gpu is None and card_gpu is not None:
+                existing.card_gpu = card_gpu
+            return existing
+        base = min(
+            max(float(self.settings.release_retry_base_s), 0.001),
+            MAX_BACKOFF_S,
+        )
+        now = self._now()
+        record = ResidualLease(
+            lease=lease,
+            reason=_sanitize(context),
+            card_gpu=card_gpu,
+            retry_at=now if immediate else now + base,
+            backoff_s=min(base * 2, MAX_BACKOFF_S),
+            attempts=0,
+        )
+        self._residual_leases[key] = record
+        return record
+
+    def _record_card_residual_locked(
+        self,
+        card: CardState,
+        lease: LeaseInfo,
+        context: str,
+        *,
+        immediate: bool = False,
+    ) -> ResidualLease:
+        """卡残留租约进入 error 并登记可重试释放记录（不永久卡死）。"""
+
+        message = _sanitize(f"{context}; release_failed")
+        record = self._schedule_residual_lease_locked(
+            lease,
+            message,
+            card_gpu=card.gpu,
+            immediate=immediate,
+        )
+        card.lease = lease
+        card.lease_state = "error"
+        card.lease_error = message
+        card.last_error = _sanitize(context)
+        card.acquire_task = None
+        card.release_retry_at = record.retry_at
+        card.release_backoff_s = record.backoff_s
+        if card.acquire_retry_at is None or not immediate:
+            card.acquire_retry_at = record.retry_at
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state == "waiting_lease":
+                slot.state = "stopped"
+            if slot.state == "stopped":
+                slot.healthy = False
+                slot.last_error = message
+                slot.retry_at = record.retry_at
+        self._update_state_locked()
+        return record
+
+    async def _clear_residual_lease(
+        self, key: tuple[str, int], lease: LeaseInfo
+    ) -> None:
+        async with self._lock:
+            record = self._residual_leases.pop(key, None)
+            if record is None:
+                return
+            card = (
+                self._cards.get(record.card_gpu)
+                if record.card_gpu is not None
+                else None
+            )
+            if card is not None and self._lease_identity_matches(
+                card, lease.lease_id, lease.epoch
+            ):
+                card.lease = None
+                card.lease_state = "idle"
+                card.renew_at = None
+                card.renew_retry_at = None
+                card.release_retry_at = None
+                card.release_backoff_s = None
+                card.lease_error = None
+                card.last_error = None
+                card.acquire_task = None
+                card.acquire_backoff_s = None
+                card.acquire_retry_at = None
+                for engine in ENGINE_ORDER:
+                    slot = card.slot(engine)
+                    if slot.state == "waiting_lease":
+                        slot.state = "stopped"
+                    if slot.state == "stopped":
+                        slot.healthy = False
+                        slot.pending_stop = ()
+                        slot.retry_at = None
+                        slot.stop_backoff_s = None
+                        slot.last_error = None
+            if card is not None and not self._lease_identity_matches(
+                card, lease.lease_id, lease.epoch
+            ):
+                stale_errors = (
+                    _sanitize(record.reason),
+                    _sanitize(f"{record.reason}; release_failed"),
+                )
+                if card.lease_error in stale_errors:
+                    card.lease_error = None
+            for stale in (
+                _sanitize(record.reason),
+                _sanitize(f"{record.reason}; release_failed"),
+            ):
+                if self._last_error == stale:
+                    self._last_error = None
+            self._update_state_locked()
+
+    async def _release_orphan_lease(
+        self, card: CardState, lease: LeaseInfo, context: str
+    ) -> bool:
+        """释放 adopt 成功但本地校验/绑定失败得到的租约；失败进入持续重试。"""
+
+        if card is not None and self._lease_identity_matches(
+            card, lease.lease_id, lease.epoch
+        ):
+            # 该租约正是本卡当前活跃租约（例如复用请求），不得释放；记录失败。
+            LOGGER.warning(
+                "adopt local validation failed (%s): keep_active_lease",
+                context,
+            )
+            async with self._lock:
+                card.lease_error = _sanitize(context)
+                self._update_state_locked()
+            return False
+        key = self._residual_key(lease)
+        async with self._lock:
+            if key in self._residual_leases:
+                # 已在残余重试队列，避免重复释放同一租约。
+                return False
+        cancelled = False
+        try:
+            released = await self._attempt_release_lease(
+                lease, context=context
+            )
+        except asyncio.CancelledError:
+            released = False
+            cancelled = True
+        if released:
+            async with self._lock:
+                if card is not None:
+                    if card.lease_state == "adopting" and card.lease is None:
+                        card.lease_state = "idle"
+                    if card.lease is None or not self._lease_identity_matches(
+                        card, lease.lease_id, lease.epoch
+                    ):
+                        card.lease_error = _sanitize(context)
+                    self._update_state_locked()
+            if cancelled:
+                raise asyncio.CancelledError()
+            return True
+        message = _sanitize(f"{context}; release_failed")
+        async with self._lock:
+            if card is not None and card.lease is None:
+                self._record_card_residual_locked(card, lease, context)
+            else:
+                self._schedule_residual_lease_locked(
+                    lease,
+                    message,
+                    card_gpu=card.gpu if card is not None else None,
+                )
+                if card is not None:
+                    card.lease_error = message
+            self._last_error = message
+            self._update_state_locked()
+        if cancelled:
+            raise asyncio.CancelledError()
+        return False
+
+    async def _fail_adopt_before_bind(
+        self,
+        card: CardState,
+        reserved_new: bool,
+        lease: LeaseInfo | None,
+        context: str,
+    ) -> None:
+        if reserved_new:
+            if lease is not None:
+                await self._discard_acquired_lease(card, lease, context)
+            else:
+                async with self._lock:
+                    if card.lease is None and card.lease_state == "adopting":
+                        card.lease_state = "idle"
+                        card.lease_error = _sanitize(context)
+                        self._update_state_locked()
+        else:
+            if lease is not None:
+                await self._release_orphan_lease(card, lease, context)
+            else:
+                async with self._lock:
+                    card.lease_error = _sanitize(context)
+                    self._update_state_locked()
+
+    async def adopt_placement(
+        self, placement: dict, *, wait_s: float | None = None
+    ) -> PlacementReservation:
+        """按 placement 调中心 adopt（绝不 acquire），绑定/清理卡并等待槽位。
+
+        adopt 调用前的任何校验/本地拒绝与中心明确拒绝均抛
+        ``PlacementNotAdmittedError``（executed=false）；中心网络超时/断连、
+        协议解析错误与 adopt 成功后的任何失败均为普通错误。
+        """
+
+        pid_hint = ""
+        if isinstance(placement, dict):
+            raw = placement.get("placement_id")
+            if isinstance(raw, str):
+                pid_hint = raw.strip()[:256]
+        try:
+            self._require_write()
+        except ServiceError as exc:
+            raise PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=503,
+                retryable=True,
+                placement_id=pid_hint,
+            ) from exc
+        payload = self._validate_placement_payload(placement)
+        placement_id = payload["placement_id"]
+        gpu = payload["gpus"][0]
+        engine = payload["model"]
+        if wait_s is None:
+            wait_s = float(self.settings.placement_wait_s)
+        if (
+            isinstance(wait_s, bool)
+            or not isinstance(wait_s, (int, float))
+            or not (float(wait_s) > 0)
+        ):
+            raise PlacementNotAdmittedError(
+                "not_admitted",
+                http_status=400,
+                retryable=False,
+                placement_id=placement_id,
+            )
+        # 每个请求独立不可碰撞 reservation key；相同 placement/request/attempt
+        # 并发请求各自计数，不用分隔符拼接（避免登记/释放碰撞超卖）。
+        token = secrets.token_hex(16)
+        card = self._cards[gpu]
+        lease: LeaseInfo | None = None
+        async with self._adopt_locks[gpu]:
+            async with self._lock:
+                if self._closed:
+                    raise PlacementNotAdmittedError(
+                        "not_admitted",
+                        http_status=503,
+                        retryable=True,
+                        placement_id=placement_id,
+                    )
+                card = self._cards[gpu]
+                if card.lease is None:
+                    if card.lease_state in (
+                        "cleaning",
+                        "releasing",
+                        "error",
+                        "acquiring",
+                        "stopping",
+                        "adopting",
+                    ):
+                        raise PlacementNotAdmittedError(
+                            "not_admitted",
+                            http_status=503,
+                            retryable=True,
+                            placement_id=placement_id,
+                        )
+                    if not self._card_clean_for_new_lease_locked(card):
+                        raise PlacementNotAdmittedError(
+                            "not_admitted",
+                            http_status=503,
+                            retryable=True,
+                            placement_id=placement_id,
+                        )
+                    card.lease_state = "adopting"
+                    card.lease_error = None
+                    reserved_new = True
+                else:
+                    # 统一契约：stopping/releasing/cleaning/error/stop_failed
+                    # 一律在调用中心 adopt 之前 fail-closed（not_admitted）。
+                    if (
+                        card.lease_state != "held"
+                        or not self._card_accepting_new_work_locked(card)
+                    ):
+                        raise PlacementNotAdmittedError(
+                            "not_admitted",
+                            http_status=503,
+                            retryable=True,
+                            placement_id=placement_id,
+                        )
+                    reserved_new = False
+                card.adopting_inflight += 1
+                self._adopts_idle.clear()
+
+            try:
+                try:
+                    result = await self._lease_client.adopt(payload)
+                except asyncio.CancelledError:
+                    if reserved_new:
+                        async with self._lock:
+                            if card.lease is None and card.lease_state == "adopting":
+                                card.lease_state = "idle"
+                                self._update_state_locked()
+                    raise
+                except LeaseProtocolError as exc:
+                    # 中心已返回 200 但响应形状/文件校验失败：普通错误，非 not_admitted；
+                    # 若响应中可提取 lease_id/epoch，安排释放 adopted 租约。
+                    lease_info = getattr(exc, "lease_info", None)
+                    if not isinstance(lease_info, LeaseInfo):
+                        lease_info = None
+                    LOGGER.warning("adopt response validation failed: lease_info=%s",
+                                   bool(lease_info))
+                    await self._fail_adopt_before_bind(
+                        card,
+                        reserved_new,
+                        lease_info,
+                        "adopt_invalid_response",
+                    )
+                    raise PlacementUnavailableError(
+                        "adopt_invalid_response",
+                        code="adopt_invalid_response",
+                    ) from exc
+                except LeaseError as exc:
+                    if reserved_new:
+                        async with self._lock:
+                            if card.lease is None and card.lease_state == "adopting":
+                                card.lease_state = "idle"
+                                card.lease_error = "adopt_failed"
+                                self._update_state_locked()
+                    mapped = self._map_adopt_rejection(exc, placement_id)
+                    if isinstance(mapped, PlacementNotAdmittedError):
+                        if reserved_new:
+                            async with self._lock:
+                                if (
+                                    card.lease is None
+                                    and card.lease_state == "idle"
+                                ):
+                                    card.lease_error = "not_admitted"
+                                    self._update_state_locked()
+                    else:
+                        if reserved_new:
+                            async with self._lock:
+                                if card.lease is None:
+                                    card.lease_error = mapped.code
+                                    self._update_state_locked()
+                    raise mapped from exc
+                except ValueError as exc:
+                    if reserved_new:
+                        async with self._lock:
+                            if card.lease is None and card.lease_state == "adopting":
+                                card.lease_state = "idle"
+                                card.lease_error = "not_admitted"
+                                self._update_state_locked()
+                    raise PlacementNotAdmittedError(
+                        "not_admitted",
+                        http_status=400,
+                        retryable=False,
+                        placement_id=placement_id,
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001 - 结果不确定按普通错误
+                    if reserved_new:
+                        async with self._lock:
+                            if card.lease is None and card.lease_state == "adopting":
+                                card.lease_state = "idle"
+                                card.lease_error = "adopt_unavailable"
+                                self._update_state_locked()
+                    raise PlacementUnavailableError(
+                        "adopt_unavailable", code="adopt_unavailable"
+                    ) from exc
+
+                if not isinstance(result, LeaseInfo):
+                    await self._fail_adopt_before_bind(
+                        card, reserved_new, None, "adopt_invalid_response"
+                    )
+                    LOGGER.warning("adopt response validation failed: no_lease_info")
+                    raise PlacementUnavailableError(
+                        "adopt_invalid_response",
+                        code="adopt_invalid_response",
+                    )
+                expected_server = (self._allowed.server_id or "").strip()
+                if (
+                    list(result.gpus) != [gpu]
+                    or result.group_id != payload["group_id"]
+                    or (
+                        expected_server
+                        and result.server_id != expected_server
+                    )
+                ):
+                    LOGGER.warning(
+                        "adopt response validation failed: shape_mismatch"
+                    )
+                    await self._fail_adopt_before_bind(
+                        card, reserved_new, result, "adopt_invalid_response"
+                    )
+                    raise PlacementUnavailableError(
+                        "adopt_invalid_response",
+                        code="adopt_invalid_response",
+                    )
+                lease = result
+                now = self._now()
+                if now >= float(lease.expires_at):
+                    if reserved_new:
+                        await self._discard_acquired_lease(
+                            card, lease, "lease_expired"
+                        )
+                    else:
+                        await self._release_orphan_lease(
+                            card, lease, "lease_expired"
+                        )
+                    raise PlacementUnavailableError(
+                        "lease_expired", code="adopt_lease_expired"
+                    )
+
+                reject_reason = None
+                cleanup_needed = False
+                orphan_release = False
+                async with self._lock:
+                    if self._closed:
+                        reject_reason = "closed"
+                        orphan_release = reserved_new
+                    elif reserved_new:
+                        if card.lease_state != "adopting" or card.lease is not None:
+                            reject_reason = "state_changed"
+                            orphan_release = True
+                        else:
+                            cleanup_needed = True
+                    else:
+                        existing = card.lease
+                        if (
+                            existing is not None
+                            and existing.lease_id == lease.lease_id
+                            and existing.epoch == lease.epoch
+                        ):
+                            if not self._card_accepting_new_work_locked(card):
+                                reject_reason = "unavailable"
+                            if reject_reason is None:
+                                card.lease = lease
+                                card.renew_at = self._compute_renew_at(lease)
+                                card.renew_retry_at = None
+                                card.lease_error = None
+                                card.last_error = None
+                                self._update_state_locked()
+                        elif existing is not None:
+                            reject_reason = "conflict"
+                        else:
+                            reject_reason = "unavailable"
+                if reject_reason is not None:
+                    if reserved_new and orphan_release:
+                        await self._release_orphan_lease(
+                            card, lease, f"adopt_{reject_reason}"
+                        )
+                    elif not reserved_new:
+                        await self._release_orphan_lease(
+                            card, lease, f"adopt_{reject_reason}"
+                        )
+                    if reject_reason == "conflict":
+                        raise PlacementConflictError(
+                            "lease_conflict", code="lease_conflict"
+                        )
+                    raise PlacementUnavailableError(
+                        reject_reason, code=reject_reason
+                    )
+
+                if cleanup_needed:
+                    remaining_ttl = max(
+                        0.0, float(lease.expires_at) - self._now()
+                    )
+                    cleanup_wait_s = min(
+                        float(self.settings.card_cleanup_wait_s),
+                        remaining_ttl,
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            self._prepare_acquired_card(card, cleanup_wait_s),
+                            timeout=remaining_ttl,
+                        )
+                    except asyncio.TimeoutError:
+                        await self._discard_acquired_lease(
+                            card, lease, "card_cleanup_timeout"
+                        )
+                        raise PlacementUnavailableError(
+                            "card_cleanup_timeout",
+                            code="card_cleanup_timeout",
+                        ) from None
+                    except asyncio.CancelledError:
+                        await self._discard_acquired_lease(
+                            card, lease, "card_cleanup_cancelled"
+                        )
+                        raise
+                    except CardCleanupError as exc:
+                        code = _sanitize(exc.code)
+                        await self._discard_acquired_lease(card, lease, code)
+                        raise PlacementUnavailableError(
+                            code, code=code
+                        ) from exc
+                    except Exception:  # noqa: BLE001 - 清卡失败不得绕过
+                        await self._discard_acquired_lease(
+                            card, lease, "card_cleanup_failed"
+                        )
+                        raise PlacementUnavailableError(
+                            "card_cleanup_failed",
+                            code="card_cleanup_failed",
+                        ) from None
+
+                    expired_after_cleanup = False
+                    orphan_lease = None
+                    async with self._lock:
+                        if card.lease_state != "adopting":
+                            orphan_lease = lease
+                        elif self._now() >= float(lease.expires_at):
+                            expired_after_cleanup = True
+                        else:
+                            card.lease = lease
+                            card.lease_state = "held"
+                            card.lease_error = None
+                            card.last_error = None
+                            card.renew_at = self._compute_renew_at(lease)
+                            card.renew_retry_at = None
+                            card.release_retry_at = None
+                            card.release_backoff_s = float(
+                                self.settings.release_retry_base_s
+                            )
+                            card.acquire_task = None
+                            card.acquire_backoff_s = None
+                            card.acquire_retry_at = None
+                            self._update_state_locked()
+                    if expired_after_cleanup:
+                        await self._discard_acquired_lease(
+                            card, lease, "lease_expired"
+                        )
+                        raise PlacementUnavailableError(
+                            "lease_expired", code="adopt_lease_expired"
+                        )
+                    if orphan_lease is not None:
+                        await self._release_orphan_lease(
+                            card, orphan_lease, "adopt_state_changed"
+                        )
+                        raise PlacementUnavailableError(
+                            "state_changed", code="state_changed"
+                        )
+
+                final_failure = None
+                async with self._lock:
+                    card = self._cards[gpu]
+                    if (
+                        card.lease is None
+                        or not self._lease_identity_matches(
+                            card, lease.lease_id, lease.epoch
+                        )
+                    ):
+                        final_failure = "card_unavailable"
+                    elif (
+                        card.lease_state != "held"
+                        or not self._card_accepting_new_work_locked(card)
+                    ):
+                        final_failure = "card_unavailable"
+                    if final_failure is None:
+                        slot = card.slot(engine)
+                        if slot.state in ("stop_failed", "failed"):
+                            final_failure = "slot_unavailable"
+                        else:
+                            now = self._now()
+                            slot.pending_placements.setdefault(token, now)
+                            slot.last_activity = now
+                            self._update_state_locked()
+                if final_failure is not None:
+                    if reserved_new and self._lease_identity_matches(
+                        card, lease.lease_id, lease.epoch
+                    ):
+                        await self._discard_acquired_lease(
+                            card, lease, "adopt_local_failed"
+                        )
+                    else:
+                        await self._release_orphan_lease(
+                            card, lease, "adopt_local_failed"
+                        )
+                    raise PlacementUnavailableError(
+                        final_failure, code=final_failure
+                    )
+
+            finally:
+                async with self._lock:
+                    card.adopting_inflight = max(
+                        0, int(card.adopting_inflight) - 1
+                    )
+                    if not any(
+                        int(c.adopting_inflight) > 0
+                        for c in self._cards.values()
+                    ):
+                        self._adopts_idle.set()
+                    self._update_state_locked()
+        return await self._wait_placement_slot(
+            gpu, engine, token, lease, float(wait_s)
+        )
+
+    async def placement_adopt(
+        self, placement: dict, *, wait_s: float | None = None
+    ) -> PlacementReservation:
+        """``adopt_placement`` 别名。"""
+
+        return await self.adopt_placement(placement, wait_s=wait_s)
+
+    async def _wait_placement_slot(
+        self,
+        gpu: int,
+        engine: str,
+        token: str,
+        lease: LeaseInfo,
+        wait_s: float,
+    ) -> PlacementReservation:
+        deadline = self._now() + wait_s
+        try:
+            while True:
+                async with self._lock:
+                    if self._closed:
+                        raise PlacementUnavailableError("controller_closed")
+                    card = self._cards.get(gpu)
+                    if card is None:
+                        raise PlacementUnavailableError("card_unavailable")
+                    slot = card.slot(engine)
+                    if (
+                        card.lease is None
+                        or not self._lease_identity_matches(
+                            card, lease.lease_id, lease.epoch
+                        )
+                        or not self._card_accepting_new_work_locked(card)
+                    ):
+                        raise PlacementUnavailableError("card_unavailable")
+                    now = self._now()
+                    if now >= float(card.lease.expires_at):
+                        raise PlacementUnavailableError("lease_expired")
+                    if slot.state in (
+                        "stopping",
+                        "stop_failed",
+                        "failed",
+                    ):
+                        raise PlacementUnavailableError("slot_unavailable")
+                    if slot.state == "ready":
+                        capacity = self.settings.instance_capacity
+                        available = capacity - slot.active
+                        if available > 0:
+                            pending_keys = list(
+                                slot.pending_placements.keys()
+                            )
+                            try:
+                                position = pending_keys.index(token)
+                            except ValueError:
+                                position = None
+                            if position is not None and position < available:
+                                slot.pending_placements.pop(token, None)
+                                slot.placement_active.add(token)
+                                slot.last_activity = now
+                                self._update_state_locked()
+                                return PlacementReservation(
+                                    engine=engine,
+                                    gpu=gpu,
+                                    epoch=slot.proxy_epoch,
+                                    token=token,
+                                    lease_id=card.lease.lease_id,
+                                    lease_epoch=card.lease.epoch,
+                                )
+                    elif slot.state == "stopped":
+                        if self._slot_retry_ready(slot, now) and not (
+                            slot.load_task is not None
+                            and not slot.load_task.done()
+                        ):
+                            self._spawn_slot_load_locked(card, engine, None)
+                    if self._now() >= deadline:
+                        raise PlacementTimeoutError("placement_timeout")
+                await self._sleep(POLL_INTERVAL_S)
+        finally:
+            self._remove_pending_placement_sync(gpu, engine, token)
+
+    def _remove_pending_placement_sync(
+        self, gpu: int, engine: str, token: str
+    ) -> None:
+        card = self._cards.get(gpu)
+        if card is None:
+            return
+        slot = card.slot(engine)
+        if slot.pending_placements.pop(token, None) is not None:
+            slot.last_activity = self._now()
+            self._update_state_locked()
+
+    def _release_placement_locked_sync(
+        self,
+        engine: str,
+        gpu: int,
+        epoch: int | None,
+        token: str | None,
+    ) -> bool:
+        card = self._cards.get(gpu)
+        if card is None:
+            return False
+        slot = card.slot(engine)
+        if epoch is not None and epoch != slot.proxy_epoch:
+            return False
+        if token is not None:
+            slot.pending_placements.pop(token, None)
+            slot.placement_active.discard(token)
+        slot.last_activity = self._now()
+        self._update_state_locked()
+        return True
+
+    def release_placement_selection(
+        self, selection: PlacementReservation
+    ) -> bool:
+        """同步释放 placement 占用，供取消/断开路径 finally 立即执行。"""
+
+        if not isinstance(selection, PlacementReservation):
+            raise ValueError("selection 必须是 PlacementReservation")
+        if selection.engine not in ENGINE_ORDER:
+            raise ValueError(f"未知引擎: {selection.engine}")
+        return self._release_placement_locked_sync(
+            selection.engine,
+            selection.gpu,
+            selection.epoch,
+            selection.token,
+        )
+
+    async def release_placement(self, selection: PlacementReservation) -> bool:
+        return self.release_placement_selection(selection)
+
     # ----------------------------------------------------------- card lease
     def _next_acquire_backoff_locked(self, card: CardState) -> float:
         base = min(
@@ -957,47 +2167,28 @@ class MultiCardService:
     async def _discard_acquired_lease(
         self, card: CardState, lease: LeaseInfo, message: str
     ) -> None:
-        """清卡失败/取消后尝试释放刚拿到的租约；释放失败则卡进入 error 不可复用。"""
+        """清卡失败/取消/本地校验失败后释放刚拿到的租约；失败进入持续退避重试。"""
 
-        release_failed = False
+        cancelled = False
         try:
-            await self._lease_client.release(lease)
+            released = await self._attempt_release_lease(
+                lease, context=message
+            )
         except asyncio.CancelledError:
-            release_failed = True
-        except LeaseConflict:
-            # 中心侧租约已不存在/已释放，按成功丢弃处理。
+            released = False
+            cancelled = True
+        if released:
             await self._fail_card_acquire(card, message)
+            if cancelled:
+                raise asyncio.CancelledError()
             return
-        except LeaseError as exc:
-            status = getattr(exc, "status", None)
-            if status in (404, 409):
-                await self._fail_card_acquire(card, message)
-                return
-            release_failed = True
-        except Exception:  # noqa: BLE001 - 脱敏处理
-            release_failed = True
-        if not release_failed:
-            await self._fail_card_acquire(card, message)
-            return
-        now = self._now()
         async with self._lock:
-            backoff = self._next_acquire_backoff_locked(card)
-            retry_at = now + backoff
-            card.lease = lease
-            card.lease_state = "error"
-            card.lease_error = _sanitize(f"{message}; release_failed")
-            card.last_error = _sanitize(message)
-            card.acquire_task = None
-            card.acquire_retry_at = retry_at
-            for engine in ENGINE_ORDER:
-                slot = card.slot(engine)
-                if slot.state == "waiting_lease":
-                    slot.state = "stopped"
-                if slot.state == "stopped":
-                    slot.healthy = False
-                    slot.last_error = card.lease_error
-                    slot.retry_at = retry_at
+            # 记录残余租约供 tick/shutdown 持续重试释放，绝不永久 dead error。
+            self._record_card_residual_locked(card, lease, message)
+            self._last_error = _sanitize(f"{message}; release_failed")
             self._update_state_locked()
+        if cancelled:
+            raise asyncio.CancelledError()
 
     async def _prepare_acquired_card(
         self, card: CardState, wait_s: float
@@ -1074,10 +2265,30 @@ class MultiCardService:
             card.gpu
         ]:
             if isinstance(lease, LeaseInfo):
+                cancelled = False
                 try:
-                    await self._lease_client.release(lease)
-                except Exception:  # noqa: BLE001
-                    pass
+                    released = await self._attempt_release_lease(
+                        lease, context="lease_gpu_mismatch"
+                    )
+                except asyncio.CancelledError:
+                    released = False
+                    cancelled = True
+                if released:
+                    await self._fail_card_acquire(
+                        card, "lease_gpu_mismatch"
+                    )
+                    if cancelled:
+                        raise asyncio.CancelledError()
+                    return
+                async with self._lock:
+                    self._record_card_residual_locked(
+                        card, lease, "lease_gpu_mismatch"
+                    )
+                    self._last_error = "lease_gpu_mismatch; release_failed"
+                    self._update_state_locked()
+                if cancelled:
+                    raise asyncio.CancelledError()
+                return
             await self._fail_card_acquire(
                 card, "lease_gpu_mismatch"
             )
@@ -1165,10 +2376,9 @@ class MultiCardService:
             )
             return
         if orphan_lease is not None:
-            try:
-                await self._lease_client.release(orphan_lease)
-            except Exception:  # noqa: BLE001
-                pass
+            await self._release_orphan_lease(
+                card, orphan_lease, "acquire_state_changed"
+            )
 
     # --------------------------------------------------------- slot loading
     async def _http_status(self, url: str) -> int:
@@ -1483,7 +2693,7 @@ class MultiCardService:
                 for card in self._cards.values():
                     if card.gpu not in allowed:
                         continue
-                    if card.lease is None or card.lease_state != "held":
+                    if not self._card_accepting_new_work_locked(card):
                         continue
                     slot = card.slot(engine)
                     if slot.state != "ready":
@@ -1492,8 +2702,9 @@ class MultiCardService:
                     # 预约最多对应一个 proxy_active，未预约的直连代理不分配。
                     if len(slot.active_rids) <= slot.proxy_active:
                         continue
-                    projected = max(
-                        len(slot.active_rids), slot.proxy_active + 1
+                    projected = (
+                        max(len(slot.active_rids), slot.proxy_active + 1)
+                        + len(slot.placement_active)
                     )
                     if projected > capacity:
                         continue
@@ -1562,6 +2773,159 @@ class MultiCardService:
             selection.engine, selection.gpu, selection.epoch
         )
 
+    async def _maybe_idle_stop_card(
+        self, card: CardState, current: float
+    ) -> bool:
+        """整卡空闲宽限到期后一次性停止该卡所有已加载引擎容器。"""
+
+        grace = float(self.settings.idle_grace_s)
+        entered_stopping = False
+        aborted_busy = False
+        try:
+            async with self._lock:
+                if card.lease is None or card.lease_state != "held":
+                    return False
+                if card.release_retry_at is not None:
+                    return False
+                if not self._card_idle_for_stop_locked(card):
+                    return False
+                loaded = [
+                    engine
+                    for engine in IDLE_STOP_ENGINE_ORDER
+                    if card.slot(engine).state == "ready"
+                ]
+                if not loaded:
+                    return False
+                baseline_candidates = [
+                    value
+                    for engine in ENGINE_ORDER
+                    for value in (
+                        card.slot(engine).last_activity,
+                        card.slot(engine).load_done,
+                    )
+                    if value is not None
+                ]
+                baseline = (
+                    max(baseline_candidates)
+                    if baseline_candidates
+                    else current
+                )
+                if current - baseline < grace:
+                    return False
+                card.lease_state = "stopping"
+                entered_stopping = True
+                self._update_state_locked()
+
+            for engine in IDLE_STOP_ENGINE_ORDER:
+                async with self._lock:
+                    if card.lease is None or card.lease_state != "stopping":
+                        aborted_busy = True
+                        break
+                    if card.slot(engine).state != "ready":
+                        continue
+                stopped = await self._run_stop_slot(
+                    card, engine, require_idle=True
+                )
+                if not stopped:
+                    async with self._lock:
+                        if (
+                            card.lease is not None
+                            and card.lease_state == "stopping"
+                            and card.slot(engine).state == "ready"
+                        ):
+                            aborted_busy = True
+                            break
+            return not aborted_busy
+        finally:
+            # 取消/异常也不得永久停在 stopping：恢复 held，stop_failed/
+            # pending_stop 由后续 tick 或 shutdown 继续停止并退租。
+            if entered_stopping or card.lease_state == "stopping":
+                async with self._lock:
+                    if (
+                        card.lease is not None
+                        and card.lease_state == "stopping"
+                    ):
+                        card.lease_state = "held"
+                    self._update_state_locked()
+
+    def _sync_error_cards_residual_locked(self, now: float) -> None:
+        for card in self._cards.values():
+            lease = card.lease
+            if lease is None or card.lease_state != "error":
+                continue
+            key = self._residual_key(lease)
+            if key in self._residual_leases:
+                continue
+            record = self._schedule_residual_lease_locked(
+                lease,
+                card.lease_error or "error_lease",
+                card_gpu=card.gpu,
+                immediate=True,
+            )
+            card.release_retry_at = record.retry_at
+            card.release_backoff_s = record.backoff_s
+
+    async def _retry_residual_leases(self, current: float) -> None:
+        async with self._lock:
+            self._sync_error_cards_residual_locked(current)
+            due = [
+                (key, record.lease, record.reason)
+                for key, record in list(self._residual_leases.items())
+                if record.retry_at is None or current >= record.retry_at
+            ]
+        for key, lease, reason in due:
+            async with self._lock:
+                record = self._residual_leases.get(key)
+                if record is None:
+                    continue
+                if (
+                    record.retry_at is not None
+                    and current < record.retry_at
+                ):
+                    continue
+            try:
+                released = await self._attempt_release_lease(
+                    lease, context=reason
+                )
+            except asyncio.CancelledError:
+                raise
+            if released:
+                await self._clear_residual_lease(key, lease)
+                continue
+            async with self._lock:
+                record = self._residual_leases.get(key)
+                if record is None:
+                    continue
+                base = min(
+                    max(float(self.settings.release_retry_base_s), 0.001),
+                    MAX_BACKOFF_S,
+                )
+                backoff = (
+                    record.backoff_s
+                    if record.backoff_s is not None
+                    else base
+                )
+                record.retry_at = current + backoff
+                record.backoff_s = min(
+                    max(backoff, base) * 2, MAX_BACKOFF_S
+                )
+                record.attempts += 1
+                card = (
+                    self._cards.get(record.card_gpu)
+                    if record.card_gpu is not None
+                    else None
+                )
+                if (
+                    card is not None
+                    and self._lease_identity_matches(
+                        card, lease.lease_id, lease.epoch
+                    )
+                    and card.lease_state == "error"
+                ):
+                    card.release_retry_at = record.retry_at
+                    card.release_backoff_s = record.backoff_s
+                self._update_state_locked()
+
     # ------------------------------------------------------------------ tick
     async def tick(self, now: float | None = None) -> dict:
         if not self.settings.enabled:
@@ -1588,9 +2952,9 @@ class MultiCardService:
             for card in list(self._cards.values()):
                 await self._tick_card_lease(card, current)
 
-            # 重试停止失败的槽位。
+            # 重试停止失败的槽位（先 v6 再 vl，与整卡回收顺序一致）。
             for card in list(self._cards.values()):
-                for engine in ENGINE_ORDER:
+                for engine in IDLE_STOP_ENGINE_ORDER:
                     slot = card.slot(engine)
                     if (
                         slot.state == "stop_failed"
@@ -1601,37 +2965,12 @@ class MultiCardService:
                             card, engine, retrying=True
                         )
 
-            # 空闲槽位停止。
-            grace = float(self.settings.idle_grace_s)
+            # 残余租约（error/孤儿/清理失败）持续退避重试释放。
+            await self._retry_residual_leases(current)
+
+            # 整卡空闲回收：VL/v6 按整卡看，两者均空闲满宽限才停全部容器。
             for card in list(self._cards.values()):
-                for engine in ENGINE_ORDER:
-                    should_stop = False
-                    async with self._lock:
-                        slot = card.slot(engine)
-                        if (
-                            slot.state == "ready"
-                            and slot.active == 0
-                            and self._waiters[engine] == 0
-                        ):
-                            baseline_candidates = [
-                                value
-                                for value in (
-                                    slot.last_activity,
-                                    slot.load_done,
-                                )
-                                if value is not None
-                            ]
-                            baseline = (
-                                max(baseline_candidates)
-                                if baseline_candidates
-                                else current
-                            )
-                            if current - baseline >= grace:
-                                should_stop = True
-                    if should_stop:
-                        await self._run_stop_slot(
-                            card, engine, require_idle=True
-                        )
+                await self._maybe_idle_stop_card(card, current)
 
             # 卡上无实例/加载中后按 GPU 显存达标退租。
             for card in list(self._cards.values()):
@@ -1663,7 +3002,11 @@ class MultiCardService:
     ) -> None:
         async with self._lock:
             lease = card.lease
-            if lease is None or card.lease_state != "held":
+            if lease is None or card.lease_state not in (
+                "held",
+                "stopping",
+                "releasing",
+            ):
                 return
             expires_at = float(lease.expires_at)
         if now >= expires_at:
@@ -1728,7 +3071,7 @@ class MultiCardService:
 
         async with self._lock:
             if (
-                card.lease_state == "held"
+                card.lease_state in ("held", "stopping", "releasing")
                 and self._lease_identity_matches(
                     card, lease.lease_id, lease.epoch
                 )
@@ -1760,6 +3103,39 @@ class MultiCardService:
                 return
         card.lease_state = "idle"
 
+    async def _container_already_stopped(
+        self, name: str, exc: BaseException
+    ) -> bool:
+        """容器已不存在/已停止时视为停止成功，避免 already stopped 抖动失败。"""
+
+        list_states = getattr(self._backend, "list_states", None)
+        if callable(list_states):
+            try:
+                states = await list_states()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 查询失败时保守按未停处理
+                states = None
+            if isinstance(states, dict):
+                state = states.get(name)
+                if state is None:
+                    return True
+                if isinstance(state, str):
+                    normalized = state.strip().lower()
+                    if normalized not in RUNNING_OR_PAUSED_STATES:
+                        return True
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "no such container",
+                "already stopped",
+                "is not running",
+                "not running",
+                "container not found",
+            )
+        )
+
     async def _stop_container_names(
         self, names: tuple[str, ...]
     ) -> tuple[tuple[str, ...], str | None]:
@@ -1769,6 +3145,14 @@ class MultiCardService:
             except asyncio.CancelledError:
                 raise _StopCancelled(names[index:]) from None
             except Exception as exc:  # noqa: BLE001
+                try:
+                    already = await self._container_already_stopped(
+                        name, exc
+                    )
+                except asyncio.CancelledError:
+                    raise _StopCancelled(names[index:]) from None
+                if already:
+                    continue
                 return (
                     names[index:],
                     _sanitize(f"{type(exc).__name__}: {exc}"),
@@ -1829,6 +3213,11 @@ class MultiCardService:
                 return
             card.generation += 1
             generation = card.generation
+            lost_lease = card.lease
+            if lost_lease is not None:
+                self._residual_leases.pop(
+                    self._residual_key(lost_lease), None
+                )
             card.lease = None
             card.lease_error = _sanitize(reason)
             card.last_error = "lease_lost"
@@ -1973,12 +3362,7 @@ class MultiCardService:
             else:
                 if slot.state != "ready":
                     return False
-                if require_idle and (
-                    slot.active != 0
-                    or slot.active_rids
-                    or slot.proxy_active != 0
-                    or self._waiters[engine] != 0
-                ):
+                if require_idle and not self._card_idle_for_stop_locked(card):
                     return False
             names = (
                 slot.pending_stop
@@ -2160,7 +3544,7 @@ class MultiCardService:
             return True
         except LeaseError as exc:
             status = getattr(exc, "status", None)
-            if status in (404, 409):
+            if status in (404, 409, 410):
                 await self._clear_card_lease(
                     card, lease_id, lease_epoch, error=None
                 )
@@ -2301,6 +3685,76 @@ class MultiCardService:
             self._update_state_locked()
 
     # --------------------------------------------------------------- cleanup
+    async def _shutdown_release_lease(
+        self, lease: LeaseInfo, context: str
+    ) -> bool:
+        """关闭时对残余租约做有界重试释放；404/409/410/Conflict 视为已释放。"""
+
+        for attempt in range(3):
+            try:
+                released = await self._attempt_release_lease(
+                    lease, context=context
+                )
+            except asyncio.CancelledError:
+                raise
+            if released:
+                return True
+            if attempt < 2:
+                delay = min(
+                    max(
+                        float(self.settings.release_retry_base_s),
+                        0.001,
+                    )
+                    * (2 ** attempt),
+                    0.5,
+                )
+                await self._sleep(delay)
+        return False
+
+    async def _clear_shutdown_lease(
+        self,
+        key: tuple[str, int],
+        lease: LeaseInfo,
+        gpus: list[int],
+    ) -> None:
+        async with self._lock:
+            record = self._residual_leases.pop(key, None)
+            for gpu in gpus:
+                card = self._cards.get(gpu)
+                if card is None or not self._lease_identity_matches(
+                    card, lease.lease_id, lease.epoch
+                ):
+                    continue
+                card.lease = None
+                card.lease_state = "idle"
+                card.renew_at = None
+                card.renew_retry_at = None
+                card.release_retry_at = None
+                card.release_backoff_s = None
+                card.lease_error = None
+                card.last_error = None
+                card.acquire_task = None
+                card.acquire_backoff_s = None
+                card.acquire_retry_at = None
+                for engine in ENGINE_ORDER:
+                    slot = card.slot(engine)
+                    if slot.state == "waiting_lease":
+                        slot.state = "stopped"
+                    if slot.state == "stopped":
+                        slot.healthy = False
+                        slot.pending_stop = ()
+                        slot.retry_at = None
+                        slot.stop_backoff_s = None
+                        slot.last_error = None
+            if record is not None:
+                for stale in (
+                    _sanitize(record.reason),
+                    _sanitize(f"{record.reason}; release_failed"),
+                ):
+                    if self._last_error == stale:
+                        self._last_error = None
+            self._update_state_locked()
+
     async def shutdown(self) -> dict:
         self._closed = True
         if not self.settings.enabled:
@@ -2312,6 +3766,26 @@ class MultiCardService:
                 self._last_error = "shutdown_write_unavailable"
                 self._update_state_locked()
             return self.snapshot()
+
+        # 跟踪/等待 in-flight adopt（中心 RTT 内关闭避免 adopted 租约泄漏）；
+        # 有界等待，超时后仍继续关闭并记录。
+        async with self._lock:
+            has_inflight_adopt = any(
+                int(card.adopting_inflight) > 0
+                for card in self._cards.values()
+            )
+        if has_inflight_adopt:
+            try:
+                await asyncio.wait_for(
+                    self._adopts_idle.wait(), timeout=2.0
+                )
+            except asyncio.TimeoutError:
+                LOGGER.warning(
+                    "shutdown adopt wait timeout: inflight adopt not finished"
+                )
+                async with self._lock:
+                    self._last_error = "shutdown_adopt_timeout"
+                    self._update_state_locked()
 
         tasks: list[asyncio.Task] = []
         for card in self._cards.values():
@@ -2332,82 +3806,101 @@ class MultiCardService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        for card in sorted(
-            self._cards.values(), key=lambda item: item.gpu
-        ):
-            for engine in ENGINE_ORDER:
-                slot = card.slot(engine)
-                async with self._lock:
-                    state = slot.state
-                if state in (
-                    "ready",
-                    "loading",
-                    "stopping",
-                    "stop_failed",
-                    "failed",
-                ):
-                    await self._force_stop_slot(card, engine)
-                elif state == "waiting_lease":
-                    async with self._lock:
-                        slot.state = "stopped"
-                        slot.healthy = False
-                        slot.retry_at = None
-                        self._update_state_locked()
-
-        async with self._lock:
-            for card in self._cards.values():
+        async with self._tick_lock:
+            # 覆盖 held/stopping/releasing/error 等所有状态：先强制停容器。
+            for card in sorted(
+                self._cards.values(), key=lambda item: item.gpu
+            ):
                 for engine in ENGINE_ORDER:
-                    self._clear_slot_requests_locked(
-                        engine, card.slot(engine)
-                    )
-            self._update_state_locked()
+                    slot = card.slot(engine)
+                    async with self._lock:
+                        state = slot.state
+                    if state in (
+                        "ready",
+                        "loading",
+                        "stopping",
+                        "stop_failed",
+                        "failed",
+                    ):
+                        await self._force_stop_slot(card, engine)
+                    elif state == "waiting_lease":
+                        async with self._lock:
+                            slot.state = "stopped"
+                            slot.healthy = False
+                            slot.retry_at = None
+                            self._update_state_locked()
 
-        now = self._now()
-        for card in sorted(
-            self._cards.values(), key=lambda item: item.gpu
-        ):
+            now = self._now()
+            leases: dict[
+                tuple[str, int], tuple[LeaseInfo, str, list[int]]
+            ] = {}
             async with self._lock:
-                if card.lease is None:
-                    continue
-            await self._maybe_release_card(card, now)
+                for card in self._cards.values():
+                    card.pending_ensure.clear()
+                    card.adopting_inflight = 0
+                    for engine in ENGINE_ORDER:
+                        self._clear_slot_requests_locked(
+                            engine, card.slot(engine)
+                        )
+                self._sync_error_cards_residual_locked(now)
+                for card in sorted(
+                    self._cards.values(), key=lambda item: item.gpu
+                ):
+                    if card.lease is None:
+                        continue
+                    key = self._residual_key(card.lease)
+                    context = card.lease_error or card.lease_state or "shutdown"
+                    if key in leases:
+                        leases[key][2].append(card.gpu)
+                    else:
+                        leases[key] = (card.lease, context, [card.gpu])
+                for key, record in self._residual_leases.items():
+                    if key in leases:
+                        lease, context, gpus = leases[key]
+                        if record.card_gpu is not None and record.card_gpu not in gpus:
+                            gpus.append(record.card_gpu)
+                        leases[key] = (lease, context, gpus)
+                    else:
+                        gpus = (
+                            [record.card_gpu]
+                            if record.card_gpu is not None
+                            else []
+                        )
+                        leases[key] = (record.lease, record.reason, gpus)
+                self._update_state_locked()
 
-        # 关闭时对 error 卡上残留租约做一次 best-effort release。
-        for card in sorted(
-            self._cards.values(), key=lambda item: item.gpu
-        ):
-            async with self._lock:
-                lease = (
-                    card.lease
-                    if card.lease_state == "error"
-                    else None
+            for key, (lease, context, gpus) in leases.items():
+                released = await self._shutdown_release_lease(
+                    lease, context
                 )
-            if lease is None:
-                continue
-            cleared = False
-            try:
-                await self._lease_client.release(lease)
-                cleared = True
-            except asyncio.CancelledError:
-                raise
-            except LeaseConflict:
-                cleared = True
-            except LeaseError as exc:
-                if getattr(exc, "status", None) in (404, 409):
-                    cleared = True
-            except Exception:  # noqa: BLE001
-                cleared = False
-            if not cleared:
-                continue
-            async with self._lock:
-                if card.lease is lease:
-                    card.lease = None
-                    card.lease_state = "idle"
-                    card.release_retry_at = None
-                    card.release_backoff_s = None
+                if released:
+                    await self._clear_shutdown_lease(key, lease, gpus)
+                    continue
+                message = _sanitize(f"{context}; release_failed")
+                async with self._lock:
+                    record = self._residual_leases.get(key)
+                    if record is None:
+                        record = self._schedule_residual_lease_locked(
+                            lease,
+                            message,
+                            card_gpu=gpus[0] if gpus else None,
+                        )
+                    for gpu in gpus:
+                        card = self._cards.get(gpu)
+                        if card is None or not self._lease_identity_matches(
+                            card, lease.lease_id, lease.epoch
+                        ):
+                            continue
+                        card.lease = lease
+                        card.lease_state = "error"
+                        card.lease_error = message
+                        card.release_retry_at = record.retry_at
+                        card.release_backoff_s = record.backoff_s
+                    self._last_error = message
                     self._update_state_locked()
 
-        async with self._lock:
-            self._update_state_locked()
+            async with self._lock:
+                self._update_state_locked()
         return self.snapshot()
 
     async def aclose(self) -> None:
@@ -2434,6 +3927,215 @@ class MultiCardService:
         if self._http_client is not None and self._owns_http:
             await self._http_client.aclose()
             self._http_client = None
+
+    # ------------------------------------------------------------ heartbeat
+    def _card_model_available_locked(self, card: CardState) -> bool:
+        if (
+            not self.settings.enabled
+            or self._closed
+            or not self._write_allowed()
+        ):
+            return False
+        if card.lease_state in (
+            "releasing",
+            "cleaning",
+            "error",
+            "stopping",
+            "stop_failed",
+        ):
+            return False
+        if card.release_retry_at is not None:
+            return False
+        for engine in ENGINE_ORDER:
+            if card.slot(engine).state in (
+                "stopping",
+                "stop_failed",
+                "failed",
+            ):
+                return False
+        return True
+
+    def _slot_pending_waits_locked(
+        self, card: CardState, engine: str
+    ) -> list[float]:
+        slot = card.slot(engine)
+        values = [
+            float(value)
+            for value in slot.pending_placements.values()
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        ]
+        for value in card.pending_ensure.get(engine, {}).values():
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            ):
+                values.append(float(value))
+        return values
+
+    def _oldest_wait_s(self, starts: list[float], now: float) -> float:
+        if not starts:
+            return 0.0
+        value = max(0.0, now - min(starts))
+        if not math.isfinite(value):
+            return 0.0
+        return round(float(value), 3)
+
+    def heartbeat_payload(self) -> dict:
+        """构造中心模型级心跳负载（严格类型；配置未拉取时 models=[]）。"""
+
+        now = self._now()
+        cards = [
+            self._cards[gpu] for gpu in sorted(self._cards)
+        ]
+        # 多单卡租约场景：顶层 lease_id/epoch 固定空串/0（中心明确允许且推荐，
+        # 每个卡的租约身份在 models 之外不冒充域级租约）。
+        lease_id = ""
+        lease_epoch = 0
+
+        active_jobs = 0
+        placement_pending = 0
+        all_starts: list[float] = []
+        for card in cards:
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                active_jobs += int(slot.active)
+                placement_pending += len(slot.pending_placements)
+                all_starts.extend(
+                    float(value)
+                    for value in slot.pending_placements.values()
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(float(value))
+                )
+                all_starts.extend(
+                    float(value)
+                    for value in card.pending_ensure.get(
+                        engine, {}
+                    ).values()
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(float(value))
+                )
+        for engine in ENGINE_ORDER:
+            all_starts.extend(
+                float(value)
+                for value in self._waiter_since.get(engine, [])
+                if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            )
+        queue_depth = int(
+            placement_pending
+            + sum(max(0, int(v)) for v in self._waiters.values())
+        )
+        oldest_wait_s = self._oldest_wait_s(all_starts, now)
+
+        loaded_models = [
+            engine
+            for engine in ENGINE_ORDER
+            if any(
+                card.slot(engine).state == "ready" for card in cards
+            )
+        ]
+
+        models: list[dict] = []
+        for engine in ENGINE_ORDER:
+            for gpu in self._allowed_gpus(engine):
+                card = self._cards.get(gpu)
+                if card is None:
+                    continue
+                slot = card.slot(engine)
+                loaded = slot.state == "ready"
+                starts = self._slot_pending_waits_locked(card, engine)
+                models.append(
+                    {
+                        "model": engine,
+                        "group_id": card.group_id,
+                        "active": int(slot.active),
+                        "queue": int(
+                            len(slot.pending_placements)
+                            + len(card.pending_ensure.get(engine, {}))
+                        ),
+                        "oldest_wait_s": self._oldest_wait_s(starts, now),
+                        "workers": 1,
+                        "available": bool(
+                            self._card_model_available_locked(card)
+                        ),
+                        "loaded": bool(loaded),
+                        "actual_gpus": [int(gpu)] if loaded else [],
+                        "placement_adopt": 1,
+                        "center_placement": 1,
+                    }
+                )
+        return {
+            "domain": "PADDLEOCR",
+            "lease_id": lease_id,
+            "epoch": int(lease_epoch),
+            "active_jobs": int(max(0, active_jobs)),
+            "queue_depth": int(max(0, queue_depth)),
+            "oldest_wait_s": float(oldest_wait_s),
+            "loaded_models": loaded_models,
+            "gpu_usage": {},
+            "models": models,
+        }
+
+    build_heartbeat_payload = heartbeat_payload
+
+    def record_heartbeat(self, error: str | None = None) -> None:
+        """记录脱敏心跳结果；错误只保留稳定类型/码，不影响主流程。"""
+
+        if error is None:
+            self._heartbeat_error = None
+            self._heartbeat_ok_at = self._now()
+        else:
+            self._heartbeat_error = _sanitize(error)
+
+    @property
+    def heartbeat_error(self) -> str | None:
+        return self._heartbeat_error
+
+    def pa_health_snapshot(self) -> dict:
+        """本机 5562 入口 /health：满足中心 BFF 观测，不泄漏租约/令牌/错误。"""
+
+        hb = self.heartbeat_payload()
+        snap = self.health_snapshot()
+        engines_snapshot = snap.get("engines") or {}
+        engines: dict[str, dict] = {}
+        for engine in ENGINE_ORDER:
+            slot_summaries = [
+                card.slot(engine) for card in self._cards.values()
+            ]
+            ready = any(slot.state == "ready" for slot in slot_summaries)
+            source = engines_snapshot.get(engine) or {}
+            engines[engine] = {
+                "ready": bool(ready),
+                "state": str(source.get("state") or "idle"),
+            }
+        serving = int(max(0, hb["active_jobs"]))
+        waiting = int(max(0, hb["queue_depth"]))
+        oldest = float(hb["oldest_wait_s"]) if waiting > 0 else 0.0
+        if not math.isfinite(oldest) or oldest < 0:
+            oldest = 0.0
+        return {
+            "ok": True,
+            "gateway": CONTROLLER_VERSION,
+            "domain": "PADDLEOCR",
+            "lifecycle_owner": "paddleocr-controller",
+            "lease_management": False,
+            "container_management": False,
+            "controller": {
+                "ok": True,
+                "state": str(snap.get("state") or "idle"),
+            },
+            "engines": engines,
+            "engines_state": "known",
+            "serving": serving,
+            "waiting": waiting,
+            "oldest_wait_s": oldest,
+        }
 
     # -------------------------------------------------------------- snapshot
     def _engine_summary(self, engine: str, *, detailed: bool) -> dict:
@@ -2532,6 +4234,11 @@ class MultiCardService:
             for card in self._cards.values()
             if card.release_retry_at is not None
         ]
+        values.extend(
+            record.retry_at
+            for record in self._residual_leases.values()
+            if record.retry_at is not None
+        )
         if not values:
             return None
         return _iso_from_epoch(min(values))

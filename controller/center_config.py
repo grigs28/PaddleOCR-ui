@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from dataclasses import dataclass, replace
@@ -18,6 +19,72 @@ import httpx
 CONFIG_PATH = "/api/cluster/config"
 MAX_CONFIG_BYTES = 256 * 1024
 DOMAIN_NAME = "PADDLEOCR"
+
+
+def make_group_id(domain: str, gpus) -> str:
+    """按中心 0.40.x 规则生成域级 group_id（不含模型）。
+
+    ``grp-`` + sha256(json.dumps([DOMAIN, sorted(gpus)], ensure_ascii=False,
+    separators=(",", ":"))).hexdigest()[:40]。
+    """
+
+    if gpus is None or isinstance(gpus, (str, bytes, bool)):
+        raise ValueError("gpus 必须是整数序列")
+    try:
+        items = list(gpus)
+    except TypeError as exc:
+        raise ValueError("gpus 必须是整数序列") from exc
+    normalized: list[int] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError("gpus 必须是非负整数序列")
+        if item in normalized:
+            raise ValueError("gpus 不能重复")
+        normalized.append(item)
+    if not normalized:
+        raise ValueError("gpus 不能为空")
+    normalized.sort()
+    key = json.dumps(
+        [str(domain or "").upper(), normalized],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return "grp-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:40]
+
+
+def placement_group_id(gpus, domain: str = DOMAIN_NAME) -> str:
+    """PADDLEOCR 域级 group_id 便捷入口。"""
+
+    return make_group_id(domain, gpus)
+
+
+def lease_shape_for_gpus(gpus):
+    """返回域级 canonical 租约形状；非法/空卡集返回 None。"""
+
+    if gpus is None or isinstance(gpus, (str, bytes, bool)):
+        return None
+    try:
+        items = list(gpus)
+    except TypeError:
+        return None
+    out: list[int] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        if item in out:
+            return None
+        out.append(item)
+    if not out:
+        return None
+    out.sort()
+    return {
+        "gpus": list(out),
+        "workers": len(out),
+        "mem_budget_mb": 0,
+        "cards": len(out),
+        "capacity": len(out),
+        "workers_map": {str(g): 1 for g in out},
+    }
 
 
 @dataclass(frozen=True)

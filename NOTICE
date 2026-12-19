@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.1
+PaddleOCR Web UI v1.8.2
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,17 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-19  v1.8.2 控制器 0.4.0 接入 Aster 0.40.21 PA
+           placement/adopt 与模型级心跳：一张卡一份域级 GPU 组租约
+           (grp-<sha256>)、VL/v6 共卡共享 lease；新增 5562 PA 入口
+           支持 X-Aster-Placement-* 头/adopt/流式转发/健康契约；
+           idle_grace_s 上限 300 秒，70/71 配 15 秒整卡空闲后停全部
+           容器→显存≤1024MiB→整组 release，失败保留租约指数退避
+           持续重试至最终退租；08 WebUI 支持 OCR_API_KEY 与
+           OCR_API_ALLOWED_ORIGINS（仅白名单 HTTPS 发 X-Api-Key、
+           禁重定向），API 地址可改接 50 /paddleocr；控制器 638 项、
+           后端 103 项测试通过。未修改 Aster 源码、UI 业务逻辑或依赖；
+           已 push feature/preview-performance，未合并 master。
 2026-12-17  v1.8.1 控制器 0.3.1 租约后清卡：多卡与 legacy 控制器在拿到
            租约后先确认/清空分配 GPU（CardCleaner + ImageHub 内部释放
            接口，token 0600 文件、CA 安全加载、清卡预算锚定租约 TTL），

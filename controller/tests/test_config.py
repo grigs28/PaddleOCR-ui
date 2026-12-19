@@ -162,8 +162,8 @@ class NumericBoundsTest(unittest.TestCase):
             "recovery_grace_s": ("0", "-1"),
             "vl_start_timeout_s": ("0", "-1"),
             "v6_start_timeout_s": ("0", "-1"),
-            # 用户明确 IDLE_GRACE_S 最多 5 秒，且不能为 0/负数。
-            "idle_grace_s": ("0", "-1", "6"),
+            # 空闲宽限至少 1 秒、上限 300 秒，不能为 0/负数。
+            "idle_grace_s": ("0", "-1", "301", "1000"),
             "warmup_hold_s": ("-1",),
             "shutdown_drain_timeout_s": ("-1",),
             "gpu_free_mb_threshold": ("-1",),
@@ -184,13 +184,13 @@ class NumericBoundsTest(unittest.TestCase):
         self.assertEqual(settings.warmup_hold_s, 0)
         self.assertEqual(settings.shutdown_drain_timeout_s, 0)
 
-    def test_idle_grace_must_be_between_one_and_five(self):
-        for value in ("1", "5"):
+    def test_idle_grace_must_be_between_one_and_three_hundred(self):
+        for value in ("1", "5", "6", "15", "300"):
             with self.subTest(value=value):
                 settings = self._settings(idle_grace_s=value)
                 self.assertEqual(settings.idle_grace_s, int(value))
 
-        for value in ("0", "-1", "6", "100"):
+        for value in ("0", "-1", "301", "1000"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     self._settings(idle_grace_s=value)

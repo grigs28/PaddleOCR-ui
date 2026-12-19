@@ -6,11 +6,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
+import re
 from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 
 
 def _normalize_token_path_text(value: str) -> str | None:
@@ -50,8 +57,8 @@ class ControllerSettings(BaseSettings):
     lease_wait_chunk_s: int = Field(default=600, gt=0)
     renew_at_ratio: float = Field(default=0.33, gt=0, lt=1)
 
-    # 用户明确：空闲宽限最多 5 秒，且不能为 0/负数。
-    idle_grace_s: int = Field(default=5, ge=1, le=5)
+    # 空闲宽限默认 5 秒，上限 300 秒；70/71 多卡部署按整卡 15 秒回收配置。
+    idle_grace_s: int = Field(default=5, ge=1, le=300)
     # 0 或负值会让所有活动立即 stale，可能误清长任务，必须 > 0。
     activity_stale_s: int = Field(default=14400, gt=0)
     # 恢复静默期保护重启后的长请求，0 会关闭该保护，必须 > 0。
@@ -77,6 +84,11 @@ class ControllerSettings(BaseSettings):
     instance_capacity: int = Field(default=1, ge=1)
     config_ttl_s: int = Field(default=60, gt=0)
     container_backend: str = "agent"
+    # PA 入口（替代旧 Aster 5562 网关）；默认关闭，空值不监听。
+    ingress_listen: str = ""
+    heartbeat_interval_s: float = Field(default=5.0, gt=0)
+    placement_wait_s: float = Field(default=600.0, gt=0)
+    ingress_timeout_s: float = Field(default=3600.0, gt=0)
 
     # 租约后清卡（ImageHub 等外部占用）；默认关闭，未配置时 GPU 不空即拒绝加载。
     card_cleanup_url: str = ""
@@ -158,6 +170,70 @@ class ControllerSettings(BaseSettings):
         if not math.isfinite(number) or number <= 0:
             return default
         return number
+
+    @field_validator(
+        "heartbeat_interval_s",
+        "placement_wait_s",
+        "ingress_timeout_s",
+        mode="before",
+    )
+    @classmethod
+    def _validate_pa_positive_numbers(cls, value):
+        if isinstance(value, bool) or value is None:
+            raise ValueError("PA 时长配置必须是有限正数")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PA 时长配置必须是有限正数") from exc
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError("PA 时长配置必须是有限正数")
+        return number
+
+    @field_validator("ingress_listen", mode="before")
+    @classmethod
+    def _validate_ingress_listen(cls, value):
+        """空串关闭入口；非空必须是合法 host:port（支持 0.0.0.0 与 [IPv6]）。"""
+
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("ingress_listen 必须是字符串")
+        text = value.strip()
+        if not text:
+            return ""
+        if any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or ch.isspace()
+            or ch in "/\\?#@"
+            for ch in text
+        ):
+            raise ValueError("ingress_listen 含非法字符")
+        if text.startswith("["):
+            host, sep, port_text = text[1:].partition("]:")
+            if not sep or not host or "[" in port_text or "]" in port_text:
+                raise ValueError("ingress_listen 必须是 host:port")
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError as exc:
+                raise ValueError("ingress_listen IPv6 地址非法") from exc
+        else:
+            host, sep, port_text = text.rpartition(":")
+            if not sep or not host or ":" in host:
+                raise ValueError("ingress_listen 必须是 host:port")
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                if not _HOSTNAME_RE.match(host):
+                    raise ValueError("ingress_listen 主机非法")
+        if not host or any(ch in host for ch in "[]"):
+            raise ValueError("ingress_listen 主机非法")
+        if not port_text.isascii() or not port_text.isdigit():
+            raise ValueError("ingress_listen 端口必须是整数")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError("ingress_listen 端口超出范围")
+        return text
 
     @field_validator("container_backend")
     @classmethod

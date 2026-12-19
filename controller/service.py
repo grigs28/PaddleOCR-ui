@@ -5,7 +5,7 @@
 - 每个引擎有独立 :class:`EngineRuntime`；``lock + generation`` 串行该引擎的
   stop/start，``stop_pending`` 时 ensure 等待 stop 结束再重新对账。
 - 引擎空闲基准为 ``max(last_activity,last_waiter_left,load_done,
-  recovery_until,warmup_until)``，deadline = 基准 + ``idle_grace_s``（≤5 秒）。
+  recovery_until,warmup_until)``，deadline = 基准 + ``idle_grace_s``（默认 5 秒，多卡可按整卡宽限配置）。
   每引擎 asyncio timer 使用注入 ``timer_sleep``/``clock`` 的绝对 deadline 循环，
   不依赖 1 秒 tick；tick 只做兜底对账。
 - 引擎级启动/停止失败只写该引擎状态，不写域 ``error``，不阻断另一引擎；

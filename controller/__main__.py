@@ -43,6 +43,8 @@ from controller.multicard import (
     MultiCardService,
 )
 from controller.multicard_config import load_card_specs
+from controller.pa_heartbeat import HeartbeatLoop
+from controller.pa_ingress import PaIngress
 from controller.recovery import RecoveryLock
 from controller.secure_files import read_secure_secret
 from controller.service import ControllerService, ServiceError
@@ -319,6 +321,8 @@ class Runtime:
     recovery_guard: RecoveryGuard | None
     center_config: CenterConfigClient | None = None
     front_proxy: FrontProxy | None = None
+    heartbeat: HeartbeatLoop | None = None
+    ingress: PaIngress | None = None
     multicard: bool = False
 
     async def aclose(self) -> None:
@@ -326,6 +330,8 @@ class Runtime:
             # 幂等兜底：service.aclose 取消 release 任务后应已释放。
             self.recovery_guard.release()
         for client in (
+            self.ingress,
+            self.heartbeat,
             self.front_proxy,
             self.center_config,
             self.probe,
@@ -502,6 +508,23 @@ def _build_multicard_runtime(
         card_cleaner=card_cleaner,
     )
     front_proxy = FrontProxy(service, card_specs)
+    heartbeat = HeartbeatLoop(
+        service,
+        lease,
+        interval_s=float(settings.heartbeat_interval_s),
+    )
+    ingress = None
+    if settings.ingress_listen:
+        try:
+            ingress = PaIngress(
+                service,
+                card_specs,
+                settings,
+                timeout=float(settings.ingress_timeout_s),
+                placement_wait_s=float(settings.placement_wait_s),
+            )
+        except ValueError as exc:
+            raise ConfigError(f"PA 入口配置非法: {exc}") from exc
     return Runtime(
         service=service,
         lease=lease,
@@ -511,6 +534,8 @@ def _build_multicard_runtime(
         recovery_guard=None,
         center_config=center_config,
         front_proxy=front_proxy,
+        heartbeat=heartbeat,
+        ingress=ingress,
         multicard=True,
     )
 
@@ -706,6 +731,20 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
                 raise
             if runtime.front_proxy is not None:
                 await runtime.front_proxy.start()
+            if runtime.ingress is not None:
+                try:
+                    await runtime.ingress.start()
+                except Exception as exc:  # noqa: BLE001 - 端口 bind 失败 fail-closed
+                    LOGGER.error(
+                        "pa ingress start failed on %s: %s",
+                        settings.ingress_listen,
+                        type(exc).__name__,
+                    )
+                    raise ConfigError(
+                        f"PA 入口端口绑定失败: {settings.ingress_listen}"
+                    ) from exc
+            if runtime.heartbeat is not None:
+                await runtime.heartbeat.start()
         else:
             # 通过 start_startup() 统一创建 startup_reconcile 任务，避免入口与
             # 并发 ensure 各自启动一次对账。
@@ -729,6 +768,20 @@ async def serve(settings: ControllerSettings, *, environ=None) -> None:
             tick_task.cancel()
             with suppress(asyncio.CancelledError):
                 await tick_task
+        if runtime.heartbeat is not None:
+            try:
+                await runtime.heartbeat.stop()
+            except Exception as exc:  # noqa: BLE001 - 停止路径尽力而为
+                LOGGER.error(
+                    "heartbeat stop failed: %s", type(exc).__name__
+                )
+        if runtime.ingress is not None:
+            try:
+                await runtime.ingress.aclose()
+            except Exception as exc:  # noqa: BLE001 - 停止路径尽力而为
+                LOGGER.error(
+                    "pa ingress close failed: %s", type(exc).__name__
+                )
         if runtime.front_proxy is not None:
             try:
                 await runtime.front_proxy.aclose()
