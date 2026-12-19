@@ -93,6 +93,22 @@ class ApiKeyConfigTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         content = (root / ".env.example").read_text(encoding="utf-8")
         self.assertIn("OCR_API_KEY=\n", content)
+        self.assertIn("OCR_API_ALLOWED_ORIGINS=", content)
+        self.assertIn("PPOCRV6_SERVICE_URL", content)
+
+    def test_allowed_origins_default_and_env(self):
+        self.assertEqual(
+            Settings.model_fields["ocr_api_allowed_origins"].default,
+            "https://192.168.0.50:8443",
+        )
+        with mock.patch.dict(os.environ, {
+            "OCR_API_ALLOWED_ORIGINS": "https://a.example.com,https://b.example.com:8443",
+        }, clear=False):
+            s = Settings(_env_file=None)
+        self.assertEqual(
+            s.ocr_api_allowed_origins,
+            "https://a.example.com,https://b.example.com:8443",
+        )
 
 
 class OcrClientHeaderTest(unittest.IsolatedAsyncioTestCase):
@@ -113,6 +129,110 @@ class OcrClientHeaderTest(unittest.IsolatedAsyncioTestCase):
             "https://192.168.0.50:8443/paddleocr/layout-parsing",
         )
         self.assertEqual(calls[0]["kwargs"]["headers"], {"X-Api-Key": "ak-vl-secret"})
+        self.assertIs(calls[0]["kwargs"]["allow_redirects"], False)
+
+    async def test_http_target_never_sends_api_key(self):
+        calls = []
+        settings = _settings(
+            ocr_service_url="http://192.168.0.50:8443/paddleocr",
+            ppocrv6_service_url="http://192.168.0.50:8443/paddleocr",
+            ocr_api_key="ak-http-secret",
+        )
+        responses = [FakeResponse(200, payload={"errorCode": 0, "result": {}})]
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(calls, responses)):
+            await ocr_client.ocr_client._call_layout_parsing("Zm9v", file_type=0, timeout=10)
+        self.assertNotIn("headers", calls[0]["kwargs"])
+        # health_check 同样不带
+        calls = []
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(
+                                      calls, [FakeResponse(200, payload={"errorCode": 0})])):
+            self.assertTrue(await ocr_client.ocr_client.health_check())
+        self.assertNotIn("headers", calls[0]["kwargs"])
+        # PP-OCRv6 同样不带
+        calls = []
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            f.write(b"fake-image")
+            path = f.name
+        try:
+            with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                    mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                      side_effect=_session_factory(
+                                          calls, [FakeResponse(200, payload={"errorCode": 0, "result": {"ocrResults": []}})])):
+                await ocr_client.ocr_client.recognize_ppocrv6(path, is_pdf=False)
+        finally:
+            os.unlink(path)
+        self.assertNotIn("headers", calls[0]["kwargs"])
+
+    async def test_non_allowlist_https_host_gets_no_api_key(self):
+        base = "https://evil.example.com/paddleocr"
+        settings = _settings(
+            ocr_service_url=base,
+            ppocrv6_service_url=base,
+            ocr_api_key="ak-evil-secret",
+        )
+        calls = []
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(
+                                      calls, [FakeResponse(200, payload={"errorCode": 0})])):
+            await ocr_client.ocr_client._call_layout_parsing("Zm9v", file_type=0, timeout=10)
+        self.assertNotIn("headers", calls[0]["kwargs"])
+        self.assertNotIn("ak-evil-secret", repr(calls[0]))
+        calls = []
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(
+                                      calls, [FakeResponse(200, payload={"errorCode": 0})])):
+            await ocr_client.ocr_client.health_check()
+        self.assertNotIn("headers", calls[0]["kwargs"])
+        calls = []
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            f.write(b"fake-image")
+            path = f.name
+        try:
+            with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                    mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                      side_effect=_session_factory(
+                                          calls, [FakeResponse(200, payload={"errorCode": 0, "result": {"ocrResults": []}})])):
+                await ocr_client.ocr_client.recognize_ppocrv6(path, is_pdf=False)
+        finally:
+            os.unlink(path)
+        self.assertNotIn("headers", calls[0]["kwargs"])
+
+    async def test_origin_match_ignores_url_path_and_uses_comma_list(self):
+        # 允许列表多条 + URL 带路径，origin 仍严格匹配
+        settings = _settings(
+            ocr_service_url="https://192.168.0.50:8443/paddleocr/v1/",
+            ppocrv6_service_url="https://192.168.0.50:8443/paddleocr/",
+            ocr_api_key="ak-path-secret",
+            ocr_api_allowed_origins=(
+                "https://other.example.com, https://192.168.0.50:8443"
+            ),
+        )
+        calls = []
+        with mock.patch.object(ocr_client, "get_settings", return_value=settings), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(
+                                      calls, [FakeResponse(200, payload={"errorCode": 0})])):
+            await ocr_client.ocr_client._call_layout_parsing("Zm9v", file_type=0, timeout=10)
+        self.assertEqual(calls[0]["kwargs"]["headers"], {"X-Api-Key": "ak-path-secret"})
+        # 子域名或不同端口不算匹配
+        not_allowed = _settings(
+            ocr_service_url="https://192.168.0.50:8444/paddleocr",
+            ocr_api_key="ak-path-secret",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
+        )
+        calls = []
+        with mock.patch.object(ocr_client, "get_settings", return_value=not_allowed), \
+                mock.patch.object(ocr_client.aiohttp, "ClientSession",
+                                  side_effect=_session_factory(
+                                      calls, [FakeResponse(200, payload={"errorCode": 0})])):
+            await ocr_client.ocr_client._call_layout_parsing("Zm9v", file_type=0, timeout=10)
+        self.assertNotIn("headers", calls[0]["kwargs"])
 
     async def test_vl_without_key_sends_no_auth_header(self):
         calls = []
@@ -238,6 +358,7 @@ class OcrClientHeaderTest(unittest.IsolatedAsyncioTestCase):
             "https://192.168.0.50:8443/paddleocr/health",
         )
         self.assertEqual(calls[0]["kwargs"]["headers"], {"X-Api-Key": "ak-health-secret"})
+        self.assertIs(calls[0]["kwargs"]["allow_redirects"], False)
 
     async def test_health_check_without_key_sends_no_auth_header(self):
         calls = []
@@ -327,9 +448,15 @@ class FakeHttpxResponse:
 
 class FakeHttpxClient:
     calls = []
+    init_kwargs = []
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, follow_redirects=None):
         self.timeout = timeout
+        self.follow_redirects = follow_redirects
+        FakeHttpxClient.init_kwargs.append({
+            "timeout": timeout,
+            "follow_redirects": follow_redirects,
+        })
 
     async def __aenter__(self):
         return self
@@ -353,6 +480,7 @@ class _FakeJsonRequest:
 class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         FakeHttpxClient.calls = []
+        FakeHttpxClient.init_kwargs = []
 
     async def _call(self, service, settings):
         with mock.patch.object(admin_settings_router, "_require_admin",
@@ -370,6 +498,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
             ppocrv6_service_url="https://192.168.0.50:8443/paddleocr",
             mineru_service_url="http://192.168.0.71:5555",
             ocr_api_key="ak-admin-ocr",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
         )
         res = await self._call("ocr", settings)
         self.assertTrue(res["ok"])
@@ -377,6 +506,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
                          "https://192.168.0.50:8443/paddleocr/health")
         self.assertEqual(FakeHttpxClient.calls[0]["headers"],
                          {"X-Api-Key": "ak-admin-ocr"})
+        self.assertIs(FakeHttpxClient.init_kwargs[0]["follow_redirects"], False)
 
     async def test_ppocrv6_test_connection_sends_api_key(self):
         settings = types.SimpleNamespace(
@@ -384,6 +514,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
             ppocrv6_service_url="https://192.168.0.50:8443/paddleocr",
             mineru_service_url="http://192.168.0.71:5555",
             ocr_api_key="ak-admin-v6",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
         )
         res = await self._call("ppocrv6", settings)
         self.assertTrue(res["ok"])
@@ -391,6 +522,32 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
                          "https://192.168.0.50:8443/paddleocr/health")
         self.assertEqual(FakeHttpxClient.calls[0]["headers"],
                          {"X-Api-Key": "ak-admin-v6"})
+        self.assertIs(FakeHttpxClient.init_kwargs[0]["follow_redirects"], False)
+
+    async def test_ocr_test_connection_http_target_has_no_key(self):
+        settings = types.SimpleNamespace(
+            ocr_service_url="http://192.168.0.50:8443/paddleocr",
+            ppocrv6_service_url="http://192.168.0.50:8443/paddleocr",
+            mineru_service_url="http://192.168.0.71:5555",
+            ocr_api_key="ak-admin-http",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
+        )
+        res = await self._call("ocr", settings)
+        self.assertTrue(res["ok"])
+        self.assertEqual(FakeHttpxClient.calls[0]["headers"], {})
+
+    async def test_ocr_test_connection_non_allowlist_host_has_no_key(self):
+        settings = types.SimpleNamespace(
+            ocr_service_url="https://evil.example.com/paddleocr",
+            ppocrv6_service_url="https://evil.example.com/paddleocr",
+            mineru_service_url="http://192.168.0.71:5555",
+            ocr_api_key="ak-admin-evil",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
+        )
+        res = await self._call("ocr", settings)
+        self.assertTrue(res["ok"])
+        self.assertEqual(FakeHttpxClient.calls[0]["headers"], {})
+        self.assertNotIn("ak-admin-evil", repr(FakeHttpxClient.calls[0]))
 
     async def test_mineru_test_connection_has_no_api_key(self):
         settings = types.SimpleNamespace(
@@ -398,6 +555,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
             ppocrv6_service_url="https://192.168.0.50:8443/paddleocr",
             mineru_service_url="http://192.168.0.71:5555",
             ocr_api_key="ak-should-not-go-to-mineru",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
         )
         res = await self._call("mineru", settings)
         self.assertTrue(res["ok"])
@@ -405,6 +563,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
                          "http://192.168.0.71:5555/api/queue/status")
         self.assertIsNone(FakeHttpxClient.calls[0]["headers"])
         self.assertNotIn("ak-should-not-go-to-mineru", repr(FakeHttpxClient.calls[0]))
+        self.assertIs(FakeHttpxClient.init_kwargs[0]["follow_redirects"], False)
 
     async def test_ocr_without_key_sends_no_auth_header(self):
         settings = types.SimpleNamespace(
@@ -412,6 +571,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
             ppocrv6_service_url="http://localhost:5561",
             mineru_service_url="http://192.168.0.71:5555",
             ocr_api_key="",
+            ocr_api_allowed_origins="https://192.168.0.50:8443",
         )
         res = await self._call("ocr", settings)
         self.assertTrue(res["ok"])
@@ -425,6 +585,7 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
                                   return_value=settings):
             res = await admin_settings_router.get_admin_settings(object())
         self.assertNotIn("ocr_api_key", res["settings"])
+        self.assertNotIn("ocr_api_allowed_origins", res["settings"])
         self.assertNotIn("ak-hidden", repr(res))
 
 

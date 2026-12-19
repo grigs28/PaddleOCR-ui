@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     ocr_service_url: str = "http://localhost:5564"
     # Aster 50 网关鉴权（/paddleocr/* 需要 SSO 会话或 Aster API Key）；仅后端内部使用，不暴露给前端
     ocr_api_key: str = ""
+    # 允许携带 ocr_api_key 的 HTTPS origin 白名单（逗号分隔）；仅 .env/env 生效，不加入管理面板
+    ocr_api_allowed_origins: str = "https://192.168.0.50:8443"
     # PaddleOCR-VL 引擎版本标识（/api/version 展示；升级时只改这里）
     ocr_vl_version: str = "PaddleOCR-VL-1.8-0.9B"
     # OCR 请求重试（网关等租约/加载时返回 503/504）

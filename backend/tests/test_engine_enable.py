@@ -320,8 +320,11 @@ class FakeClientSession:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    def post(self, url, json=None, timeout=None):
-        self.calls.append({"url": url, "json": json, "timeout": timeout})
+    def post(self, url, json=None, timeout=None, allow_redirects=None):
+        self.calls.append({
+            "url": url, "json": json, "timeout": timeout,
+            "allow_redirects": allow_redirects,
+        })
         return self.responses.pop(0)
 
 

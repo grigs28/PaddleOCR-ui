@@ -5,6 +5,7 @@ import aiohttp
 import asyncio
 import logging
 from backend.config import get_settings
+from backend.utils.pa_auth import pa_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -18,11 +19,9 @@ class OCRClient:
         return get_settings().ocr_service_url.rstrip("/")
 
     @staticmethod
-    def _auth_headers(settings=None) -> dict:
-        """PaddleOCR 服务鉴权头：仅当配置了 ocr_api_key 时附带 X-Api-Key。"""
-        settings = settings or get_settings()
-        key = str(getattr(settings, "ocr_api_key", "") or "").strip()
-        return {"X-Api-Key": key} if key else {}
+    def _auth_headers(url: str, settings=None) -> dict:
+        """PaddleOCR 服务鉴权头：仅当目标是白名单内 HTTPS origin 时附带 X-Api-Key。"""
+        return pa_auth_headers(url, settings or get_settings())
 
     @property
     def _b64_chunk(self) -> int:
@@ -107,10 +106,11 @@ class OCRClient:
             retry_delay = 0.0
             retry_reason = ""
             try:
-                headers = self._auth_headers(settings)
+                headers = self._auth_headers(url, settings)
                 post_kwargs = {
                     "json": payload,
                     "timeout": aiohttp.ClientTimeout(total=attempt_timeout),
+                    "allow_redirects": False,
                 }
                 if headers:
                     post_kwargs["headers"] = headers
@@ -321,16 +321,16 @@ class OCRClient:
         """检查 OCR 服务健康状态"""
         try:
             settings = get_settings()
+            url = f"{self.base_url}/health"
             get_kwargs = {
                 "timeout": aiohttp.ClientTimeout(total=settings.ocr_health_timeout),
+                "allow_redirects": False,
             }
-            headers = self._auth_headers(settings)
+            headers = self._auth_headers(url, settings)
             if headers:
                 get_kwargs["headers"] = headers
             async with aiohttp.ClientSession() as client:
-                async with client.get(
-                    f"{self.base_url}/health", **get_kwargs,
-                ) as resp:
+                async with client.get(url, **get_kwargs) as resp:
                     data = await resp.json()
                     return data.get("errorCode") == 0
         except Exception:

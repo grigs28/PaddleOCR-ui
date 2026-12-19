@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from backend.api.admin_router import _require_admin
 from backend.config import get_settings
+from backend.utils.pa_auth import pa_auth_headers
 
 router = APIRouter(prefix="/api/v1/admin", tags=["管理后台"])
 
@@ -185,17 +186,14 @@ async def test_service_connection(request: Request):
     service = body.get("service", "")
     import httpx
 
-    def _pa_headers():
-        # Aster 50 /paddleocr 路由鉴权；未配置 key 时保持匿名访问兼容本地/旧部署
-        key = str(getattr(get_settings(), "ocr_api_key", "") or "").strip()
-        return {"X-Api-Key": key} if key else {}
-
     if service == "ocr":
-        url = get_settings().ocr_service_url.rstrip("/")
-        headers = _pa_headers()
+        settings = get_settings()
+        url = settings.ocr_service_url.rstrip("/")
+        target = f"{url}/health"
+        headers = pa_auth_headers(target, settings)
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{url}/health", headers=headers)
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+                resp = await client.get(target, headers=headers)
                 if resp.status_code == 200:
                     return {"ok": True, "message": f"OCR 服务连接正常 ({url})"}
                 return {"ok": False, "message": f"OCR 服务返回 {resp.status_code}"}
@@ -203,11 +201,13 @@ async def test_service_connection(request: Request):
             return {"ok": False, "message": f"连接失败: {e}"}
 
     elif service == "ppocrv6":
-        url = get_settings().ppocrv6_service_url.rstrip("/")
-        headers = _pa_headers()
+        settings = get_settings()
+        url = settings.ppocrv6_service_url.rstrip("/")
+        target = f"{url}/health"
+        headers = pa_auth_headers(target, settings)
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{url}/health", headers=headers)
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+                resp = await client.get(target, headers=headers)
                 if resp.status_code == 200:
                     return {"ok": True, "message": f"PP-OCRv6 服务连接正常 ({url})"}
                 return {"ok": False, "message": f"PP-OCRv6 服务返回 {resp.status_code}"}
@@ -221,7 +221,7 @@ async def test_service_connection(request: Request):
         if settings.acad_service_apikey:
             headers["x-api-key"] = settings.acad_service_apikey
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
                 resp = await client.get(f"{url}/health", headers=headers)
                 if resp.status_code == 200:
                     return {"ok": True, "message": f"DWG 转换服务连接正常 ({url})"}
@@ -232,7 +232,7 @@ async def test_service_connection(request: Request):
     elif service == "mineru":
         url = get_settings().mineru_service_url.rstrip("/")
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
                 resp = await client.get(f"{url}/api/queue/status")
                 if resp.status_code == 200:
                     status = resp.json().get("queue_status", "unknown")
