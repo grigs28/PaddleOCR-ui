@@ -73,9 +73,8 @@
    - 落点 70 GPU0：`lease-42ebbd…`、`vl=ready`，GPU0 `5448MiB`；
    - 宽限期后自然停容器并退租。
 5. **3 并发 v6（经 50 placement/adopt）**：
-   - 3 个并发 POST `/paddleocr/ocr` 均 `200`（`3.92~3.96s`，`35461 bytes`）；
-   - 70 两张卡均被中心放置并加载：GPU0/GPU1 各出现独立单卡租约（`lease-0200f8…`、`lease-901a12…`），`v6=ready`，GPU0/1 `571/565MiB`；
-   - 请求结束后 15 秒宽限 → 两卡均停止容器、各自退租、状态 idle，GPU0/1 `7/1MiB`。
+   - 第一轮：3 个并发 POST `/paddleocr/ocr` 均 `200`（`3.92~3.96s`，`35461 bytes`）；70 两张卡均被中心放置并加载（GPU0/GPU1 独立单卡租约 `lease-0200f8…`、`lease-901a12…`，`v6=ready`，GPU0/1 `571/565MiB`）；请求结束后 15 秒宽限 → 两卡均停止容器、各自退租、状态 idle，GPU0/1 `7/1MiB`。
+   - 第二轮（71 PA 组空闲后）：3 个并发 POST `/paddleocr/ocr` 均 `200`（`3.85~3.90s`，`36766 bytes`）；中心 placement 分发到 **全部 3 个 GPU 组**：70 GPU0 `lease-469b0d…`、70 GPU1 `lease-5d0245…`、71 GPU0 `lease-2588f3…`，三卡各自独立租约 `v6=ready`；请求结束后 15 秒宽限 → 70 两卡与 71 卡0 全部独立停止容器、释放租约、回 idle，70 GPU0/1 `7/1MiB`，71 GPU0 `1MiB`。
 6. **WebUI 容器路径**：
    - 08 容器内 `OCRClient().health_check()` → `True`；
    - 08 容器内调用 `ocr_client.recognize_ppocrv6()`（真实经 50 → placement/adopt → v6）返回成功（markdown/结果 6 字段，无异常）。
