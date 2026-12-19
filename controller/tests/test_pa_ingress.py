@@ -221,6 +221,7 @@ class PlacementIngressTest(IngressTestBase):
         headers = placement_headers(0, "vl")
         headers["Content-Type"] = "application/json"
         headers["X-Custom"] = "kept"
+        headers["X-PA-Internal-Request-Id"] = "forged-client-id"
 
         async with aiohttp.ClientSession() as client:
             async with client.post(
@@ -237,6 +238,9 @@ class PlacementIngressTest(IngressTestBase):
         self.assertEqual(received[0]["method"], "POST")
         self.assertEqual(received[0]["path"], "/layout-parsing")
         self.assertEqual(received[0]["headers"].get("X-Custom"), "kept")
+        self.assertIsNone(
+            received[0]["headers"].get("X-PA-Internal-Request-Id")
+        )
         self.assertEqual(json.loads(received[0]["body"]), {"file": "A" * 200000})
         self.assertEqual(len(service.adopt_calls), 1)
         placement, wait_s = service.adopt_calls[0]
@@ -652,7 +656,10 @@ class DirectCompatibilityTest(IngressTestBase):
             async with client.post(
                 f"{self._base}/layout-parsing",
                 data=b"direct-body",
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-PA-Internal-Request-Id": "forged-client-id",
+                },
             ) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(await response.text(), "upstream:direct-body")
@@ -660,6 +667,18 @@ class DirectCompatibilityTest(IngressTestBase):
         self.assertFalse(service.adopt_placement.called)
         self.assertEqual(len(front_received), 1)
         self.assertEqual(front_received[0]["path"], "/layout-parsing")
+        self.assertEqual(
+            front_received[0]["headers"].get(
+                "X-PA-Internal-Request-Id"
+            ),
+            controller_calls[0][1]["request_id"],
+        )
+        self.assertNotEqual(
+            front_received[0]["headers"].get(
+                "X-PA-Internal-Request-Id"
+            ),
+            "forged-client-id",
+        )
         paths = [item[0] for item in controller_calls]
         self.assertEqual(paths, ["/ensure", "/touch", "/touch"])
         ensure_body = controller_calls[0][1]

@@ -9,6 +9,7 @@ POST 模型级心跳（``X-Agent-Token``）；启动后立即发送一次，随�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 
@@ -53,6 +54,7 @@ class HeartbeatLoop:
         self._task: asyncio.Task | None = None
         self._stopped = False
         self.last_error: str | None = None
+        self.last_yield_error: str | None = None
         self.last_ok_at: float | None = None
         self.attempts = 0
         self.successes = 0
@@ -98,7 +100,7 @@ class HeartbeatLoop:
             self._logger.warning("heartbeat payload failed: %s", code)
             return False
         try:
-            await self._lease_client.heartbeat(payload)
+            response = await self._lease_client.heartbeat(payload)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 心跳失败只记录脱敏类型/状态
@@ -109,6 +111,32 @@ class HeartbeatLoop:
                 record(code)
             self._logger.warning("heartbeat failed: %s", code)
             return False
+        apply = getattr(self._service, "apply_yield_leases", None)
+        if callable(apply):
+            try:
+                result = apply(response)
+                if inspect.isawaitable(result):
+                    await result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 解析失败保守记录，不崩
+                code = _sanitized_error(exc)
+                self.last_yield_error = code
+                record_yield = getattr(
+                    self._service, "record_yield_error", None
+                )
+                if callable(record_yield):
+                    record_yield(code)
+                self._logger.warning(
+                    "yield_leases apply failed: %s", code
+                )
+            else:
+                yerr = getattr(self._service, "yield_error", None)
+                self.last_yield_error = (
+                    yerr if isinstance(yerr, str) and yerr else None
+                )
+        else:
+            self.last_yield_error = None
         self.last_error = None
         self.last_ok_at = self._now()
         self.successes += 1

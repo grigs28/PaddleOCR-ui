@@ -15,6 +15,7 @@ import asyncio
 import inspect
 import ipaddress
 import logging
+import re
 from typing import AsyncIterator
 from urllib.parse import urlsplit
 
@@ -45,8 +46,13 @@ HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
-REQUEST_SKIP_HEADERS = HOP_BY_HOP_HEADERS | frozenset({"host"})
+INTERNAL_REQUEST_HEADER = "X-PA-Internal-Request-Id"
+INTERNAL_REQUEST_HEADER_LOWER = INTERNAL_REQUEST_HEADER.lower()
+REQUEST_SKIP_HEADERS = HOP_BY_HOP_HEADERS | frozenset(
+    {"host", INTERNAL_REQUEST_HEADER_LOWER}
+)
 RESPONSE_SKIP_HEADERS = HOP_BY_HOP_HEADERS
+INTERNAL_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -320,6 +326,25 @@ class FrontProxy:
 
         return handler
 
+    async def _select_proxy(self, engine: str, request_id: str | None):
+        select = self._service.select_proxy_instance
+        if request_id is None:
+            return await select(engine, wait_s=self._select_wait_s)
+        supports_request_id = False
+        try:
+            signature = inspect.signature(select)
+            supports_request_id = "request_id" in signature.parameters or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in signature.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_request_id = False
+        if supports_request_id:
+            return await select(
+                engine, wait_s=self._select_wait_s, request_id=request_id
+            )
+        return await select(engine, wait_s=self._select_wait_s)
+
     async def _forward(
         self, engine: str, request: web.Request
     ) -> web.StreamResponse:
@@ -329,9 +354,17 @@ class FrontProxy:
             return web.json_response(
                 {"error": "bad_request"}, status=400
             )
-        selection = await self._service.select_proxy_instance(
-            engine, wait_s=self._select_wait_s
-        )
+        raw_request_id = request.headers.get(INTERNAL_REQUEST_HEADER)
+        request_id = None
+        if raw_request_id is not None:
+            text = raw_request_id.strip()
+            if text:
+                if not INTERNAL_REQUEST_ID_RE.fullmatch(text):
+                    return web.json_response(
+                        {"error": "bad_request"}, status=400
+                    )
+                request_id = text
+        selection = await self._select_proxy(engine, request_id)
         if selection is None:
             return web.json_response(
                 {"error": "engine_not_loaded"}, status=503
@@ -398,11 +431,23 @@ class FrontProxy:
             )
             return
         epoch = getattr(selection, "epoch", None)
+        request_id = getattr(selection, "request_id", None)
         try:
-            try:
-                result = release(engine, gpu, epoch=epoch)
-            except TypeError:
-                result = release(engine, gpu)
+            if request_id is not None:
+                try:
+                    result = release(
+                        engine, gpu, epoch=epoch, request_id=request_id
+                    )
+                except TypeError:
+                    try:
+                        result = release(engine, gpu, epoch=epoch)
+                    except TypeError:
+                        result = release(engine, gpu)
+            else:
+                try:
+                    result = release(engine, gpu, epoch=epoch)
+                except TypeError:
+                    result = release(engine, gpu)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 释放失败记录类型

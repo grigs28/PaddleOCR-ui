@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.2
+PaddleOCR Web UI v1.8.3
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,15 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-19  v1.8.3 控制器 0.4.1 实现 Aster 0.40.24
+           yield_leases 消费：心跳响应让路时停止新任务/新 adopt、
+           不打断在途、心跳 available=false 真实状态，vl/v6 引用
+           归零后整卡 15 秒停容器清显存显存达标后整组退租、失败
+           持续重试；修复 yield 与 direct/ensure 预约、租约丢失/
+           加载失败边界。按 Aster §16 恢复 70/71 Agent 0.7.4 官方
+           签名清单（含 5562、AUTO_UPDATE=1）并切换正式 BFF
+           IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR；控制器
+           659 项测试通过；未修改 Aster 源码、未合并 master。
 2026-12-19  v1.8.2 控制器 0.4.0 接入 Aster 0.40.21 PA
            placement/adopt 与模型级心跳：一张卡一份域级 GPU 组租约
            (grp-<sha256>)、VL/v6 共卡共享 lease；新增 5562 PA 入口

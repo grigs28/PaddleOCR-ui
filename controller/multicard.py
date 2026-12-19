@@ -289,6 +289,7 @@ class EngineSlot:
     # placement 路径的转发占用与等待队列（不与 ensure/代理预约混用）。
     placement_active: set[str] = field(default_factory=set)
     pending_placements: dict[str, float] = field(default_factory=dict)
+    proxy_rids: set[str] = field(default_factory=set)
     # 实例代次：租约丢失/清理/重新加载时递增，代理释放需匹配代次。
     proxy_epoch: int = 0
     last_activity: float | None = None
@@ -336,6 +337,7 @@ class ProxySelection:
     gpu: int
     epoch: int
     slot: "EngineSlot" = field(repr=False, compare=False)
+    request_id: str | None = None
 
     def __getattr__(self, name: str):
         if name.startswith("__"):
@@ -389,6 +391,15 @@ class CardState:
     pending_ensure: dict[str, dict[object, float]] = field(default_factory=dict)
     # 已进入 adopt RTT、尚未绑定/登记的 in-flight placement 请求数（阻止空闲停止/退租）。
     adopting_inflight: int = 0
+    # 中心 heartbeat yield_leases 让路状态（针对本卡 group/gpu；停止新任务/新 adopt，不打断在途）。
+    yielded: bool = False
+    yield_info: dict | None = None
+    yield_lease_id: str | None = None
+    yield_epoch: int | None = None
+    yield_to: str | None = None
+    yield_reason: str | None = None
+    # yield 前已登记的 ensure waiter_key：yield 后仍允许在已加载/释放容量的该卡完成接单。
+    yield_preserved_waiters: set[object] = field(default_factory=set)
 
     def slot(self, engine: str) -> EngineSlot:
         if engine == "vl":
@@ -485,6 +496,7 @@ class MultiCardService:
         self._closed = False
         self._heartbeat_error: str | None = None
         self._heartbeat_ok_at: float | None = None
+        self._yield_error: str | None = None
         self._residual_leases: dict[tuple[str, int], ResidualLease] = {}
         self._adopts_idle = asyncio.Event()
         self._adopts_idle.set()
@@ -567,12 +579,16 @@ class MultiCardService:
                 return True
         return False
 
-    def _card_accepting_new_work_locked(self, card: CardState) -> bool:
-        """卡当前可接新工作（租约 held 且未在停止/退租/退避中）。"""
+    def _card_accepting_new_work_locked(
+        self, card: CardState, *, allow_yielded: bool = False
+    ) -> bool:
+        """卡当前可接新工作（租约 held 且未在停止/退租/退避/让路中）。"""
 
         if self._closed or not self.settings.enabled:
             return False
         if not self._write_allowed():
+            return False
+        if card.yielded and not allow_yielded:
             return False
         if card.lease is None or card.lease_state != "held":
             return False
@@ -716,7 +732,10 @@ class MultiCardService:
         return False
 
     def _find_ready_capacity_slot_locked(
-        self, engine: str, request_id: str
+        self,
+        engine: str,
+        request_id: str,
+        waiter_key: object | None = None,
     ) -> EngineSlot | None:
         key = (engine, request_id)
         existing_gpu = self._request_slots.get(key)
@@ -726,7 +745,9 @@ class MultiCardService:
                 slot = card.slot(engine)
                 if (
                     slot.state == "ready"
-                    and self._card_accepting_new_work_locked(card)
+                    and self._card_accepting_new_work_locked(
+                        card, allow_yielded=True
+                    )
                 ):
                     return slot
             self._request_slots.pop(key, None)
@@ -738,7 +759,13 @@ class MultiCardService:
         for card in self._cards.values():
             if card.gpu not in allowed:
                 continue
-            if not self._card_accepting_new_work_locked(card):
+            yield_eligible = (
+                waiter_key is not None
+                and waiter_key in card.yield_preserved_waiters
+            )
+            if not self._card_accepting_new_work_locked(
+                card, allow_yielded=yield_eligible
+            ):
                 continue
             slot = card.slot(engine)
             if slot.state != "ready":
@@ -752,21 +779,36 @@ class MultiCardService:
         return candidates[0][2]
 
     def _register_request_locked(
-        self, engine: str, request_id: str, slot: EngineSlot
+        self,
+        engine: str,
+        request_id: str,
+        slot: EngineSlot,
+        waiter_key: object | None = None,
     ) -> None:
         """统一登记/刷新 active request_id，校验卡 lease、实例状态与容量。"""
 
         card = self._cards.get(slot.gpu)
+        key = (engine, request_id)
+        existing_request = (
+            request_id in slot.active_rids
+            or self._request_slots.get(key) == slot.gpu
+            or (
+                waiter_key is not None
+                and card is not None
+                and waiter_key in card.yield_preserved_waiters
+            )
+        )
         if (
             card is None
             or card.slot(engine) is not slot
             or slot.state != "ready"
-            or not self._card_accepting_new_work_locked(card)
+            or not self._card_accepting_new_work_locked(
+                card, allow_yielded=existing_request
+            )
         ):
             raise EngineNotLoadedError(
                 "引擎未加载或正在停止，请重新 ensure"
             )
-        key = (engine, request_id)
         is_new_entry = key not in self._request_slots
         if (
             is_new_entry
@@ -805,6 +847,7 @@ class MultiCardService:
         slot.proxy_active = 0
         slot.placement_active.clear()
         slot.pending_placements.clear()
+        slot.proxy_rids.clear()
         slot.proxy_epoch += 1
 
     # ------------------------------------------------------------ config pull
@@ -944,11 +987,11 @@ class MultiCardService:
                     if self._closed:
                         raise ServiceDisabledError("控制器已关闭")
                     slot = self._find_ready_capacity_slot_locked(
-                        engine, request_id
+                        engine, request_id, waiter_key
                     )
                     if slot is not None:
                         self._register_request_locked(
-                            engine, request_id, slot
+                            engine, request_id, slot, waiter_key
                         )
                         self._set_ensure_reservations_locked(
                             engine, waiter_key, {}, reserved_since
@@ -965,7 +1008,7 @@ class MultiCardService:
 
                     self._ensure_instances_locked(engine, wait_s)
                     desired = self._ensure_reservation_targets_locked(
-                        engine, allowed, reserved_since
+                        engine, allowed, reserved_since, waiter_key
                     )
                     self._set_ensure_reservations_locked(
                         engine, waiter_key, desired, reserved_since
@@ -996,6 +1039,7 @@ class MultiCardService:
         engine: str,
         allowed: tuple[int, ...],
         reserved_since: dict[int, float],
+        waiter_key: object | None = None,
     ) -> dict[int, float]:
         """登记等待者到卡的 pending_ensure（仅可服务/加载中的卡）。
 
@@ -1012,6 +1056,18 @@ class MultiCardService:
             if card is None or card.release_retry_at is not None:
                 continue
             slot = card.slot(engine)
+            if card.yielded:
+                # 仅保留 yield 前已在可服务槽位登记的 waiter；yield 后新
+                # waiter 不登记；stopped/stop_failed 等不可服务槽位清理，
+                # 避免 waiter 永久阻塞退租/让路清除。
+                if slot.state not in ("ready", "loading", "waiting_lease"):
+                    self._clear_engine_pending_ensure_locked(card, engine)
+                    continue
+                existing = card.pending_ensure.get(engine, {})
+                if waiter_key is not None and waiter_key in existing:
+                    targets[gpu] = existing[waiter_key]
+                    card.yield_preserved_waiters.add(waiter_key)
+                continue
             serving = False
             if card.lease_state == "acquiring":
                 serving = slot.state in ("waiting_lease", "loading")
@@ -1044,7 +1100,8 @@ class MultiCardService:
             if not mapping:
                 continue
             if gpu not in desired:
-                mapping.pop(waiter_key, None)
+                if mapping.pop(waiter_key, None) is not None:
+                    card.yield_preserved_waiters.discard(waiter_key)
                 if not mapping:
                     card.pending_ensure.pop(engine, None)
         for gpu, since in desired.items():
@@ -1054,6 +1111,8 @@ class MultiCardService:
             mapping = card.pending_ensure.setdefault(engine, {})
             if waiter_key not in mapping:
                 mapping[waiter_key] = since
+            if card.yielded:
+                card.yield_preserved_waiters.add(waiter_key)
 
     def _ensure_instances_locked(self, engine: str, wait_s: int) -> None:
         allowed = self._allowed_gpus(engine)
@@ -1070,7 +1129,7 @@ class MultiCardService:
         # ready 卡不当作可服务/免费实例（placement_active 已计入 slot.active）。
         provided = 0
         for card in self._cards.values():
-            if card.gpu not in allowed_set:
+            if card.gpu not in allowed_set or card.yielded:
                 continue
             if card.release_retry_at is not None:
                 continue
@@ -1121,7 +1180,7 @@ class MultiCardService:
         now = self._now()
         for gpu in allowed:
             card = self._cards.get(gpu)
-            if card is None:
+            if card is None or card.yielded:
                 continue
             if card.lease_state not in ("held", "acquiring"):
                 continue
@@ -1184,7 +1243,7 @@ class MultiCardService:
         now = self._now()
         for gpu in allowed:
             card = self._cards.get(gpu)
-            if card is None:
+            if card is None or card.yielded:
                 continue
             if card.lease is not None or card.lease_state != "idle":
                 continue
@@ -1657,6 +1716,13 @@ class MultiCardService:
                         placement_id=placement_id,
                     )
                 card = self._cards[gpu]
+                if card.yielded:
+                    raise PlacementNotAdmittedError(
+                        "not_admitted",
+                        http_status=503,
+                        retryable=True,
+                        placement_id=placement_id,
+                    )
                 if card.lease is None:
                     if card.lease_state in (
                         "cleaning",
@@ -1838,7 +1904,9 @@ class MultiCardService:
                             and existing.lease_id == lease.lease_id
                             and existing.epoch == lease.epoch
                         ):
-                            if not self._card_accepting_new_work_locked(card):
+                            if not self._card_accepting_new_work_locked(
+                                card, allow_yielded=True
+                            ):
                                 reject_reason = "unavailable"
                             if reject_reason is None:
                                 card.lease = lease
@@ -1958,7 +2026,9 @@ class MultiCardService:
                         final_failure = "card_unavailable"
                     elif (
                         card.lease_state != "held"
-                        or not self._card_accepting_new_work_locked(card)
+                        or not self._card_accepting_new_work_locked(
+                            card, allow_yielded=True
+                        )
                     ):
                         final_failure = "card_unavailable"
                     if final_failure is None:
@@ -2030,7 +2100,9 @@ class MultiCardService:
                         or not self._lease_identity_matches(
                             card, lease.lease_id, lease.epoch
                         )
-                        or not self._card_accepting_new_work_locked(card)
+                        or not self._card_accepting_new_work_locked(
+                            card, allow_yielded=True
+                        )
                     ):
                         raise PlacementUnavailableError("card_unavailable")
                     now = self._now()
@@ -2460,6 +2532,8 @@ class MultiCardService:
             base = float(self.settings.stop_retry_base_s)
             slot.stop_backoff_s = base
             slot.retry_at = self._now() + base
+            if card.yielded:
+                self._clear_engine_pending_ensure_locked(card, engine)
             self._update_state_locked()
             return False
 
@@ -2493,6 +2567,12 @@ class MultiCardService:
                 if slot.state == "waiting_lease":
                     slot.state = "stopped"
                     slot.healthy = False
+                if card.yielded and slot.state in (
+                    "stopped",
+                    "stop_failed",
+                    "failed",
+                ):
+                    self._clear_engine_pending_ensure_locked(card, engine)
                 if slot.load_task is asyncio.current_task():
                     slot.load_task = None
                 self._update_state_locked()
@@ -2540,6 +2620,12 @@ class MultiCardService:
                     slot.healthy = False
                     slot.pending_stop = ()
                     slot.retry_at = None
+                if card.yielded and slot.state in (
+                    "stopped",
+                    "stop_failed",
+                    "failed",
+                ):
+                    self._clear_engine_pending_ensure_locked(card, engine)
                 self._update_state_locked()
             raise
         except Exception as exc:  # noqa: BLE001 - 加载失败降级重试
@@ -2560,6 +2646,12 @@ class MultiCardService:
                         self._now()
                         + float(self.settings.stop_retry_base_s)
                     )
+                if card.yielded and slot.state in (
+                    "stopped",
+                    "stop_failed",
+                    "failed",
+                ):
+                    self._clear_engine_pending_ensure_locked(card, engine)
                 self._update_state_locked()
             return
 
@@ -2599,6 +2691,12 @@ class MultiCardService:
                     slot.state = "stopped"
                     slot.healthy = False
                     slot.pending_stop = ()
+                if card.yielded and slot.state in (
+                    "stopped",
+                    "stop_failed",
+                    "failed",
+                ):
+                    self._clear_engine_pending_ensure_locked(card, engine)
                 self._update_state_locked()
 
     # ----------------------------------------------------------------- touch
@@ -2672,16 +2770,27 @@ class MultiCardService:
         return self._engine_spec(gpu, engine).upstream
 
     async def select_proxy_instance(
-        self, engine: str, *, wait_s: float = 0.0
+        self,
+        engine: str,
+        *,
+        wait_s: float = 0.0,
+        request_id: str | None = None,
     ) -> ProxySelection | None:
         """前端代理选择最少 active 且未满的实例，并登记代理转发占用。
 
         返回值携带 ``epoch``（槽位实例代次）与槽位快照；释放时必须带同一
         ``epoch``，避免租约丢失/重载后旧请求误减新实例的同槽计数。
+
+        ``request_id`` 存在时把选择绑定到该 ensure 请求的预约（必须在
+        ``active_rids`` 中且未被代理）；未传时兼容旧调用并跳过 yielded 卡，
+        避免新请求落到已让路卡。
         """
 
         if engine not in ENGINE_ORDER:
             raise ValueError(f"未知引擎: {engine}")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id:
+                raise ValueError("request_id 必须是非空字符串")
         deadline = self._now() + max(0.0, float(wait_s))
         while True:
             async with self._lock:
@@ -2693,9 +2802,23 @@ class MultiCardService:
                 for card in self._cards.values():
                     if card.gpu not in allowed:
                         continue
-                    if not self._card_accepting_new_work_locked(card):
-                        continue
                     slot = card.slot(engine)
+                    if request_id is not None:
+                        # 绑定具体 ensure 预约：yield 前已登记的请求仍可在
+                        # yielded 卡完成；yield 后新请求不在其 active_rids。
+                        if request_id not in slot.active_rids:
+                            continue
+                        if request_id in slot.proxy_rids:
+                            continue
+                        if not self._card_accepting_new_work_locked(
+                            card, allow_yielded=True
+                        ):
+                            continue
+                    else:
+                        if card.yielded:
+                            continue
+                        if not self._card_accepting_new_work_locked(card):
+                            continue
                     if slot.state != "ready":
                         continue
                     # 5562 网关契约：先 ensure 预约再代理转发；每个 ensure
@@ -2721,6 +2844,8 @@ class MultiCardService:
                     candidates.sort(key=lambda item: item[:4])
                     slot = candidates[0][4]
                     slot.proxy_active += 1
+                    if request_id is not None:
+                        slot.proxy_rids.add(request_id)
                     slot.last_activity = self._now()
                     epoch = slot.proxy_epoch
                     self._update_state_locked()
@@ -2728,6 +2853,7 @@ class MultiCardService:
                         engine=engine,
                         gpu=slot.gpu,
                         epoch=epoch,
+                        request_id=request_id,
                         slot=slot,
                     )
             if self._now() >= deadline:
@@ -2735,7 +2861,11 @@ class MultiCardService:
             await self._sleep(POLL_INTERVAL_S)
 
     def _release_proxy_locked(
-        self, engine: str, gpu: int, epoch: int | None
+        self,
+        engine: str,
+        gpu: int,
+        epoch: int | None,
+        request_id: str | None = None,
     ) -> bool:
         card = self._cards.get(gpu)
         if card is None:
@@ -2744,6 +2874,8 @@ class MultiCardService:
         if epoch is not None and epoch != slot.proxy_epoch:
             # 代次不匹配：槽位已换代/清理，旧请求不得影响新实例计数。
             return False
+        if request_id is not None:
+            slot.proxy_rids.discard(request_id)
         if slot.proxy_active > 0:
             slot.proxy_active -= 1
         slot.last_activity = self._now()
@@ -2751,12 +2883,19 @@ class MultiCardService:
         return True
 
     async def release_proxy_instance(
-        self, engine: str, gpu: int, *, epoch: int | None = None
+        self,
+        engine: str,
+        gpu: int,
+        *,
+        epoch: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         if engine not in ENGINE_ORDER:
             raise ValueError(f"未知引擎: {engine}")
         async with self._lock:
-            self._release_proxy_locked(engine, gpu, epoch)
+            self._release_proxy_locked(
+                engine, gpu, epoch, request_id=request_id
+            )
 
     def release_proxy_selection(self, selection: ProxySelection) -> bool:
         """同步释放代理占用，供取消路径 finally 立即执行。
@@ -2770,7 +2909,10 @@ class MultiCardService:
         if selection.engine not in ENGINE_ORDER:
             raise ValueError(f"未知引擎: {selection.engine}")
         return self._release_proxy_locked(
-            selection.engine, selection.gpu, selection.epoch
+            selection.engine,
+            selection.gpu,
+            selection.epoch,
+            request_id=selection.request_id,
         )
 
     async def _maybe_idle_stop_card(
@@ -3219,6 +3361,8 @@ class MultiCardService:
                     self._residual_key(lost_lease), None
                 )
             card.lease = None
+            card.pending_ensure.clear()
+            card.yield_preserved_waiters.clear()
             card.lease_error = _sanitize(reason)
             card.last_error = "lease_lost"
             # 清理期间保持 cleaning，禁止同卡重新 acquire/加载。
@@ -3837,6 +3981,7 @@ class MultiCardService:
             async with self._lock:
                 for card in self._cards.values():
                     card.pending_ensure.clear()
+                    card.yield_preserved_waiters.clear()
                     card.adopting_inflight = 0
                     for engine in ENGINE_ORDER:
                         self._clear_slot_requests_locked(
@@ -3935,6 +4080,8 @@ class MultiCardService:
             or self._closed
             or not self._write_allowed()
         ):
+            return False
+        if card.yielded:
             return False
         if card.lease_state in (
             "releasing",
@@ -4084,6 +4231,263 @@ class MultiCardService:
 
     build_heartbeat_payload = heartbeat_payload
 
+    @staticmethod
+    def _normalize_yield_entry(entry) -> dict | None:
+        if not isinstance(entry, dict):
+            return None
+
+        def require_str(
+            name: str, *, nonempty: bool = True, max_len: int = 256
+        ):
+            value = entry.get(name)
+            if not isinstance(value, str):
+                return None
+            if nonempty and not value:
+                return None
+            if len(value) > max_len:
+                return None
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                return None
+            return value
+
+        server_id = require_str("server_id", max_len=256)
+        lease_id = require_str("lease_id", max_len=256)
+        domain = require_str("domain", max_len=64)
+        group_id = require_str("group_id", max_len=128)
+        yield_to = require_str("yield_to", nonempty=False, max_len=256)
+        reason = require_str("reason", nonempty=False, max_len=256)
+        if None in (
+            server_id,
+            lease_id,
+            domain,
+            group_id,
+            yield_to,
+            reason,
+        ):
+            return None
+        gpu = entry.get("gpu")
+        if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
+            return None
+        epoch = entry.get("epoch")
+        if (
+            isinstance(epoch, bool)
+            or not isinstance(epoch, int)
+            or epoch < 0
+        ):
+            return None
+        raw_gpus = entry.get("gpus")
+        if (
+            not isinstance(raw_gpus, list)
+            or not raw_gpus
+            or len(raw_gpus) > 64
+        ):
+            return None
+        gpus: list[int] = []
+        for item in raw_gpus:
+            if (
+                isinstance(item, bool)
+                or not isinstance(item, int)
+                or item < 0
+                or item in gpus
+            ):
+                return None
+            gpus.append(item)
+        return {
+            "server_id": server_id,
+            "gpu": gpu,
+            "lease_id": lease_id,
+            "epoch": epoch,
+            "domain": domain.strip().upper(),
+            "group_id": group_id,
+            "gpus": gpus,
+            "yield_to": yield_to,
+            "reason": reason,
+        }
+
+    def _record_yield_error(self, code: str) -> None:
+        self._yield_error = _sanitize(code)
+        LOGGER.warning("yield_leases rejected: %s", self._yield_error)
+
+    @staticmethod
+    def _clear_card_yield(card: CardState) -> None:
+        card.yielded = False
+        card.yield_info = None
+        card.yield_lease_id = None
+        card.yield_epoch = None
+        card.yield_to = None
+        card.yield_reason = None
+        card.yield_preserved_waiters.clear()
+
+    def _clear_engine_pending_ensure_locked(
+        self, card: CardState, engine: str
+    ) -> None:
+        mapping = card.pending_ensure.pop(engine, None)
+        if not mapping:
+            return
+        other_keys: set[object] = set()
+        for other_engine, other in card.pending_ensure.items():
+            if other_engine != engine:
+                other_keys.update(other.keys())
+        for key in mapping:
+            if key not in other_keys:
+                card.yield_preserved_waiters.discard(key)
+
+    def _mark_card_waiters_preserved_locked(
+        self, card: CardState
+    ) -> None:
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state in ("ready", "loading", "waiting_lease"):
+                for key in card.pending_ensure.get(engine, {}):
+                    card.yield_preserved_waiters.add(key)
+            else:
+                # yielded 卡不再新加载/重试；不可服务槽位上的 waiter 清理，
+                # 避免其永久阻塞退租/让路清除。
+                self._clear_engine_pending_ensure_locked(card, engine)
+
+    def _card_locally_idle_for_yield_clear_locked(
+        self, card: CardState
+    ) -> bool:
+        """本地卡已释放/空闲/停止且无任何引用，才允许清除 yielded。"""
+
+        if card.lease is not None or card.lease_state != "idle":
+            return False
+        if self._card_pending_work_locked(card):
+            return False
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state != "stopped":
+                return False
+            if (
+                slot.active != 0
+                or slot.active_rids
+                or slot.proxy_active != 0
+                or slot.placement_active
+                or slot.pending_placements
+            ):
+                return False
+            if (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            ):
+                return False
+        return True
+
+    def apply_yield_leases(self, response) -> bool:
+        """消费心跳响应中的 yield_leases 并更新每卡让路状态。
+
+        - 缺失字段或 None：保持当前让路状态；
+        - list：按全量集合更新（未命中/不匹配的旧让路仅在本地空闲后清除）；
+        - 非 list / 非法元素 / 超长：保守保持当前状态并记录脱敏错误，不抛异常。
+        """
+
+        if not isinstance(response, dict):
+            self._record_yield_error("yield_response_not_object")
+            return False
+        if "yield_leases" not in response or response.get(
+            "yield_leases"
+        ) is None:
+            self._yield_error = None
+            return True
+        raw_entries = response.get("yield_leases")
+        if not isinstance(raw_entries, list):
+            self._record_yield_error("yield_leases_not_list")
+            return False
+        if len(raw_entries) > 256:
+            self._record_yield_error("yield_leases_too_many")
+            return False
+        entries: list[dict] = []
+        for item in raw_entries:
+            normalized = self._normalize_yield_entry(item)
+            if normalized is None:
+                self._record_yield_error("yield_leases_invalid_entry")
+                return False
+            entries.append(normalized)
+        allowed_server = (self._allowed.server_id or "").strip()
+        matched: dict[int, dict] = {}
+        preserve_cards: set[int] = set()
+        server_error: str | None = None
+        for entry in entries:
+            if entry["domain"] != "PADDLEOCR":
+                continue
+            gpu = entry["gpu"]
+            card = self._cards.get(gpu)
+            if card is None:
+                continue
+            if entry["gpus"] != [gpu]:
+                continue
+            if entry["group_id"] != card.group_id:
+                continue
+            lease = card.lease
+            if lease is not None:
+                lease_server = (lease.server_id or "").strip()
+                if not lease_server:
+                    preserve_cards.add(gpu)
+                    server_error = (
+                        server_error or "yield_server_unverifiable"
+                    )
+                    continue
+                if allowed_server and allowed_server != lease_server:
+                    preserve_cards.add(gpu)
+                    server_error = server_error or "yield_server_mismatch"
+                    continue
+                if entry["server_id"] != lease_server:
+                    preserve_cards.add(gpu)
+                    server_error = server_error or "yield_server_mismatch"
+                    continue
+                if (
+                    entry["lease_id"] != lease.lease_id
+                    or entry["epoch"] != lease.epoch
+                ):
+                    continue
+                matched[gpu] = entry
+            else:
+                if not allowed_server:
+                    preserve_cards.add(gpu)
+                    server_error = (
+                        server_error or "yield_server_unverifiable"
+                    )
+                    continue
+                if entry["server_id"] != allowed_server:
+                    preserve_cards.add(gpu)
+                    server_error = server_error or "yield_server_mismatch"
+                    continue
+                matched[gpu] = entry
+        for card in self._cards.values():
+            entry = matched.get(card.gpu)
+            if entry is not None and card.gpu not in preserve_cards:
+                card.yielded = True
+                card.yield_info = dict(entry)
+                card.yield_lease_id = entry["lease_id"]
+                card.yield_epoch = entry["epoch"]
+                card.yield_to = entry["yield_to"]
+                card.yield_reason = entry["reason"]
+                self._mark_card_waiters_preserved_locked(card)
+                continue
+            if card.yielded:
+                if card.gpu in preserve_cards:
+                    self._mark_card_waiters_preserved_locked(card)
+                    continue
+                if self._card_locally_idle_for_yield_clear_locked(card):
+                    self._clear_card_yield(card)
+                else:
+                    self._mark_card_waiters_preserved_locked(card)
+        if server_error is not None:
+            self._record_yield_error(server_error)
+            return False
+        self._yield_error = None
+        return True
+
+    def record_yield_error(self, error: str | None = None) -> None:
+        if error is None:
+            self._yield_error = None
+        else:
+            self._record_yield_error(error)
+
+    @property
+    def yield_error(self) -> str | None:
+        return self._yield_error
+
     def record_heartbeat(self, error: str | None = None) -> None:
         """记录脱敏心跳结果；错误只保留稳定类型/码，不影响主流程。"""
 
@@ -4187,6 +4591,16 @@ class MultiCardService:
             "expires_at": (
                 lease.expires_at if lease is not None else None
             ),
+            "yielded": bool(card.yielded),
+            "yield_info": (
+                dict(card.yield_info)
+                if isinstance(card.yield_info, dict)
+                else None
+            ),
+            "yield_lease_id": card.yield_lease_id,
+            "yield_epoch": card.yield_epoch,
+            "yield_to": card.yield_to,
+            "yield_reason": card.yield_reason,
             "vl": card.vl.summary(),
             "v6": card.v6.summary(),
             "last_error": card.last_error,
@@ -4291,6 +4705,7 @@ class MultiCardService:
             "operation": None,
             "recovery_until": None,
             "last_error": self._aggregate_last_error(),
+            "yield_error": self._yield_error,
             "gpu_free": self._last_gpu_free,
             "release_retry_at": self._earliest_release_retry(),
             "startup_retry_at": None,

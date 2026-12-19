@@ -98,3 +98,10 @@
 - 控制器单元/集成测试未覆盖真实 Aster 网络故障注入；本轮真实请求已验证 placement/adopt、心跳、ingress 转发、整卡 15 秒停容器/显存确认/退租。
 - 大 PDF/长 VL 的 Aster/Agent 限制未在本轮调整；未做 5562 网关长期满载压测。
 - Agent 临时清单与 BFF drop-in 为可逆临时配置，需按 Aster 正式发布后收尾。
+
+## 6. Aster 0.40.24 §16 回复后的收口（2026-12-19 晚）
+
+- **Agent 清单恢复**：按 Aster §16.1 在 70/71 停止 imagehub-agent → 从 `/root/pa-e2e-backup` 恢复原 `agent.env`（`IMAGEHUB_AGENT_AUTO_UPDATE=1`）与清单/`.ts` → 启动 Agent；验证 `/agent/health` 为 `0.7.4`、官方签名清单拉取为 `version=0.40.24` 且 `proxy_ports` 含 `5562`、`/agent/capabilities` 含 5562、`/agent/proxy/5562/health` 返回 200；不再依赖本地临时清单（备份保留在 `/root/pa-e2e-backup` 备查）。
+- **BFF 正式 skip 配置**：70/71 `imagehub.service.d/zz-paddleocr-obs.conf` 改为 `Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"`（移除旧 `IMAGEHUB_PADDLEOCR_GATEWAY_URL=`），重启 `imagehub.service`；验证 BFF 环境变量生效、旧变量不存在，中心 `/api/cluster/status` 中 PA `models` 为 70 四条 + 71 两条、每 5s 刷新，完全由 PA 控制器心跳提供；PA `/paddleocr/health` 与联调路径保持正常。
+- **`yield_leases` 消费（控制器 0.4.1）**：实现心跳响应顶层 `yield_leases` 解析与让路状态机（见 CHANGELOG 1.8.3 与设计文档），修复独立审查发现的 yield 前 preserved ensure 阻塞、server_id 校验、FrontProxy 新请求落到 yielded 卡、本地空闲才清除、字段长度上限等问题后终审通过；控制器测试 **659 项通过**；70/71 已部署控制器 0.4.1（ingress 5562、状态 idle、心跳正常，中心候选心跳 4+2 条；无 yield 时 `yield_leases=[]` 正常消费）。
+- 因 MinerU 侧仍在推进中心 placement/adopt（Aster §14.4 记录外部 MinerU 未切换），71 GPU0 优先级让路的真实 MinerU 抢占联调需在 MinerU 接入中心 placement 后按 Aster §16.1 第 3 项在维护窗口验证；PA 侧单元/集成+独立复核已覆盖让路/排空/15 秒清理/整组退租/恢复可用全流程。

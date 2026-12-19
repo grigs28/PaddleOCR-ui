@@ -4,6 +4,13 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.3] - 2026-12-19
+
+### 变更
+- 控制器升级 **0.4.1**：实现 Aster 0.40.24 `yield_leases` 消费（`/api/cluster/lease/heartbeat` 响应的顶层 `yield_leases` 列表）：匹配 server_id/domain/group_id/gpus/lease_id/epoch 后让本卡进入让路状态，停止新任务/新 adopt（adopt 前返回严格 `not_admitted`、不调用中心 adopt），不打断已有在途/已接单排队，心跳 vl/v6 两行 `available=false` 且 `loaded/active/queue/oldest_wait_s` 真实；vl/v6 引用全部归零后沿用整卡 15 秒空闲→停 v6/逆序停 VL→显存≤1024MiB→整组 release，失败保留租约指数退避重试；释放前保持不可用，收到空/不含本组 yield 且本地空闲后恢复；缺失字段保持状态并清陈旧错误、非 list/超长字段/超量条目保守不崩、FrontProxy 预约与 direct 请求绑定避免新请求落到让路卡、yield 前 preserved ensure 在租约丢失/加载失败时正确清理不阻塞回收。
+- 部署收口：按 Aster 0.40.24 §16 恢复 70/71 Agent 备份与 `AUTO_UPDATE=1`、验证官方签名清单 `0.40.24`（`proxy_ports` 含 5562、Agent 0.7.4、`/agent/proxy/5562/health` 200）；节点 BFF 改用正式 `IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR`（替换临时空 URL drop-in），中心 PA 心跳完全由 PA 控制器提供。
+- 控制器测试 **659 项通过**（新增 yield_leases 全场景与复审回归）。
+
 ## [1.8.2] - 2026-12-19
 
 ### 变更

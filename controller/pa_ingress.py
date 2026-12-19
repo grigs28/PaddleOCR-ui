@@ -67,6 +67,8 @@ HOSTNAME_RE = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
 ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+INTERNAL_REQUEST_HEADER = "X-PA-Internal-Request-Id"
+INTERNAL_REQUEST_HEADER_LOWER = INTERNAL_REQUEST_HEADER.lower()
 
 PLACEMENT_HEADERS = {
     "placement_id": "x-aster-placement-id",
@@ -1019,7 +1021,9 @@ class PaIngress:
             name="pa-ingress-legacy-heartbeat",
         )
         try:
-            return await self._forward_stream(request, target)
+            return await self._forward_stream(
+                request, target, internal_request_id=request_id
+            )
         finally:
             hb_task.cancel()
             try:
@@ -1122,6 +1126,7 @@ class PaIngress:
         target: str,
         *,
         timeout=None,
+        internal_request_id: str | None = None,
     ) -> web.StreamResponse:
         client = self._client
         if client is None:
@@ -1139,7 +1144,12 @@ class PaIngress:
                 raise ValueError("target port invalid")
         except Exception:
             return _error_response(400, "bad_request")
-        headers = _copy_headers(request.headers, REQUEST_SKIP_HEADERS)
+        skip_headers = REQUEST_SKIP_HEADERS | frozenset(
+            {INTERNAL_REQUEST_HEADER_LOWER}
+        )
+        headers = _copy_headers(request.headers, skip_headers)
+        if internal_request_id:
+            headers[INTERNAL_REQUEST_HEADER] = internal_request_id
         data = (
             _iter_request_body(request) if request.can_read_body else None
         )
