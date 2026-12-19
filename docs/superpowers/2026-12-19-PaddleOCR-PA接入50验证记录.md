@@ -105,3 +105,21 @@
 - **BFF 正式 skip 配置**：70/71 `imagehub.service.d/zz-paddleocr-obs.conf` 改为 `Environment="IMAGEHUB_NODE_OBSERVE_SKIP_DOMAINS=PADDLEOCR"`（移除旧 `IMAGEHUB_PADDLEOCR_GATEWAY_URL=`），重启 `imagehub.service`；验证 BFF 环境变量生效、旧变量不存在，中心 `/api/cluster/status` 中 PA `models` 为 70 四条 + 71 两条、每 5s 刷新，完全由 PA 控制器心跳提供；PA `/paddleocr/health` 与联调路径保持正常。
 - **`yield_leases` 消费（控制器 0.4.1）**：实现心跳响应顶层 `yield_leases` 解析与让路状态机（见 CHANGELOG 1.8.3 与设计文档），修复独立审查发现的 yield 前 preserved ensure 阻塞、server_id 校验、FrontProxy 新请求落到 yielded 卡、本地空闲才清除、字段长度上限等问题后终审通过；控制器测试 **659 项通过**；70/71 已部署控制器 0.4.1（ingress 5562、状态 idle、心跳正常，中心候选心跳 4+2 条；无 yield 时 `yield_leases=[]` 正常消费）；08 已重建部署 WebUI 1.8.3（healthy，`/api/version` ui_version 1.8.3）。
 - 因 MinerU 侧仍在推进中心 placement/adopt（Aster §14.4 记录外部 MinerU 未切换），71 GPU0 优先级让路的真实 MinerU 抢占联调需在 MinerU 接入中心 placement 后按 Aster §16.1 第 3 项在维护窗口验证；PA 侧单元/集成+独立复核已覆盖让路/排空/15 秒清理/整组退租/恢复可用全流程。
+
+## 7. 08 WebUI MinerU 接入中心 50 `/ocr/mineru`（1.8.4，2026-12-19 晚）
+
+- 提交：`37f59f1`（WebUI MinerU 接入 Aster 50 `/ocr/mineru` 与 API 任务保留）；已 push `feature/preview-performance`，未合并 master。
+- 实现：
+  - `MINERU_API_KEY` 仅对白名单 HTTPS origin 附带 `X-Api-Key`，全部 MinerU 请求禁重定向、错误/日志脱敏；`MINERU_SERVICE_URL` 使用中心 `https://192.168.0.50:8443/ocr/mineru`。
+  - `queue/status` 非 200（50 为 404）或缺少明确 `queue_status` 不调用 `queue/start`；中心 upload 返回全局对象 ID 时 `object_ids` 优先、`task_ids` 兼容，轮询 `/api/task/{id}`；ZIP 下载优先 `zip_ids` → `/api/download_zip?object_id=<zip_id>`（同源 `zip_urls`/旧 `task_id` 兼容）。
+  - ZIP 流式写临时文件并确保清理；拒绝空包、非法 ZIP、绝对路径、正/反斜杠 zip slip；管理面板 MinerU 连接测试改走 `{url}/health`。
+  - 新增 `API_TASK_RETENTION_SECONDS`（默认 30，0=保留原文件/结果/DB），覆盖 VL 主路径、VL PDF→DWG、Office/PDF 直转、MinerU/PP-OCRv6 引擎的 `priority=1`，不误伤 `priority=0/2`；08 配置 0。
+- 审查与测试：后端 `python -m unittest discover -s backend/tests -q` → **139 项通过（1 skip）**，新增 `backend/tests/test_mineru_50.py` 33 项；独立审查首轮发现 `_process_engine_task` 与 VL PDF→DWG 完成路径遗漏 priority=1 清理，修复后复审 Spec/质量均通过，另加固 queue_status 字段校验、默认端口归一化、空 ZIP/反斜杠路径校验。
+- 50 真实直连（后端客户端，脱敏）：上传 PNG → 轮询全局对象 → zip 对象下载 → 解压成功，1 页、39 字符 Markdown，输出完整结果文件。
+- 08 部署：
+  - 19 构建 `paddleocr-ui:1.8.4` 并传输到 08，tag `latest` 后重建 `paddleocr-ui` 容器，`healthy`；`GET /api/version` → `ui_version=1.8.4`。
+  - 08 `/opt/webapp/PaddleOCR-ui/.env`（0600，备份 `.env.bak-20261219-mineru50`）：`MINERU_SERVICE_URL=https://192.168.0.50:8443/ocr/mineru`、`MINERU_API_KEY=<pa-mineru-08 专用 key，不记录>`、`API_TASK_RETENTION_SECONDS=0`；容器内配置校验 `url_ok True/key_set True/retention 0`。
+  - 管理面板 `test-connection`（service=mineru）→ `200 {"ok": true, "message": "MinerU 服务连接正常 (https://192.168.0.50:8443/ocr/mineru)"}`；`/api/v1/admin/settings` 不包含 `mineru_api_key`/`api_task_retention_seconds`；08 `app.log` 未出现 key 前缀。
+- 两条路径验证：
+  - **API 路径**：在 08 容器内创建临时普通用户 API Key（`priority=1`，用后删除），真实 `POST http://127.0.0.1:5553/api/v1/tasks`（`engine=mineru`，PNG）→ 任务 **13197** 完成：`status=completed`、`priority=1`、`engine=mineru`、`progress=100`、`result` 39 字符；结果目录 6 个文件（含 `result.md`、`source_mineru50_sample.png` 及 MinerU vlm 产物），原上传文件存在；`GET /api/v1/tasks/13197`、任务列表、`/files/13197/original`（3972 bytes）、`/files/13197/download`（ZIP 8423 bytes）均 200；完成后等待 35 秒再次查询任务/原文件/结果目录全部仍存在（retention=0 生效）。临时 API Key 已删除，验证任务保留供检查。
+  - **Web 路径**：前端解析页提交同样调用 `POST /api/v1/tasks` 与同一 MinerU/任务引擎流程（Cookie 会话 `priority=0`），`priority=0` 永不自动清理，且本轮新增引擎路径测试覆盖 `priority=0` 不清理；当前自动化环境无 08 Cookie 会话（OOS 登录需人工），未做浏览器登录实测，代码路径与 API 路径共享同一上传落盘/引擎处理逻辑。
