@@ -40,8 +40,10 @@ class Settings(BaseSettings):
     ppocrv6_service_url: str = "http://192.168.0.71:5561"
     # PP-OCRv6 全局启用：新安装默认关闭；关闭只禁止新任务，不中断在途/历史
     ppocrv6_enabled: bool = False
-    # MinerU 服务（VLM 文档解析，0.71:5555）
+    # MinerU 服务（VLM 文档解析，0.71:5555；50 新入口为 https://192.168.0.50:8443/ocr/mineru）
     mineru_service_url: str = "http://192.168.0.71:5555"
+    # Aster 50 MinerU 入口 API Key（仅后端使用；仅对 HTTPS 白名单 origin 附带，不暴露到前端）
+    mineru_api_key: str = ""
     mineru_upload_timeout: int = 600   # 提交文件超时（秒），大文件上传较慢
     mineru_poll_timeout: int = 1800    # 轮询任务状态超时（秒）
     mineru_poll_interval: int = 3      # 轮询间隔（秒）
@@ -69,6 +71,8 @@ class Settings(BaseSettings):
 
     # 任务引擎配置
     max_concurrency: int = 4
+    # API 任务（priority=1）完成后自动清理延迟秒数；0 表示不自动清理（保留原文件/结果/DB 记录）
+    api_task_retention_seconds: int = 30
     # 图片和 PDF 分开队列
     image_semaphore_size: int = 4
     pdf_semaphore_size: int = 2

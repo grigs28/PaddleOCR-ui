@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from backend.api.admin_router import _require_admin
 from backend.config import get_settings
-from backend.utils.pa_auth import pa_auth_headers
+from backend.utils.pa_auth import pa_auth_headers, redact_secret
 
 router = APIRouter(prefix="/api/v1/admin", tags=["管理后台"])
 
@@ -198,7 +198,7 @@ async def test_service_connection(request: Request):
                     return {"ok": True, "message": f"OCR 服务连接正常 ({url})"}
                 return {"ok": False, "message": f"OCR 服务返回 {resp.status_code}"}
         except Exception as e:
-            return {"ok": False, "message": f"连接失败: {e}"}
+            return {"ok": False, "message": f"连接失败: {redact_secret(e, settings.ocr_api_key)}"}
 
     elif service == "ppocrv6":
         settings = get_settings()
@@ -212,7 +212,7 @@ async def test_service_connection(request: Request):
                     return {"ok": True, "message": f"PP-OCRv6 服务连接正常 ({url})"}
                 return {"ok": False, "message": f"PP-OCRv6 服务返回 {resp.status_code}"}
         except Exception as e:
-            return {"ok": False, "message": f"连接失败: {e}"}
+            return {"ok": False, "message": f"连接失败: {redact_secret(e, settings.ocr_api_key)}"}
 
     elif service == "acad":
         settings = get_settings()
@@ -230,16 +230,18 @@ async def test_service_connection(request: Request):
             return {"ok": False, "message": f"连接失败: {e}"}
 
     elif service == "mineru":
-        url = get_settings().mineru_service_url.rstrip("/")
+        settings = get_settings()
+        url = settings.mineru_service_url.rstrip("/")
+        target = f"{url}/health"
+        headers = pa_auth_headers(target, settings, key_attr="mineru_api_key")
         try:
             async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-                resp = await client.get(f"{url}/api/queue/status")
+                resp = await client.get(target, headers=headers)
                 if resp.status_code == 200:
-                    status = resp.json().get("queue_status", "unknown")
-                    return {"ok": True, "message": f"MinerU 服务连接正常 ({url})，队列状态: {status}"}
+                    return {"ok": True, "message": f"MinerU 服务连接正常 ({url})"}
                 return {"ok": False, "message": f"MinerU 服务返回 {resp.status_code}"}
         except Exception as e:
-            return {"ok": False, "message": f"连接失败: {e}"}
+            return {"ok": False, "message": f"连接失败: {redact_secret(e, settings.mineru_api_key)}"}
 
     return {"ok": False, "message": f"未知服务: {service}"}
 

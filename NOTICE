@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.3
+PaddleOCR Web UI v1.8.4
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,16 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-19  v1.8.4 WebUI MinerU 接入 Aster 50 `/ocr/mineru`：新增
+           MINERU_API_KEY（仅白名单 HTTPS 附带 X-Api-Key、禁重定向、
+           错误脱敏）与 MINERU_SERVICE_URL；queue/status 非 200 或缺
+           字段不调 queue/start；全局 object_ids 轮询、zip_ids 走
+           download_zip?object_id=；流式临时文件 + ZIP 完整性/空包/
+           zip slip 校验；管理面板连接测试改 /health。新增
+           API_TASK_RETENTION_SECONDS（默认 30，0=保留），覆盖
+           VL/PDF→DWG/直转/MinerU/PP-OCRv6 的 priority=1 清理，
+           不误伤 priority 0/2；08 设 0 保留原文件与结果可见。
+           后端 139 项测试通过（1 skip）；未修改 Aster 源码、未合并 master。
 2026-12-19  v1.8.3 控制器 0.4.1 实现 Aster 0.40.24
            yield_leases 消费：心跳响应让路时停止新任务/新 adopt、
            不打断在途、心跳 available=false 真实状态，vl/v6 引用

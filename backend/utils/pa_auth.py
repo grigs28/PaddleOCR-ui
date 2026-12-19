@@ -42,12 +42,26 @@ def allowed_origins(settings) -> set[str]:
     return result
 
 
-def pa_auth_headers(url: str, settings) -> dict:
-    """按最终目标 URL 生成鉴权头；不在 HTTPS 白名单内时返回空字典。"""
-    key = str(getattr(settings, "ocr_api_key", "") or "").strip()
+def pa_auth_headers(url: str, settings, key_attr: str = "ocr_api_key") -> dict:
+    """按最终目标 URL 生成鉴权头；不在 HTTPS 白名单内时返回空字典。
+
+    ``key_attr`` 可选择使用的密钥字段（OCR/v6 默认 ``ocr_api_key``，
+    MinerU 用 ``mineru_api_key``），二者共用同一 origin 白名单。
+    """
+    key = str(getattr(settings, key_attr, "") or "").strip()
     if not key:
         return {}
     origin = origin_of(url)
     if not origin or origin not in allowed_origins(settings):
         return {}
     return {"X-Api-Key": key}
+
+
+def redact_secret(text: str, *secrets: str) -> str:
+    """错误/日志脱敏：把已知密钥替换为 ***，防止服务端回显或异常携带。"""
+    out = str(text)
+    for secret in secrets:
+        s = str(secret or "").strip()
+        if s:
+            out = out.replace(s, "***")
+    return out

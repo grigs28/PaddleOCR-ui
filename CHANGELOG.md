@@ -4,6 +4,19 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.4] - 2026-12-19
+
+### 变更
+- WebUI MinerU 接入 Aster 50 中心入口 `https://192.168.0.50:8443/ocr/mineru`：新增 `MINERU_API_KEY`（仅 HTTPS 且 origin 命中 `OCR_API_ALLOWED_ORIGINS` 时附带 `X-Api-Key`，所有请求禁重定向，错误/日志密钥脱敏）；`/api/queue/status` 返回非 200（50 为 404 `unknown_ocr_route`）或缺少明确队列状态时不再调用 `/api/queue/start`；兼容中心全局对象 ID（`object_ids` 优先、`task_ids` 回退）轮询 `/api/task/{id}`，ZIP 下载优先 `zip_ids` → `/api/download_zip?object_id=<zip_id>`（同源 `zip_urls` / 旧 `task_id` 兼容）。
+- MinerU 下载加固：流式写同父目录临时文件并始终清理；校验 ZIP 非空、完整性与成员路径（含反斜杠/目录穿越）后安全解压；管理面板 MinerU 连接测试改走 `{url}/health` 并采用相同认证/禁重定向/脱敏规则。
+- API 任务保留配置：新增 `API_TASK_RETENTION_SECONDS`（默认 `30` 秒保持旧行为；`0` = 不自动清理原文件、结果目录与 DB 记录，不暴露到管理面板/API）；覆盖 VL 主路径、VL PDF→DWG、Office/PDF 直转、MinerU 与 PP-OCRv6 引擎完成路径的 `priority=1` 任务，不误伤 `priority=0/2`；08 配置为 `0`，Web 上传与 API 提交两条 `engine=mineru` 路径的原文件和结果均在 08 长期可见。
+- 08 部署：`MINERU_SERVICE_URL` 改为 `https://192.168.0.50:8443/ocr/mineru`，写入专用 `MINERU_API_KEY`（不提交/不打印）与 `API_TASK_RETENTION_SECONDS=0`；真实 50 MinerU 上传→全局对象轮询→zip 对象下载→安全解压已验证。
+
+### 测试
+- 后端 `python -m unittest discover -s backend/tests -q`：**139 项通过**（1 项跳过；新增 `backend/tests/test_mineru_50.py` 33 项，覆盖配置/认证白名单/禁重定向/queue 404/全局对象 ID/ZIP 流式安全解压/管理面板连接测试/全路径 API 任务 retention）。
+- 独立审查通过（首轮发现 `_process_engine_task` 与 PDF→DWG 完成路径遗漏清理已修复并复审通过）；真实 50 联测产出 1 页完整结果与全部产物文件。
+- 未修改 Aster 源码或依赖版本；已 push `feature/preview-performance`，未合并 master。
+
 ## [1.8.3] - 2026-12-19
 
 ### 变更

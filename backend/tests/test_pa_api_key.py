@@ -560,8 +560,8 @@ class AdminTestConnectionTest(unittest.IsolatedAsyncioTestCase):
         res = await self._call("mineru", settings)
         self.assertTrue(res["ok"])
         self.assertEqual(FakeHttpxClient.calls[0]["url"],
-                         "http://192.168.0.71:5555/api/queue/status")
-        self.assertIsNone(FakeHttpxClient.calls[0]["headers"])
+                         "http://192.168.0.71:5555/health")
+        self.assertEqual(FakeHttpxClient.calls[0]["headers"], {})
         self.assertNotIn("ak-should-not-go-to-mineru", repr(FakeHttpxClient.calls[0]))
         self.assertIs(FakeHttpxClient.init_kwargs[0]["follow_redirects"], False)
 

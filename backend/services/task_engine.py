@@ -237,7 +237,10 @@ class TaskEngine:
             # 非 VL 引擎（PP-OCRv6 / MinerU）走独立处理流程
             if engine in ("ppocrv6", "mineru"):
                 async with sem:
-                    await self._process_engine_task(task_id, task.user_id, filename, file_path, engine)
+                    await self._process_engine_task(
+                        task_id, task.user_id, filename, file_path, engine,
+                        priority=task.priority,
+                    )
                 return
 
             async def _run_with_sem():
@@ -408,6 +411,9 @@ class TaskEngine:
                                 })
                             except Exception:
                                 pass
+                            # API 任务（priority=1）：按 api_task_retention_seconds 延迟清理（0 保留）
+                            if task.priority == 1:
+                                self._schedule_api_cleanup(task_id, result_dir, file_path)
                             return
                         else:
                             ocr_result = await ocr_client.recognize_pdf(
@@ -580,9 +586,9 @@ class TaskEngine:
                     except Exception:
                         pass
 
-                    # API 任务：延迟清理（给 API 客户端 30 秒读取结果）
+                    # API 任务：按 api_task_retention_seconds 延迟清理（0 表示保留）
                     if is_api_task:
-                        asyncio.create_task(self._cleanup_api_task(task_id, result_dir, file_path))
+                        self._schedule_api_cleanup(task_id, result_dir, file_path)
 
                 except Exception as e:
                     progress_loop.cancel()
@@ -741,9 +747,7 @@ class TaskEngine:
             r = await s.execute(select(Task.priority).where(Task.id == task_id))
             priority = r.scalar_one_or_none() or 0
         if priority == 1:
-            asyncio.create_task(
-                self._cleanup_api_task(task_id, result_dir, file_path)
-            )
+            self._schedule_api_cleanup(task_id, result_dir, file_path)
         elif _preview_supported(filename):
             # Office 直转完成后后台预热原文件预览；只调度不等待，不延迟任务完成
             preview_service.prewarm(PreviewRequest(
@@ -755,7 +759,10 @@ class TaskEngine:
                 task_priority=priority,
             ))
 
-    async def _process_engine_task(self, task_id: int, user_id: int, filename: str, file_path: str, engine: str):
+    async def _process_engine_task(
+        self, task_id: int, user_id: int, filename: str, file_path: str, engine: str,
+        priority: int = 0,
+    ):
         """PP-OCRv6 / MinerU 引擎处理流程（独立于 VL 流程）
 
         Office/CAD 先转 PDF，再送引擎。MinerU 结果全量解压到 result_dir。
@@ -905,6 +912,10 @@ class TaskEngine:
             except Exception:
                 pass
 
+            # API 任务（priority=1）：按 api_task_retention_seconds 延迟清理（0 保留）
+            if priority == 1:
+                self._schedule_api_cleanup(task_id, result_dir, file_path)
+
         except Exception as e:
             logger.error(f"任务 {task_id} [{engine}] 异常: {e}")
             await self._update_status(task_id, "failed", error=str(e))
@@ -964,9 +975,29 @@ class TaskEngine:
         except Exception:
             pass
 
+    def _api_task_retention_seconds(self) -> int:
+        """API 任务自动清理延迟秒数（>=0；0 表示不自动清理，保留原文件/结果/DB）。"""
+        raw = getattr(get_settings(), "api_task_retention_seconds", 30)
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 30
+
+    def _schedule_api_cleanup(self, task_id: int, result_dir: str, input_file_path: str):
+        """API 任务完成后的清理调度：retention<=0 时直接跳过，不创建清理任务。"""
+        if self._api_task_retention_seconds() <= 0:
+            logger.info(f"API 任务 {task_id} 保留（api_task_retention_seconds=0），跳过自动清理")
+            return None
+        return asyncio.create_task(
+            self._cleanup_api_task(task_id, result_dir, input_file_path)
+        )
+
     async def _cleanup_api_task(self, task_id: int, result_dir: str, input_file_path: str):
-        """API 任务延迟 30 秒后清理文件和数据库记录"""
-        await asyncio.sleep(30)
+        """API 任务延迟 api_task_retention_seconds 秒后清理文件和数据库记录"""
+        delay = self._api_task_retention_seconds()
+        if delay <= 0:
+            return
+        await asyncio.sleep(delay)
         try:
             # 删除文件
             if result_dir and os.path.isdir(result_dir):

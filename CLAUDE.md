@@ -60,7 +60,7 @@ bash start.sh
 - 两条处理路径：
   - `_process_task()` — `vl16`/`vl18`（PaddleOCR-VL-1.8）流程，含 Office/CAD 转 PDF、DXF 提取、图片提取、多格式导出。
   - `_process_engine_task()` — `mineru` / `ppocrv6` 流程，先把 Office/CAD 转成 PDF，再交给对应引擎。
-- `priority == 1` 的任务（API Key 提交、且非管理员）完成后延迟 30 秒自动删除结果目录、上传目录和数据库记录；管理员 API 任务（priority=2）不清理。
+- `priority == 1` 的任务（API Key 提交、且非管理员）完成后按 `API_TASK_RETENTION_SECONDS`（默认 30 秒，0=不自动清理）延迟删除结果目录、上传目录和数据库记录；覆盖 VL 主路径、VL PDF→DWG、Office/PDF 直转与 MinerU/PP-OCRv6 引擎路径；管理员 API 任务（priority=2）与普通 Web 任务（priority=0）不清理。08 设为 0 以保留 API 任务原文件与结果。
 - 单例 `task_engine` 在 `main.py` lifespan 中 `start()`/`stop()`。
 
 ### 文件处理流水线
@@ -92,7 +92,7 @@ bash start.sh
 
 | engine | 客户端 | 说明 |
 |--------|--------|------|
-| `mineru` | `services/mineru_client.py` | 异步三步：确保队列 running → `upload_with_progress` → 轮询 `/api/task/{id}` → 下载 ZIP 全量解压到结果目录。连续 10 次轮询 404 立即判定服务端任务丢失。原生进度映射到任务进度 10%~90%。 |
+| `mineru` | `services/mineru_client.py` | 异步三步：确保队列 running（仅 200 且 `queue_status` 为明确非 running 字符串才 POST start；50 `/ocr/mineru/api/queue/status` 404 直接跳过）→ `upload_with_progress` → 轮询 `/api/task/{id}` → 下载 ZIP 全量解压到结果目录。Aster 50 中心模式使用全局对象 ID（`object_ids` 优先、`task_ids` 兼容），ZIP 用 `zip_ids` → `/api/download_zip?object_id=<zip_id>`（同源 `zip_urls` / 旧 `task_id` 兼容）；流式写临时文件并校验 ZIP 非空/完整性/成员路径后解压，禁 zip slip。所有请求按 `pa_auth_headers` 仅对白名单 HTTPS origin 附带 `X-Api-Key`（MinerU 用 `MINERU_API_KEY`），禁重定向，错误/日志脱敏。连续 10 次轮询 404 立即判定服务端任务丢失。原生进度映射到任务进度 10%~90%。 |
 | `vl16` / `vl18` | `services/ocr_client.py` | 调 PaddleOCR-VL `/layout-parsing`（兼容 HPS），`fileType=0`(PDF)/`1`(图片)，分片 base64。受 `high_precision` 影响。`vl18` 是 `vl16` 的别名，走同一流程。 |
 | `ppocrv6` | `services/ocr_client.recognize_ppocrv6()` | 零幻觉文字行，结果坐标另存 `ppocrv6_data.json` 供前端文字层渲染。受全局 `PPOCRV6_ENABLED`（默认 `false`）约束；复用 VL 的 503/504 退避重试与总预算，覆盖 5562 冷启动。 |
 
@@ -218,12 +218,12 @@ bash start.sh
 | PaddleOCR-VL（1.8） | `OCR_SERVICE_URL` | `http://localhost:5564` |
 | ACADxPDF（DWG↔PDF/DXF） | `ACAD_SERVICE_URL` / `ACAD_SERVICE_APIKEY` | `http://192.168.0.5:5557` |
 | PP-OCRv6 | `PPOCRV6_SERVICE_URL` / `PPOCRV6_ENABLED` | `http://192.168.0.71:5561` / 默认 `false` |
-| MinerU | `MINERU_SERVICE_URL` | 代码默认 `http://192.168.0.71:5555`；08 生产指向 50 多服务器路由 `https://192.168.0.50:8443/mineru` |
+| MinerU | `MINERU_SERVICE_URL` / `MINERU_API_KEY` | 代码默认 `http://192.168.0.71:5555`；08 生产指向 Aster 50 中心入口 `https://192.168.0.50:8443/ocr/mineru`，专用 key 仅从 `.env`/env 读取 |
 | OOS SSO | `YZ_LOGIN_URL` | `http://localhost:5551` |
 
 ## 注意事项
 
-- 08 WebUI 调 PA 服务（`https://192.168.0.50:8443/paddleocr`）需在 08 `.env` 配置 `OCR_API_KEY` 与 `OCR_API_ALLOWED_ORIGINS=https://192.168.0.50:8443`；两者仅从 `.env`/env 读取，不进入管理面板/接口/日志；仅 HTTPS 且 origin 命中白名单才附带 `X-Api-Key`，PA 请求与健康检查禁重定向。
+- 08 WebUI 调 PA 服务（`https://192.168.0.50:8443/paddleocr`）与 MinerU（`https://192.168.0.50:8443/ocr/mineru`）需在 08 `.env` 配置 `OCR_API_KEY`、`MINERU_API_KEY` 与 `OCR_API_ALLOWED_ORIGINS=https://192.168.0.50:8443`；密钥仅从 `.env`/env 读取，不进入管理面板/接口/日志；仅 HTTPS 且 origin 命中白名单才附带 `X-Api-Key`，PA/MinerU 请求与健康检查禁重定向。`API_TASK_RETENTION_SECONDS=0` 保留经 08 API 提交的 MinerU 等任务原文件/结果/DB；`MINERU_SERVICE_URL` 指向中心 `/ocr/mineru`。管理面板 MinerU 连接测试走 `{url}/health`。
 - 配置文件从 `.env.example` 复制；`.env` 含密码，不要提交。
 - `PPOCRV6_ENABLED` 新安装默认 `false`。08 已在用 v6：发布 1.5.10 前必须先在 08 `.env` 写入 `PPOCRV6_ENABLED=true` 并验证 `/api/v1/engines/capabilities`，否则升级后默认关闭会阻止新的 v6 任务；部署后由管理员通过勾选决定是否停用。
 - 旧 1.5.9 不认识 `PPOCRV6_ENABLED`，提前写入会导致旧进程无法重启；必须在切换到 1.5.10 镜像时再写入（或在旧版本恢复备份）。
@@ -260,4 +260,4 @@ bash start.sh
 - `/health` 免鉴权且只返回状态/每引擎摘要（多卡下 `engines.vl/v6` 任一实例 loaded 即 ready），不暴露 lease_id/server_id/gpus/operation/详细错误；完整信息（多卡含 `cards`/`leases`/`config`）只在鉴权 `/status`。
 - 71 已统一切换为多卡控制器（`MULTICARD=1`、单卡0、`group_id=grp-be1ec…`）；legacy `ControllerService` 代码保留兼容（`MULTICARD=0` 时启用，不装配 ingress/heartbeat/adopt）。
 - 已知限制：多卡 `/warmup` 与 `/release` 返回 503 `unsupported_operation`；各卡容器由部署预创建；当前大 PDF base64 / 长 VL 请求受 Aster/Agent 64MiB/900s 常量限制；Aster 签名清单与 BFF 心跳改造完成前 Agent 5562 白名单为临时本地配置。
-- 控制器测试：`python -m unittest discover -s controller/tests -t . -v`（当前 **638** 项）；后端 `python -m unittest discover -s backend/tests -q`（当前 **105** 项，1 skip；含 WebUI `OCR_API_KEY`/HTTPS origin 白名单/禁重定向）。中心配置拉取与按需加载/清卡流程说明见 `docs/PaddleOCR多卡控制器-中心配置拉取与按需加载流程.md`；PA placement/adopt 设计见 `docs/superpowers/specs/2026-12-19-paddleocr-aster-pa-placement-adopt-design.md`；部署验证见 `docs/superpowers/2026-12-19-PaddleOCR-PA接入50验证记录.md`；设计、计划、70 验证与旧部署记录见 `docs/superpowers/specs/2026-12-16-paddleocr-multicard-controller-design.md`、`docs/superpowers/plans/2026-12-16-paddleocr-multicard-controller.md`、`docs/superpowers/2026-12-17-PaddleOCR多卡70验证记录.md`、`docs/superpowers/2026-12-12-域控制器验证记录.md`。
+- 控制器测试：`python -m unittest discover -s controller/tests -t . -v`（当前 **659** 项）；后端 `python -m unittest discover -s backend/tests -q`（当前 **139** 项，1 skip；含 WebUI `OCR_API_KEY`/`MINERU_API_KEY`/HTTPS origin 白名单/禁重定向/50 MinerU 全局对象与 ZIP 安全解压/API 任务 retention）。中心配置拉取与按需加载/清卡流程说明见 `docs/PaddleOCR多卡控制器-中心配置拉取与按需加载流程.md`；PA placement/adopt 设计见 `docs/superpowers/specs/2026-12-19-paddleocr-aster-pa-placement-adopt-design.md`；部署验证见 `docs/superpowers/2026-12-19-PaddleOCR-PA接入50验证记录.md`；设计、计划、70 验证与旧部署记录见 `docs/superpowers/specs/2026-12-16-paddleocr-multicard-controller-design.md`、`docs/superpowers/plans/2026-12-16-paddleocr-multicard-controller.md`、`docs/superpowers/2026-12-17-PaddleOCR多卡70验证记录.md`、`docs/superpowers/2026-12-12-域控制器验证记录.md`。
