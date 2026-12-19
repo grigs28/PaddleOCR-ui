@@ -48,7 +48,7 @@ Copyright (c) 2026 grigs28
            持续重试至最终退租；08 WebUI 支持 OCR_API_KEY 与
            OCR_API_ALLOWED_ORIGINS（仅白名单 HTTPS 发 X-Api-Key、
            禁重定向），API 地址可改接 50 /paddleocr；控制器 638 项、
-           后端 103 项测试通过。未修改 Aster 源码、UI 业务逻辑或依赖；
+           后端 105 项测试通过。未修改 Aster 源码、UI 业务逻辑或依赖；
            已 push feature/preview-performance，未合并 master。
 2026-12-17  v1.8.1 控制器 0.3.1 租约后清卡：多卡与 legacy 控制器在拿到
            租约后先确认/清空分配 GPU（CardCleaner + ImageHub 内部释放
