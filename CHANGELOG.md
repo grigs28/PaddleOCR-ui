@@ -480,6 +480,7 @@
 ## [1.4.0] - 2026-12-12
 
 ### 新增
+- 并入 master 的结果文件只读接口 `/api/v1/files/{id}/assets`、`/asset` 及路径校验单测（当前工作台使用后续版本 PdfViewer/MarkdownPreview 联动实现，旧 Linked 预览组件不并入）
 - 71 完成 PaddleOCR 域控制器 DRY_RUN 部署：独立 Python 3.12 venv、systemd 服务与 watchdog timer，统一 VL/旧 v6 的只读健康管理
 - 控制器支持 `127.0.0.1:7870` 回环 API、PADDLEOCR 租约状态机、ensure/touch、5 秒队列释放、启动对账和真实 Agent 本机 IP 连接验证
 - Aster 接入文档 §十八已提供 5562 纯转发改造契约；真实 TAKEOVER 未开启
