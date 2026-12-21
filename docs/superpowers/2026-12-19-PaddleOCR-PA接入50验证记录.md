@@ -140,3 +140,17 @@
   - 备份原 `/opt/paddleocr-controller/controller` 为 `controller.bak-20261221-0.4.1`，复制 0.4.2 并重启 `paddleocr-controller.service`。
   - 两机 `/health` 验证：`version=0.4.2`、`release_scoped=true`、`state=idle`、`lease_held=false`、`startup_pending=false`，systemd `active`；`/etc/paddleocr/controller.env` 未写入 `PADDLEOCR_CTRL_WARM_RELEASE`（默认关闭）。
 - 后续待维护窗口：按与 Aster 约定开启 PA `PADDLEOCR_CTRL_WARM_RELEASE=1`，联合验收 71 单卡 warm、70 双卡 scoped `gpus:[0]` 只清 GPU0 且 GPU1 warm 不动、busy 不丢在途、外部 stop 自愈与关闭开关回滚。
+
+### 8.1 热退租真实联调记录（2026-12-21，Aster 0.40.33 + PA 0.4.2）
+
+- 开关：70/71 `PADDLEOCR_CTRL_WARM_RELEASE=1`（`controller.env` 0600，备份 `.bak-20261221-warm`）；两机 `/health` 0.4.2/release_scoped=true/state 正常；Aster 0.40.33（HEAD 5c723b4）已部署 50/70/71。
+- **热退租（只退租保留显存）**：经 50 `/paddleocr/ocr` v6 请求落 70 GPU1 → 200/5.26s；15s 后 70 GPU1 `warm=true/lease_state=idle/lease_id=null/v6 ready healthy`，容器 `paddleocr-gpu-1` PID 4049448/StartedAt 03:17:14 持续运行、GPU1 used 671MiB。71 GPU0 同样 warm（PID 220469/StartedAt 03:15:30，GPU0 674MiB）。
+- **同域 warm 复用**：71 GPU0 warm 后再次经 50 v6 请求落 71 GPU0 → 200/**0.54s**（此前冷加载请求 3.98s），容器 PID/StartedAt 完全不变，绑定新 `lease-4044ba0515fb` epoch 461；请求完成后 15s 再次回 warm。
+- **scoped `/release` 直测**：70 `POST /release {"force":false,"gpus":[1]}` → `200 {"status":"completed","scoped":true,"gpus":[1]}`；仅 GPU1 warm 容器停止、GPU1 used 1MiB；71 warm 容器/显存未动。
+- **busy 保护**：71 持有租约/active 请求期间 `POST /release {"force":false,"gpus":[0]}` → `409 {"error":"busy","code":"active"}`，容器/显存/租约未变；touch end 后 15s 正常回 warm。
+- **Aster 0.40.33 跨域清理（Aster 侧实测，PA 状态核对）**：
+  - 71 GPU0 PA v6 warm 674MiB → 节点 prepare `{"gpus":[0],"domain":"TTS"}` 0.85s 返回 200 `actions=["paddle_release=ok:scoped"]`；PA 71 idle/容器停止/GPU0 674→1MiB；此前 0.40.32 因 <1024MiB residual 阈值跳过，0.40.33 修复。
+  - 70 GPU0 `mineru-web-0` warm 5782MiB → prepare `{"gpus":[0],"domain":"PADDLEOCR"}` 4.68s `actions=["mineru_unload=ok:scoped"]`；MinerU 容器停止、GPU0 5782→7MiB，70 GPU1 PA warm 671MiB/容器未动。
+- **70 双卡 warm + 内部域只清 GPU0**：0.40.33 后 70 GPU0 重新 placement 成功（v6 200/4.07s，新 `paddleocr-gpu-0` PID 4090248）；15s 后 70 GPU0/GPU1 均 warm（677/671MiB）。Aster 节点 prepare `{"gpus":[0],"domain":"TTS","model":"qwen3-tts"}` 1.03s 返回 200 `actions=["paddle_release=ok:scoped"]`；`paddleocr-gpu-0` 停止、GPU0 677→7MiB；`paddleocr-gpu-1` 仍运行、GPU1 671MiB 未动，PA 心跳仍 loaded（GPU1 warm 保留）。
+- **回滚验证**：70 临时置 `PADDLEOCR_CTRL_WARM_RELEASE=0` 并重启控制器 → 启动对账/回收停止 warm 容器 `paddleocr-gpu-1`，GPU1 671→1MiB、warm=false、slots stopped；随后恢复 `=1` 重启，健康 0.4.2/idle、两卡空闲，热退租恢复启用。
+- 联调结论：PA 热退租、同域精确复用、按 GPU scoped 清理、busy fail-closed、Aster 跨域 prepare 调用、双卡只清目标卡、开关回滚均实测通过；当前 70/71 保持 `PADDLEOCR_CTRL_WARM_RELEASE=1`。
