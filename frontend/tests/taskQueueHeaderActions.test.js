@@ -7,18 +7,18 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useTaskStore } from '../src/stores/task.js'
 
 const read = (rel) => readFileSync(fileURLToPath(new URL(`../src/${rel}`, import.meta.url)), 'utf8')
-const workspace = read('views/TaskWorkspace.vue')
+const queuePane = read('components/QueuePane.vue')
 const queue = read('components/TaskQueue.vue')
 const mainView = read('views/MainView.vue')
 const css = read('style.css')
 
 test('任务队列标题行包含文件管理/打包下载/删除选择/清空四个图标按钮', () => {
-  const header = workspace.slice(
-    workspace.indexOf('<header class="ocr-pane-header">'),
-    workspace.indexOf('<div class="ocr-pane-body ocr-queue-pane-body">'),
+  const header = queuePane.slice(
+    queuePane.indexOf('<header class="ocr-pane-header">'),
+    queuePane.indexOf('<div class="ocr-pane-body ocr-queue-pane-body">'),
   )
   for (const [label, icon, handler] of [
-    ['文件管理', 'FolderOpened', 'openFiles'],
+    ['文件管理', 'FolderOpened', "emit\\('open-files'\\)"],
     ['打包下载', 'Download', 'batchDownloadSelected'],
     ['删除选择', 'Delete', 'deleteSelected'],
     ['清空', 'DeleteFilled', 'clearAllTasks'],
@@ -43,17 +43,18 @@ test('TaskQueue 选择状态提升到 task store，旧批量下拉已移除', ()
 })
 
 test('文件管理按钮通过 open-files 事件切换主标签页', () => {
-  assert.match(workspace, /defineEmits\(\['open-files'\]\)/)
-  assert.match(workspace, /const openFiles = \(\) => emit\('open-files'\)/)
-  assert.match(mainView, /<TaskWorkspace v-if="activeTab === 'workspace'" @open-files="activeTab = 'files'" \/>/ )
+  assert.match(queuePane, /defineEmits\(\['toggle', 'open-files'\]\)/)
+  assert.match(queuePane, /@click="emit\('open-files'\)"/)
+  assert.match(mainView, /<QueuePane[^>]*@open-files="activeTab = 'files'"/)
+  assert.equal(/<TaskWorkspace[^>]*@open-files=/.test(mainView), false)
 })
 
 test('标题行动作复用现有下载/删除/清空接口与确认框', () => {
-  assert.match(workspace, /fileStore\.batchDownload\(\[\.\.\.selectedQueueIds\.value\]\)/)
-  assert.match(workspace, /axios\.delete\(`\/api\/v1\/files\/\$\{id\}`\)/)
-  assert.match(workspace, /axios\.post\('\/api\/v1\/admin\/clear-tasks'\)/)
-  assert.match(workspace, /axios\.delete\('\/api\/v1\/files'\)/)
-  assert.match(workspace, /ElMessageBox\.confirm/)
+  assert.match(queuePane, /fileStore\.batchDownload\(\[\.\.\.selectedQueueIds\.value\]\)/)
+  assert.match(queuePane, /axios\.delete\(`\/api\/v1\/files\/\$\{id\}`\)/)
+  assert.match(queuePane, /axios\.post\('\/api\/v1\/admin\/clear-tasks'\)/)
+  assert.match(queuePane, /axios\.delete\('\/api\/v1\/files'\)/)
+  assert.match(queuePane, /ElMessageBox\.confirm/)
 })
 
 test('task store 维护队列选择并在删除/清空后裁剪', () => {

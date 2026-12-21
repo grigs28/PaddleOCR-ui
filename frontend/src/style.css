@@ -198,9 +198,10 @@ html {
 /* ------------------------------------------------------------------
  * 三栏 OCR 工作台
  * ------------------------------------------------------------------ */
-.ocr-workbench {
+/* 共享外壳：左栏任务队列跨页签/新建解析常驻，右侧内容切换 */
+.ocr-app-shell {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 280px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 12px;
   height: calc(100vh - 60px);
@@ -210,9 +211,25 @@ html {
   color: var(--ocr-text);
 }
 
-/* 折叠左栏只保留一个窄展开按钮，中/右两栏等宽分享释放出的空间 */
-.ocr-workbench.is-left-collapsed {
-  grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr);
+/* 折叠左栏只保留一个窄展开按钮，右侧内容占满释放出的空间 */
+.ocr-app-shell.is-left-collapsed {
+  grid-template-columns: 44px minmax(0, 1fr);
+}
+
+.ocr-app-content {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.ocr-workspace-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .ocr-rail-toggle {
@@ -312,18 +329,18 @@ html {
   writing-mode: vertical-rl;
 }
 
-.ocr-workbench .el-button,
-.ocr-workbench .el-input__wrapper,
-.ocr-workbench .el-select__wrapper {
+.ocr-app-shell .el-button,
+.ocr-app-shell .el-input__wrapper,
+.ocr-app-shell .el-select__wrapper {
   border-radius: var(--ocr-radius-control);
 }
 
 /* Element Plus 在 .el-checkbox 上定义该变量，需在更近的作用域覆盖为 3px */
-.ocr-workbench .el-checkbox {
+.ocr-app-shell .el-checkbox {
   --el-checkbox-border-radius: 3px;
 }
 
-.ocr-workbench .el-button {
+.ocr-app-shell .el-button {
   box-shadow: none;
 }
 
@@ -499,92 +516,62 @@ html {
   white-space: nowrap;
 }
 
-.ocr-workbench * {
+.ocr-app-shell * {
   scrollbar-width: thin;
   scrollbar-color: var(--ocr-scrollbar) transparent;
 }
 
-/* 约 1180px 以下：队列置顶，中右两栏 */
+/* 约 1180px 以下：仍保留左侧任务队列，仅收紧宽度 */
 @media (max-width: 1180px) {
-  .ocr-workbench {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-rows: minmax(230px, 36vh) minmax(0, 1fr);
+  .ocr-app-shell {
+    grid-template-columns: 230px minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
   }
 
-  .ocr-queue-pane { grid-column: 1 / -1; grid-row: 1; }
-  .ocr-source-pane { grid-column: 1; grid-row: 2; }
-  .ocr-result-pane { grid-column: 2; grid-row: 2; }
-
-  .ocr-queue-pane-body { flex-direction: row; }
-
-  /* 折叠后队列栏变为顶部一条窄展开条，中右两栏等宽并释放垂直空间 */
-  .ocr-workbench.is-left-collapsed {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
+  .ocr-app-shell.is-left-collapsed {
+    grid-template-columns: 40px minmax(0, 1fr);
   }
 
-  .ocr-workbench.is-left-collapsed .ocr-queue-pane {
-    grid-column: 1 / -1;
-    grid-row: 1;
-    min-height: 0;
-  }
-
-  .ocr-workbench.is-left-collapsed .ocr-queue-rail { padding: 0; }
-
-  .ocr-workbench.is-left-collapsed .ocr-queue-rail-toggle {
-    flex-direction: row;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 8px;
-    height: 44px;
-    padding: 0 14px;
-  }
-
-  .ocr-workbench.is-left-collapsed .ocr-queue-rail-label {
-    letter-spacing: 0;
-    text-orientation: initial;
-    writing-mode: horizontal-tb;
-  }
+  .ocr-queue-pane-body { flex-direction: column; }
 }
 
-/* 约 820px 以下：单栏纵向排列，整页滚动 */
+/* 约 820px 以下：左栏继续保留，工作区中右栏在右侧内容区纵向排列 */
 @media (max-width: 820px) {
-  .ocr-workbench {
+  .ocr-app-shell {
+    grid-template-columns: 170px minmax(0, 1fr);
+    gap: 8px;
+    padding: 8px;
+    height: calc(100vh - 60px);
+    overflow: hidden;
+  }
+
+  .ocr-app-shell.is-left-collapsed {
+    grid-template-columns: 40px minmax(0, 1fr);
+  }
+
+  .ocr-app-content { overflow: auto; }
+
+  .ocr-workspace-panes {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
+    grid-template-rows: auto auto;
     height: auto;
-    min-height: calc(100vh - 60px);
-    padding: 10px;
-    gap: 10px;
+    min-height: 100%;
     overflow: visible;
   }
 
-  .ocr-queue-pane,
   .ocr-source-pane,
   .ocr-result-pane {
-    grid-column: 1;
-    grid-row: auto;
     height: 70vh;
     min-height: 420px;
   }
 
-  .ocr-queue-pane { height: 72vh; }
+  .ocr-queue-pane {
+    height: 100%;
+    min-height: 0;
+  }
 
   .ocr-queue-pane-body { flex-direction: column; }
-
-  /* 单栏下折叠左栏只保留 44px 高的展开条，不占 72vh */
-  .ocr-workbench.is-left-collapsed {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
-  }
-
-  .ocr-workbench.is-left-collapsed .ocr-queue-pane {
-    grid-column: 1;
-    grid-row: auto;
-    height: 44px;
-    min-height: 44px;
-    max-height: 44px;
-  }
 }
 
 /* 尊重系统减弱动效偏好：主题切换与状态过渡不做长动画 */

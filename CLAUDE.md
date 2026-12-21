@@ -191,7 +191,7 @@ bash start.sh
 
 - 入口 `frontend/src/main.js`：Pinia + Router + Element Plus，注册了全局 axios 401 拦截（跳 `/auth/login`）。
 - 路由只有 `/login` 和 `/`；`/` 由 `MainView.vue` 用 `activeTab` 切换子视图：`TaskWorkspace`（任务队列 + 整页解析）、`FileManagement`、`ApiGuide`（API 调用说明，含 DWG/DXF）、`AdminPanel`（仅管理员）。
-- 整页解析不是独立路由：顶栏“＋ 新建解析”先切到工作区，再置 `uploadStore.parseOpen`；`TaskWorkspace` 在 `parseOpen` 为真时整页渲染 `UploadArea`，否则渲染三栏工作台，WebSocket 与已选任务/页码不因切换丢失。左栏只保留 `TaskQueue`，标题/折叠标签均为“任务队列”，不再挂载上传区。
+- 左侧任务队列是跨页签常驻栏：`MainView` 的 `ocr-app-shell` 始终渲染 `QueuePane`（含 `TaskQueue`、折叠展开、文件管理/打包下载/删除选择/清空图标按钮与 WebSocket），右侧 `ocr-app-content` 按 `activeTab` 切换 `TaskWorkspace` / `FileManagement` / `ApiGuide` / `AdminPanel`；因此文件管理、API 说明、管理后台、新建解析页都保留左栏。`TaskWorkspace` 在 `uploadStore.parseOpen` 为真时只渲染右侧 `UploadArea`，否则渲染原文件/识别结果两栏（`ocr-workspace-panes`）；队列勾选状态在 `task.queueSelectedIds`，删除/清空/刷新自动裁剪；折叠偏好存 `localStorage`。
 - 解析页提交走 `uploadStore.startUpload()`：`try/finally` 保证 `uploading` 复位；返回 `{ submitted, failed }`（成功按待提交顺序，失败为文件内部 id）。只有带 `task_id` 的响应才算成功并进入队列；全部成功才关闭解析页并选中首个新任务，部分/全部失败留在页面并保留失败文件与错误。
 - 路由守卫检查 `document.cookie` 里是否有 `paddleocr_session`。
 - Pinia stores：`upload`（待上传文件、outputFormats、engine、highPrecision、mergePdf、ppocrv6Enabled）、`task`（任务列表与选中结果）、`file`（文件管理分页）、`user`。上传区在引擎选择前显示“启用 PP-OCRv6”勾选：管理员可写全局设置，普通用户只读；关闭时 v6 选项禁用并把已选引擎复位 `mineru`，开启/关闭都不触发 ensure/load。

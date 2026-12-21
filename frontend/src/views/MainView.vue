@@ -59,10 +59,16 @@
       </div>
     </el-header>
     <el-main class="app-main">
-      <TaskWorkspace v-if="activeTab === 'workspace'" @open-files="activeTab = 'files'" />
-      <FileManagement v-if="activeTab === 'files'" />
-      <ApiGuide v-if="activeTab === 'api'" />
-      <AdminPanel v-if="activeTab === 'admin'" />
+      <div class="ocr-app-shell" :class="{ 'is-left-collapsed': leftCollapsed }">
+        <QueuePane :collapsed="leftCollapsed" @toggle="toggleLeftRail"
+          @open-files="activeTab = 'files'" />
+        <div class="ocr-app-content">
+          <TaskWorkspace v-if="activeTab === 'workspace'" />
+          <FileManagement v-if="activeTab === 'files'" />
+          <ApiGuide v-if="activeTab === 'api'" />
+          <AdminPanel v-if="activeTab === 'admin'" />
+        </div>
+      </div>
     </el-main>
 
     <!-- 更新日志弹窗 -->
@@ -82,6 +88,7 @@ import { useUserStore } from '../stores/user'
 import { useUploadStore } from '../stores/upload'
 import { useTheme } from '../composables/useTheme.js'
 import TaskWorkspace from './TaskWorkspace.vue'
+import QueuePane from '../components/QueuePane.vue'
 import FileManagement from './FileManagement.vue'
 import ApiGuide from './ApiGuide.vue'
 import AdminPanel from './AdminPanel.vue'
@@ -91,6 +98,22 @@ const uploadStore = useUploadStore()
 const router = useRouter()
 const { isDark, toggleTheme } = useTheme()
 const activeTab = ref('workspace')
+const LEFT_RAIL_STORAGE_KEY = 'paddleocr.workbench.leftCollapsed'
+const readLeftCollapsed = () => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false
+    return window.localStorage.getItem(LEFT_RAIL_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+const leftCollapsed = ref(readLeftCollapsed())
+const toggleLeftRail = () => {
+  leftCollapsed.value = !leftCollapsed.value
+  try {
+    window.localStorage.setItem(LEFT_RAIL_STORAGE_KEY, leftCollapsed.value ? '1' : '0')
+  } catch {}
+}
 const versionInfo = ref(null)
 const changelogVisible = ref(false)
 const changelogHtml = ref('')

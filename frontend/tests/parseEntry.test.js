@@ -14,8 +14,11 @@ const readSource = (relativePath) => readFileSync(
 )
 
 const workspaceSource = readSource('../src/views/TaskWorkspace.vue')
+const queuePaneSource = readSource('../src/components/QueuePane.vue')
 const mainViewSource = readSource('../src/views/MainView.vue')
 const workspaceTemplate = workspaceSource.slice(0, workspaceSource.indexOf('<script'))
+const queuePaneTemplate = queuePaneSource.slice(0, queuePaneSource.indexOf('<script'))
+const mainViewTemplate = mainViewSource.slice(0, mainViewSource.indexOf('<script'))
 
 const between = (source, start, end) => {
   const from = source.indexOf(start)
@@ -82,9 +85,9 @@ test('能力请求失败不改写开关或引擎，且下次打开会重试', as
 
 test('左栏只保留任务队列，不再挂载上传区', () => {
   const leftPane = between(
-    workspaceTemplate,
+    queuePaneTemplate,
     'class="ocr-pane ocr-queue-pane"',
-    '<!-- 中栏',
+    '</aside>',
   )
 
   assert.equal(leftPane.includes('UploadArea'), false, '左栏不得再挂载 UploadArea')
@@ -94,25 +97,41 @@ test('左栏只保留任务队列，不再挂载上传区', () => {
   assert.match(leftPane, /class="ocr-queue-rail-label">任务队列</)
   assert.match(leftPane, /aria-label="展开任务队列栏"/)
   assert.match(leftPane, /aria-label="收起任务队列栏"/)
+  assert.equal(workspaceTemplate.includes('ocr-queue-pane'), false, 'TaskWorkspace 不再内置左栏')
+  assert.equal(workspaceTemplate.includes('<TaskQueue'), false, 'TaskQueue 只挂载在 QueuePane')
 })
 
-test('parseOpen 为真时整页渲染 UploadArea，否则渲染三栏工作台', () => {
+test('parseOpen 为真时右侧内容区渲染 UploadArea，否则渲染原文件/识别结果两栏', () => {
   assert.match(
     workspaceTemplate,
     /<UploadArea v-if="uploadStore\.parseOpen" @close="uploadStore\.closeParse\(\)" @submitted="onParseSubmitted" \/>/,
-    '解析页整页分支必须接 @close 与 @submitted',
+    '解析页分支必须接 @close 与 @submitted',
   )
-  assert.match(workspaceTemplate, /<div v-else class="ocr-workbench"/, '工作台必须走 v-else 分支')
+  assert.match(workspaceTemplate, /<div v-else class="ocr-workspace-panes"/, '工作区必须走 v-else 分支')
   assert.ok(
-    workspaceTemplate.indexOf('<UploadArea') < workspaceTemplate.indexOf('ocr-workbench'),
-    '解析页分支必须位于工作台之前',
+    workspaceTemplate.indexOf('<UploadArea') < workspaceTemplate.indexOf('ocr-workspace-panes'),
+    '解析页分支必须位于工作区之前',
   )
   assert.equal(
     (workspaceTemplate.match(/<UploadArea/g) || []).length,
     1,
-    '模板只允许一个整页 UploadArea',
+    '模板只允许一个 UploadArea',
   )
   assert.match(workspaceSource, /async function onParseSubmitted\(result\)/, 'Task 4 接入提交结果处理器')
+})
+
+test('文件管理/API说明/管理后台/新建解析均保留常驻左栏', () => {
+  const main = between(mainViewTemplate, '<el-main class="app-main">', '</el-main>')
+  assert.match(main, /<div class="ocr-app-shell"[\s\S]*?>\s*<QueuePane/s, '左栏必须在 shell 内常驻渲染')
+  assert.match(main, /<QueuePane[^>]*@open-files="activeTab = 'files'"/)
+  assert.equal((main.match(/<QueuePane/g) || []).length, 1)
+  assert.equal(/<QueuePane[^>]*v-if=/.test(main), false, 'QueuePane 不得按页签条件隐藏')
+  const content = between(main, '<div class="ocr-app-content">', '</div>\n      </div>')
+  for (const view of ['<TaskWorkspace v-if="activeTab === \'workspace\'"', '<FileManagement v-if="activeTab === \'files\'"', '<ApiGuide v-if="activeTab === \'api\'"', '<AdminPanel v-if="activeTab === \'admin\'"']) {
+    assert.ok(content.includes(view.replace(/\\'/g, "'")), `内容区缺少 ${view}`)
+  }
+  assert.match(queuePaneSource, /useWebSocket\(\)/, '左栏常驻挂载 WebSocket，切换页签不断连')
+  assert.match(workspaceTemplate, /<UploadArea v-if="uploadStore\.parseOpen"/, '新建解析只替换右侧内容，左栏保留')
 })
 
 test('TaskWorkspace 从 upload store 读取 parseOpen', () => {

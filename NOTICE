@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.6
+PaddleOCR Web UI v1.8.7
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-21  v1.8.7 左侧任务队列提升为跨页签/新建解析常驻栏：文件管理、
+           API 说明、管理后台、新建解析页均保留左栏；MainView 共享
+           shell + QueuePane，TaskWorkspace 仅负责右侧工作区内容；
+           WebSocket 挂常驻左栏；更新响应式布局，前端 198 项测试通过。
 2026-12-21  v1.8.6 任务队列标题行新增文件管理、打包下载、删除选择、
            清空四个图标按钮；选择状态提升到 task store 并自动裁剪
            失效选择；复用现有下载/删除/清空接口与权限/确认框；移除
