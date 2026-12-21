@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.4
+PaddleOCR Web UI v1.8.5
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,16 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-21  v1.8.5 控制器 0.4.2 增加 GPU 热退租与 scoped /release：
+           新增 PADDLEOCR_CTRL_WARM_RELEASE（默认关闭），整卡空闲
+           15 秒只释放中心租约，保留容器/显存与 warm 账本；同域
+           placement/adopt/ensure 精确 group_id+GPU 且健康时零重启
+           复用，不健康/不匹配/外部 stop 后自行清理冷加载；多卡
+           `/release` 支持 `gpus` 按目标卡停 warm 容器并核验显存，
+           区分 409 busy/in_progress 与 503 release_failed，兼容旧
+           无 gpus 调用；/health 声明 release_scoped（仅多卡）；
+           yield/开关关闭/配置变化回滚清理；控制器 708 项测试通过。
+           未修改 Aster/MinerU/WebUI；未合并 master。
 2026-12-19  v1.8.4 WebUI MinerU 接入 Aster 50 `/ocr/mineru`：新增
            MINERU_API_KEY（仅白名单 HTTPS 附带 X-Api-Key、禁重定向、
            错误脱敏）与 MINERU_SERVICE_URL；queue/status 非 200 或缺

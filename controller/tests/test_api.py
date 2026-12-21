@@ -236,12 +236,38 @@ class HealthTest(ApiTestBase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["controller"], "paddleocr-controller")
         self.assertEqual(payload["version"], "9.9.9")
-        for key in ("state", "lease_held", "engines", "inflight", "gpu"):
+        for key in (
+            "state",
+            "lease_held",
+            "engines",
+            "inflight",
+            "gpu",
+            "release_scoped",
+        ):
             with self.subTest(key=key):
                 self.assertIn(key, payload)
         self.assertEqual(payload["state"], "ready")
         self.assertIs(payload["lease_held"], True)
         self.assertEqual(payload["gpu"]["free"], True)
+        # legacy FakeService 无 release_scoped，不得误报支持 scoped release。
+        self.assertIs(payload["release_scoped"], False)
+
+    async def test_health_release_scoped_capability_reflects_service(self) -> None:
+        response, payload = await self.get_json("/health", token=None)
+        self.assertEqual(response.status, 200)
+        self.assertIs(payload["release_scoped"], False)
+        legacy_calls: list[tuple] = []
+
+        async def release_scoped(force=False, gpus=None):
+            legacy_calls.append((force, gpus))
+            return {"status": "completed", "scoped": True, "gpus": [0]}
+
+        self.service.release_scoped = release_scoped
+        response, payload = await self.get_json("/health", token=None)
+        self.assertEqual(response.status, 200)
+        self.assertIs(payload["release_scoped"], True)
+        self.assertEqual(legacy_calls, [])
+        self.assertNotIn("token", payload)
 
     async def test_health_never_exposes_token(self) -> None:
         secret = "SUPER-SECRET-TOKEN"

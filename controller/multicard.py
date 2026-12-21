@@ -69,6 +69,11 @@ HEALTH_HTTP_TIMEOUT_S = 5.0
 DOCKER_CMD_TIMEOUT_S = 60.0
 MAX_ERROR_LEN = 200
 MAX_BACKOFF_S = 60.0
+WARM_GPU_POLL_INTERVAL_S = 0.2
+SCOPED_RELEASE_MAX_WAIT_S = 8.0
+# tick warm 卡健康 URL 复核间隔/单 URL 超时（并发探测，避免拖住 tick）。
+WARM_HEALTH_CHECK_INTERVAL_S = 5.0
+WARM_HEALTH_CHECK_TIMEOUT_S = 0.5
 
 
 class NoAllowedGpuError(ServiceError):
@@ -144,6 +149,39 @@ class PlacementAdoptError(PlacementError):
 
     code = "placement_unavailable"
     http_status = 503
+
+
+class ScopedReleaseBusyError(ServiceError):
+    """scoped /release 目标卡仍被工作占用；不修改任何卡。"""
+
+    error = "busy"
+    code = "active"
+    http_status = 409
+
+    def __init__(self, message: str = "release_busy") -> None:
+        super().__init__(message, code="active")
+
+
+class ScopedReleaseInProgressError(ServiceError):
+    """目标卡正在 release/evict 中。"""
+
+    error = "release_conflict"
+    code = "release_in_progress"
+    http_status = 409
+
+    def __init__(self, message: str = "release_in_progress") -> None:
+        super().__init__(message, code="release_in_progress")
+
+
+class ScopedReleaseFailedError(ServiceError):
+    """scoped /release 停止容器或显存核验失败。"""
+
+    error = "release_failed"
+    code = "cleanup_failed"
+    http_status = 503
+
+    def __init__(self, message: str = "cleanup_failed") -> None:
+        super().__init__(message, code="cleanup_failed")
 
 
 class _StopCancelled(Exception):
@@ -400,6 +438,14 @@ class CardState:
     yield_reason: str | None = None
     # yield 前已登记的 ensure waiter_key：yield 后仍允许在已加载/释放容量的该卡完成接单。
     yield_preserved_waiters: set[object] = field(default_factory=set)
+    # 热退租状态：租约已释放但容器仍在运行（无 lease，slots 保持 ready）。
+    warm: bool = False
+    # 正在停止 warm 容器/核验显存（阻止 adopt/ensure/并发 release）。
+    warm_evicting: bool = False
+    # scoped /release 已停容器但 GPU 显存尚未通过核验（失败后保留，重试必须复核）。
+    warm_memory_pending: bool = False
+    # 下一次 tick 复核 warm 卡健康 URL 的时间（首次为 None，立即复核）。
+    warm_health_next_at: float | None = None
 
     def slot(self, engine: str) -> EngineSlot:
         if engine == "vl":
@@ -566,9 +612,9 @@ class MultiCardService:
             and lease.epoch == lease_epoch
         )
 
-    def _card_pending_work_locked(self, card: CardState) -> bool:
-        if int(card.adopting_inflight) > 0:
-            return True
+    def _card_pending_work_ignoring_adopting_locked(
+        self, card: CardState
+    ) -> bool:
         if any(
             card.pending_ensure.get(engine)
             for engine in ENGINE_ORDER
@@ -578,6 +624,11 @@ class MultiCardService:
             if card.slot(engine).pending_placements:
                 return True
         return False
+
+    def _card_pending_work_locked(self, card: CardState) -> bool:
+        if int(card.adopting_inflight) > 0:
+            return True
+        return self._card_pending_work_ignoring_adopting_locked(card)
 
     def _card_accepting_new_work_locked(
         self, card: CardState, *, allow_yielded: bool = False
@@ -636,6 +687,63 @@ class MultiCardService:
             if self._slot_has_activity_locked(slot):
                 return False
         return True
+
+    def _card_idle_for_warm_release_locked(self, card: CardState) -> bool:
+        """热退租整卡空闲判定：无活动/等待/加载且至少一个 ready 槽。"""
+
+        if card.lease is None or card.lease_state != "held":
+            return False
+        if card.warm_evicting:
+            return False
+        if self._card_pending_work_locked(card):
+            return False
+        if (
+            card.acquire_task is not None
+            and not card.acquire_task.done()
+        ):
+            return False
+        loaded = False
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.state not in ("ready", "stopped"):
+                return False
+            if slot.pending_stop:
+                return False
+            if self._slot_has_activity_locked(slot):
+                return False
+            if slot.state == "ready":
+                loaded = True
+        return loaded
+
+    def _bind_adopted_lease_locked(
+        self, card: CardState, lease: LeaseInfo, *, warm_reused: bool = False
+    ) -> None:
+        """绑定 adopt 租约；热复用保留 slots ready 且不清容器，冷路径同样清理热标记。"""
+
+        card.lease = lease
+        card.lease_state = "held"
+        card.warm = False
+        card.warm_evicting = False
+        card.warm_memory_pending = False
+        card.warm_health_next_at = None
+        card.lease_error = None
+        card.last_error = None
+        card.renew_at = self._compute_renew_at(lease)
+        card.renew_retry_at = None
+        card.release_retry_at = None
+        card.release_backoff_s = float(
+            self.settings.release_retry_base_s
+        )
+        card.acquire_task = None
+        card.acquire_backoff_s = None
+        card.acquire_retry_at = None
+        if not warm_reused:
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.state == "stopped":
+                    slot.healthy = False
+                    slot.load_done = None
+        self._update_state_locked()
 
     def _release_preconditions_locked(self, card: CardState) -> bool:
         if self._card_pending_work_locked(card):
@@ -920,6 +1028,11 @@ class MultiCardService:
         orphans: list[tuple[CardState, str]] = []
         async with self._lock:
             for card in self._cards.values():
+                # 重启不保留虚假 warm；运行中容器按孤儿清理后冷启动。
+                card.warm = False
+                card.warm_evicting = False
+                card.warm_memory_pending = False
+                card.warm_health_next_at = None
                 for engine in ENGINE_ORDER:
                     slot = card.slot(engine)
                     spec = self._engine_spec(card.gpu, engine)
@@ -1070,7 +1183,9 @@ class MultiCardService:
                 continue
             serving = False
             if card.lease_state == "acquiring":
-                serving = slot.state in ("waiting_lease", "loading")
+                serving = slot.state in ("waiting_lease", "loading") or (
+                    card.warm and slot.state == "ready"
+                )
             elif card.lease_state == "held":
                 serving = self._card_accepting_new_work_locked(card) and (
                     slot.state in ("waiting_lease", "loading")
@@ -1135,7 +1250,9 @@ class MultiCardService:
                 continue
             slot = card.slot(engine)
             if card.lease_state == "acquiring":
-                if slot.state in ("waiting_lease", "loading"):
+                if slot.state in ("waiting_lease", "loading") or (
+                    card.warm and slot.state == "ready"
+                ):
                     provided += 1
             elif card.lease_state == "held" and self._card_accepting_new_work_locked(
                 card
@@ -1211,9 +1328,42 @@ class MultiCardService:
             return slot
         return None
 
-    def _card_clean_for_new_lease_locked(self, card: CardState) -> bool:
-        """新领租约前两引擎槽必须都已停止且无残留/加载中任务。"""
+    def _card_warm_reusable_locked(self, card: CardState) -> bool:
+        """热卡可被复用：无 lease/残留工作，至少一个 ready 槽且容器状态自洽。"""
 
+        if not card.warm or card.warm_evicting:
+            return False
+        if card.lease is not None or card.lease_state != "idle":
+            return False
+        if self._card_pending_work_locked(card):
+            return False
+        if (
+            card.acquire_task is not None
+            and not card.acquire_task.done()
+        ):
+            return False
+        loaded = False
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if slot.pending_stop:
+                return False
+            if self._slot_has_activity_locked(slot):
+                return False
+            if slot.state not in ("ready", "stopped"):
+                return False
+            if slot.state == "ready":
+                loaded = True
+                if card.gpu not in self._allowed_gpus(engine):
+                    return False
+        return loaded
+
+    def _card_clean_for_new_lease_locked(
+        self, card: CardState, *, ignore_adopting_inflight: bool = False
+    ) -> bool:
+        """新领租约前卡可复用：warm 卡可作为 clean 卡，否则两槽都必须停止。"""
+
+        if card.warm or card.warm_evicting:
+            return self._card_warm_reusable_locked(card)
         for engine in ENGINE_ORDER:
             slot = card.slot(engine)
             if slot.state != "stopped":
@@ -1233,7 +1383,10 @@ class MultiCardService:
                 or slot.pending_placements
             ):
                 return False
-        if self._card_pending_work_locked(card):
+        if ignore_adopting_inflight:
+            if self._card_pending_work_ignoring_adopting_locked(card):
+                return False
+        elif self._card_pending_work_locked(card):
             return False
         return True
 
@@ -1257,7 +1410,11 @@ class MultiCardService:
                 and not card.acquire_task.done()
             ):
                 continue
-            if not self._card_clean_for_new_lease_locked(card):
+            warm_reuse = bool(card.warm)
+            if warm_reuse:
+                if not self._card_warm_reusable_locked(card):
+                    continue
+            elif not self._card_clean_for_new_lease_locked(card):
                 continue
             slot = card.slot(engine)
             if not self._slot_retry_ready(slot, now):
@@ -1269,11 +1426,14 @@ class MultiCardService:
                 self.settings.release_retry_base_s
             )
             card.acquire_task = asyncio.create_task(
-                self._run_card_acquire(card, wait_s)
+                self._run_card_acquire(
+                    card, wait_s, warm_reuse=warm_reuse, engine=engine
+                )
             )
-            self._spawn_slot_load_locked(
-                card, engine, card.acquire_task
-            )
+            if not warm_reuse:
+                self._spawn_slot_load_locked(
+                    card, engine, card.acquire_task
+                )
             return slot
         return None
 
@@ -1684,6 +1844,8 @@ class MultiCardService:
                 retryable=True,
                 placement_id=pid_hint,
             ) from exc
+        # 先完成完整 payload 校验（失败即 400 not_admitted 且无任何副作用），
+        # 再进入 warm 复用/清理判断。
         payload = self._validate_placement_payload(placement)
         placement_id = payload["placement_id"]
         gpu = payload["gpus"][0]
@@ -1706,6 +1868,7 @@ class MultiCardService:
         token = secrets.token_hex(16)
         card = self._cards[gpu]
         lease: LeaseInfo | None = None
+        warm_reuse = False
         async with self._adopt_locks[gpu]:
             async with self._lock:
                 if self._closed:
@@ -1716,7 +1879,7 @@ class MultiCardService:
                         placement_id=placement_id,
                     )
                 card = self._cards[gpu]
-                if card.yielded:
+                if card.yielded or card.warm_evicting:
                     raise PlacementNotAdmittedError(
                         "not_admitted",
                         http_status=503,
@@ -1738,16 +1901,34 @@ class MultiCardService:
                             retryable=True,
                             placement_id=placement_id,
                         )
-                    if not self._card_clean_for_new_lease_locked(card):
-                        raise PlacementNotAdmittedError(
-                            "not_admitted",
-                            http_status=503,
-                            retryable=True,
-                            placement_id=placement_id,
-                        )
-                    card.lease_state = "adopting"
-                    card.lease_error = None
-                    reserved_new = True
+                    if card.warm:
+                        # 热复用只接受健康且无残留工作的同卡同组 placement；
+                        # domain/model/gpu 已由前置校验保证。健康检查与状态
+                        # 切换在释放锁后进行。
+                        if (
+                            not self._card_warm_reusable_locked(card)
+                            or payload["group_id"] != card.group_id
+                            or payload["gpus"] != [card.gpu]
+                        ):
+                            raise PlacementNotAdmittedError(
+                                "not_admitted",
+                                http_status=503,
+                                retryable=True,
+                                placement_id=placement_id,
+                            )
+                        warm_reuse = True
+                        reserved_new = True
+                    else:
+                        if not self._card_clean_for_new_lease_locked(card):
+                            raise PlacementNotAdmittedError(
+                                "not_admitted",
+                                http_status=503,
+                                retryable=True,
+                                placement_id=placement_id,
+                            )
+                        card.lease_state = "adopting"
+                        card.lease_error = None
+                        reserved_new = True
                 else:
                     # 统一契约：stopping/releasing/cleaning/error/stop_failed
                     # 一律在调用中心 adopt 之前 fail-closed（not_admitted）。
@@ -1766,6 +1947,62 @@ class MultiCardService:
                 self._adopts_idle.clear()
 
             try:
+                if warm_reuse:
+                    states = await self._read_container_states_safe()
+                    healthy = await self._warm_slots_healthy(
+                        card, states=states
+                    )
+                    if healthy:
+                        async with self._lock:
+                            if (
+                                card.lease is not None
+                                or not card.warm
+                                or card.warm_evicting
+                                or card.yielded
+                            ):
+                                raise PlacementNotAdmittedError(
+                                    "not_admitted",
+                                    http_status=503,
+                                    retryable=True,
+                                    placement_id=placement_id,
+                                )
+                            card.lease_state = "adopting"
+                            card.lease_error = None
+                    else:
+                        # 不健康 warm 不得复用：PA 自己停剩余容器并重置 slots，
+                        # 随后按冷启动路径（含 CardCleaner）重新加载。
+                        try:
+                            cleaned = await self._cleanup_warm_card(
+                                card,
+                                reason="adopt_unhealthy",
+                                verify_gpu=False,
+                                states=states,
+                                allow_adopting_inflight=True,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:  # noqa: BLE001
+                            cleaned = False
+                        warm_reuse = False
+                        async with self._lock:
+                            if (
+                                card.lease is not None
+                                or card.warm
+                                or not cleaned
+                                or not self._card_clean_for_new_lease_locked(
+                                    card,
+                                    ignore_adopting_inflight=True,
+                                )
+                                or card.warm_evicting
+                            ):
+                                raise PlacementNotAdmittedError(
+                                    "not_admitted",
+                                    http_status=503,
+                                    retryable=True,
+                                    placement_id=placement_id,
+                                )
+                            card.lease_state = "adopting"
+                            card.lease_error = None
                 try:
                     result = await self._lease_client.adopt(payload)
                 except asyncio.CancelledError:
@@ -1895,6 +2132,20 @@ class MultiCardService:
                         if card.lease_state != "adopting" or card.lease is not None:
                             reject_reason = "state_changed"
                             orphan_release = True
+                        elif warm_reuse:
+                            if (
+                                not card.warm
+                                or card.warm_evicting
+                                or card.yielded
+                            ):
+                                reject_reason = "unavailable"
+                                orphan_release = True
+                            else:
+                                # 同域同卡精确热复用：不调用 CardCleaner、
+                                # 不重启容器，slots 保持 ready。
+                                self._bind_adopted_lease_locked(
+                                    card, lease, warm_reused=True
+                                )
                         else:
                             cleanup_needed = True
                     else:
@@ -1985,20 +2236,7 @@ class MultiCardService:
                         elif self._now() >= float(lease.expires_at):
                             expired_after_cleanup = True
                         else:
-                            card.lease = lease
-                            card.lease_state = "held"
-                            card.lease_error = None
-                            card.last_error = None
-                            card.renew_at = self._compute_renew_at(lease)
-                            card.renew_retry_at = None
-                            card.release_retry_at = None
-                            card.release_backoff_s = float(
-                                self.settings.release_retry_base_s
-                            )
-                            card.acquire_task = None
-                            card.acquire_backoff_s = None
-                            card.acquire_retry_at = None
-                            self._update_state_locked()
+                            self._bind_adopted_lease_locked(card, lease)
                     if expired_after_cleanup:
                         await self._discard_acquired_lease(
                             card, lease, "lease_expired"
@@ -2290,7 +2528,12 @@ class MultiCardService:
         await prepare(card.gpu, self._agent, threshold, **kwargs)
 
     async def _run_card_acquire(
-        self, card: CardState, wait_s: int
+        self,
+        card: CardState,
+        wait_s: int,
+        *,
+        warm_reuse: bool = False,
+        engine: str | None = None,
     ) -> None:
         try:
             lease = await self._lease_client.acquire(
@@ -2378,11 +2621,56 @@ class MultiCardService:
             float(self.settings.card_cleanup_wait_s), remaining_ttl
         )
 
-        # 拿到租约后、启动容器前必须先确认/清空目标 GPU。
+        # 直接 ensure/acquire 命中 warm 卡时同样跳过 CardCleaner 与容器重启：
+        # 再次校验容器与健康 URL，健康则保留 slots ready 直接绑定新租约；
+        # 不健康则先清理 warm 容器/槽位，再走冷启动清卡+加载。
+        warm_reuse_ok = False
+        if warm_reuse:
+            states = None
+            try:
+                states = await self._read_container_states_safe()
+                healthy = await self._warm_slots_healthy(
+                    card, states=states
+                )
+                if healthy:
+                    async with self._lock:
+                        warm_reuse_ok = bool(
+                            card.lease_state == "acquiring"
+                            and card.warm
+                            and not card.warm_evicting
+                            and not card.yielded
+                        )
+                if not warm_reuse_ok:
+                    cleaned = await self._cleanup_warm_card(
+                        card,
+                        reason="acquire_unhealthy",
+                        verify_gpu=False,
+                        states=states,
+                        allow_lease_states=("acquiring",),
+                        allow_acquire_task=True,
+                        allow_pending_ensure=True,
+                    )
+                    if not cleaned:
+                        await self._discard_acquired_lease(
+                            card, lease, "warm_cleanup_failed"
+                        )
+                        return
+            except asyncio.CancelledError:
+                await self._discard_acquired_lease(
+                    card, lease, "acquire_cancelled"
+                )
+                raise
+            except Exception:  # noqa: BLE001 - 清理异常不得绕过
+                await self._discard_acquired_lease(
+                    card, lease, "warm_cleanup_failed"
+                )
+                return
+
+        # 拿到租约后、启动容器前必须先确认/清空目标 GPU（warm 复用除外）。
         # 共卡加载第二个引擎复用已 held 的卡，不会再走此路径。
         async with self._lock:
             still_acquiring = card.lease_state == "acquiring"
-        if still_acquiring:
+        if still_acquiring and not warm_reuse_ok:
             try:
                 await asyncio.wait_for(
                     self._prepare_acquired_card(
@@ -2423,20 +2711,51 @@ class MultiCardService:
                     expired_after_cleanup = True
                 else:
                     orphan_lease = None
-                    card.lease = lease
-                    card.lease_state = "held"
-                    card.lease_error = None
-                    card.last_error = None
-                    card.renew_at = self._compute_renew_at(lease)
-                    card.renew_retry_at = None
-                    card.release_retry_at = None
-                    card.release_backoff_s = float(
-                        self.settings.release_retry_base_s
-                    )
-                    card.acquire_task = None
-                    card.acquire_backoff_s = None
-                    card.acquire_retry_at = None
-                    self._update_state_locked()
+                    if warm_reuse_ok and (
+                        not card.warm
+                        or card.warm_evicting
+                        or card.yielded
+                    ):
+                        card.lease_state = "idle"
+                        card.acquire_task = None
+                        orphan_lease = lease
+                    elif warm_reuse_ok:
+                        self._bind_adopted_lease_locked(
+                            card, lease, warm_reused=True
+                        )
+                        # 请求引擎槽未加载时显式补加载任务；co-location 已
+                        # 创建等待本 acquire 的 load_task 时不重复创建。
+                        if engine in ENGINE_ORDER:
+                            slot = card.slot(engine)
+                            if slot.state in (
+                                "stopped",
+                                "waiting_lease",
+                            ):
+                                existing_load = slot.load_task
+                                if (
+                                    existing_load is None
+                                    or existing_load.done()
+                                ):
+                                    self._spawn_slot_load_locked(
+                                        card, engine, None
+                                    )
+                    else:
+                        self._bind_adopted_lease_locked(card, lease)
+                        # warm 不健康冷回退：绑定租约后显式登记加载任务，
+                        # 不依赖 ensure 外层轮询隐式补加载。
+                        if (
+                            warm_reuse
+                            and engine in ENGINE_ORDER
+                            and card.slot(engine).state == "stopped"
+                        ):
+                            existing_load = card.slot(engine).load_task
+                            if (
+                                existing_load is None
+                                or existing_load.done()
+                            ):
+                                self._spawn_slot_load_locked(
+                                    card, engine, None
+                                )
         except asyncio.CancelledError:
             await self._discard_acquired_lease(
                 card, lease, "acquire_cancelled"
@@ -2915,11 +3234,884 @@ class MultiCardService:
             request_id=selection.request_id,
         )
 
+    def _containers_running_for_engines(
+        self,
+        card: CardState,
+        ready_engines: list[str],
+        states: dict[str, str] | None,
+    ) -> bool:
+        if states is None:
+            return False
+        for engine in ready_engines:
+            spec = self._engine_spec(card.gpu, engine)
+            for name in spec.containers:
+                state = str(states.get(name, "")).strip().lower()
+                if state not in RUNNING_STATES:
+                    return False
+        return True
+
+    async def _probe_warm_url(self, url: str) -> bool:
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme.lower() != "http":
+                return False
+            status = await asyncio.wait_for(
+                self._http_status(url),
+                timeout=WARM_HEALTH_CHECK_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 连接失败视为不健康
+            return False
+        return 200 <= status < 400
+
+    async def _probe_warm_health_batch(
+        self,
+        entries: list[tuple[CardState, list[str]]],
+    ) -> dict[int, bool]:
+        """并发探测多张 warm 卡全部 ready 引擎的健康 URL（单 URL 有超时）。"""
+
+        tasks: list[asyncio.Future | object] = []
+        keys: list[int] = []
+        for card, ready_engines in entries:
+            for engine in ready_engines:
+                spec = self._engine_spec(card.gpu, engine)
+                for url in spec.health_urls:
+                    tasks.append(self._probe_warm_url(url))
+                    keys.append(card.gpu)
+        results = {card.gpu: True for card, _engines in entries}
+        if not tasks:
+            return results
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        for gpu, outcome in zip(keys, outcomes):
+            if outcome is not True:
+                results[gpu] = False
+        return results
+
+    async def _warm_slots_healthy(
+        self,
+        card: CardState,
+        *,
+        states: dict[str, str] | None = None,
+        check_health: bool = True,
+    ) -> bool:
+        """校验 warm 卡 ready 槽的容器全部 running 且健康 URL 可达。"""
+
+        ready_engines: list[str] = []
+        async with self._lock:
+            if not card.warm or card.warm_evicting:
+                return False
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.state == "ready":
+                    ready_engines.append(engine)
+                elif slot.state in (
+                    "stopped",
+                    "waiting_lease",
+                    "loading",
+                ):
+                    # stopped / 共卡等待当前 acquire 的槽（尚无容器需校验）；
+                    # 仍拒绝 stopping/stop_failed/failed 等异常态。
+                    continue
+                else:
+                    return False
+        if not ready_engines:
+            return False
+        if states is None:
+            states = await self._read_container_states_safe()
+        if not self._containers_running_for_engines(
+            card, ready_engines, states
+        ):
+            return False
+        if not check_health:
+            return True
+        results = await self._probe_warm_health_batch(
+            [(card, ready_engines)]
+        )
+        return bool(results.get(card.gpu, False))
+
+    async def _verify_gpu_free_once(self, gpu: int) -> bool:
+        threshold = int(self.settings.gpu_free_mb_threshold)
+        try:
+            used = await self._agent.gpu_used_mb(gpu)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            async with self._lock:
+                self._last_gpu_free = None
+            return False
+        free = (
+            isinstance(used, int)
+            and not isinstance(used, bool)
+            and used >= 0
+            and used <= threshold
+        )
+        async with self._lock:
+            self._last_gpu_free = free
+        return free
+
+    async def _cleanup_warm_card(
+        self,
+        card: CardState,
+        *,
+        reason: str = "",
+        verify_gpu: bool = True,
+        states: dict[str, str] | None = None,
+        allow_non_warm: bool = False,
+        allow_lease_states: tuple[str, ...] = ("idle",),
+        allow_adopting_inflight: bool = False,
+        allow_acquire_task: bool = False,
+        allow_pending_ensure: bool = False,
+        rollback_condition: str | None = None,
+    ) -> bool:
+        """停止 warm 卡全部容器并清除 warm；成功返回 True。
+
+        锁内原子复核卡状态（warm/lease/slots/活动/pending/在途
+        adopting_inflight/acquire_task），拒绝清理在途 adopt/ensure。
+        ``warm_evicting`` 在 finally 中复位，任意异常都不泄漏。
+        """
+
+        if not card.warm and not allow_non_warm:
+            return True
+        waiting_tasks: list[asyncio.Task] = []
+        async with self._lock:
+            if not card.warm and not allow_non_warm:
+                return True
+            if card.warm_evicting or card.lease is not None:
+                return False
+            if card.lease_state not in allow_lease_states:
+                return False
+            if (
+                int(card.adopting_inflight) > 0
+                and not allow_adopting_inflight
+            ):
+                return False
+            if (
+                card.acquire_task is not None
+                and not card.acquire_task.done()
+                and not allow_acquire_task
+            ):
+                return False
+            if (
+                not allow_pending_ensure
+                and any(
+                    card.pending_ensure.get(engine)
+                    for engine in ENGINE_ORDER
+                )
+            ):
+                return False
+            waiting_engines: list[str] = []
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.state == "waiting_lease":
+                    # 共卡等待当前 acquire 的槽尚未启动容器：允许清理时
+                    # 取消其等待任务并复位为 stopped，避免双重拒绝。
+                    if (
+                        slot.pending_stop
+                        or slot.active != 0
+                        or slot.active_rids
+                        or slot.proxy_active != 0
+                        or slot.placement_active
+                        or slot.pending_placements
+                    ):
+                        return False
+                    waiting_engines.append(engine)
+                    continue
+                if slot.state not in ("ready", "stopped"):
+                    return False
+                if slot.pending_stop:
+                    return False
+                if self._slot_has_activity_locked(slot):
+                    return False
+            if (
+                rollback_condition == "yielded"
+                and not card.yielded
+            ):
+                return False
+            if (
+                rollback_condition == "disabled"
+                and bool(self.settings.warm_release)
+            ):
+                return False
+            if rollback_condition == "config":
+                disallowed = any(
+                    card.slot(engine).state == "ready"
+                    and card.gpu not in self._allowed_gpus(engine)
+                    for engine in ENGINE_ORDER
+                )
+                if not disallowed:
+                    return False
+            for engine in waiting_engines:
+                slot = card.slot(engine)
+                task = slot.load_task
+                if task is not None and not task.done():
+                    task.cancel()
+                    waiting_tasks.append(task)
+                slot.state = "stopped"
+                slot.healthy = False
+                slot.pending_stop = ()
+                slot.load_task = None
+                slot.retry_at = None
+                slot.stop_backoff_s = None
+                slot.last_error = None
+                slot.load_done = None
+            card.warm_evicting = True
+            self._update_state_locked()
+        all_stopped = False
+        try:
+            if waiting_tasks:
+                await asyncio.gather(
+                    *waiting_tasks, return_exceptions=True
+                )
+            if states is None:
+                states = await self._read_container_states_safe()
+            for engine in IDLE_STOP_ENGINE_ORDER:
+                async with self._lock:
+                    state = card.slot(engine).state
+                if state != "ready":
+                    continue
+                await self._run_stop_slot(
+                    card,
+                    engine,
+                    names_override=self._running_names_for_engine(
+                        card.gpu, engine, states
+                    ),
+                )
+            async with self._lock:
+                all_stopped = all(
+                    card.slot(engine).state == "stopped"
+                    for engine in ENGINE_ORDER
+                )
+                if all_stopped:
+                    card.warm = False
+                    card.warm_health_next_at = None
+                    if card.lease_state in ("idle", "adopting"):
+                        card.lease_state = "idle"
+                self._update_state_locked()
+            if all_stopped and verify_gpu:
+                await self._verify_gpu_free_once(card.gpu)
+            return all_stopped
+        finally:
+            async with self._lock:
+                if card.warm_evicting:
+                    card.warm_evicting = False
+                    self._update_state_locked()
+
+    async def _reconcile_warm_cards(
+        self, cards: list[CardState], current: float
+    ) -> None:
+        """tick 批量复核 warm 卡：一次性容器状态快照 + 并发健康探测。"""
+
+        warm_cards = [card for card in cards if card.warm]
+        if not warm_cards:
+            return
+        states = await self._read_container_states_safe()
+        health_entries: list[tuple[CardState, list[str]]] = []
+        for card in warm_cards:
+            async with self._lock:
+                if not card.warm:
+                    continue
+                if (
+                    card.warm_evicting
+                    or card.lease is not None
+                    or card.lease_state != "idle"
+                    or int(card.adopting_inflight) > 0
+                    or (
+                        card.acquire_task is not None
+                        and not card.acquire_task.done()
+                    )
+                ):
+                    continue
+                warm_enabled = (
+                    bool(self.settings.warm_release)
+                    and not card.yielded
+                )
+                disallowed = any(
+                    card.slot(engine).state == "ready"
+                    and card.gpu not in self._allowed_gpus(engine)
+                    for engine in ENGINE_ORDER
+                )
+                ready_engines = [
+                    engine
+                    for engine in ENGINE_ORDER
+                    if card.slot(engine).state == "ready"
+                ]
+                next_at = card.warm_health_next_at
+            if not warm_enabled or disallowed:
+                condition = (
+                    "yielded"
+                    if card.yielded
+                    else ("disabled" if not warm_enabled else "config")
+                )
+                await self._cleanup_warm_card(
+                    card,
+                    reason=(
+                        "warm_rollback"
+                        if condition in ("yielded", "disabled")
+                        else "config_change"
+                    ),
+                    states=states,
+                    rollback_condition=condition,
+                )
+                continue
+            if not ready_engines:
+                await self._cleanup_warm_card(
+                    card, reason="warm_unhealthy", states=states
+                )
+                continue
+            if states is not None and not self._containers_running_for_engines(
+                card, ready_engines, states
+            ):
+                await self._cleanup_warm_card(
+                    card, reason="warm_unhealthy", states=states
+                )
+                continue
+            if next_at is not None and current < next_at:
+                continue
+            health_entries.append((card, ready_engines))
+        if not health_entries:
+            return
+        first = await self._probe_warm_health_batch(health_entries)
+        failed_entries = [
+            (card, engines)
+            for card, engines in health_entries
+            if not first.get(card.gpu, False)
+        ]
+        second: dict[int, bool] = {}
+        if failed_entries:
+            second = await self._probe_warm_health_batch(failed_entries)
+        for card, _engines in health_entries:
+            healthy = bool(
+                first.get(card.gpu, False)
+                or second.get(card.gpu, False)
+            )
+            if healthy:
+                async with self._lock:
+                    if card.warm and not card.warm_evicting:
+                        card.warm_health_next_at = (
+                            current + WARM_HEALTH_CHECK_INTERVAL_S
+                        )
+                continue
+            async with self._lock:
+                if card.warm:
+                    card.warm_health_next_at = current
+            await self._cleanup_warm_card(
+                card, reason="warm_unhealthy", states=states
+            )
+
+    async def _reconcile_warm_card(
+        self, card: CardState, current: float
+    ) -> None:
+        await self._reconcile_warm_cards([card], current)
+
+    async def _clear_lease_to_warm(
+        self, card: CardState, lease_id: str, lease_epoch: int
+    ) -> bool:
+        """退租成功后转 warm；若期间收到 yield/开关关闭则不进入 warm 并返回
+        需要立即清理容器的标记。"""
+
+        needs_cleanup = False
+        async with self._lock:
+            if self._lease_identity_matches(card, lease_id, lease_epoch):
+                if card.lease_state == "releasing":
+                    card.lease = None
+                    card.lease_state = "idle"
+                    card.warm_evicting = False
+                    card.renew_at = None
+                    card.renew_retry_at = None
+                    card.release_retry_at = None
+                    card.release_backoff_s = None
+                    card.lease_error = None
+                    card.last_error = None
+                    card.acquire_task = None
+                    card.acquire_backoff_s = None
+                    card.acquire_retry_at = None
+                    card.warm_memory_pending = False
+                    card.warm_health_next_at = None
+                    if card.yielded or not bool(self.settings.warm_release):
+                        card.warm = False
+                        needs_cleanup = True
+                    else:
+                        card.warm = True
+            elif card.lease_state == "releasing":
+                card.lease_state = (
+                    "idle" if card.lease is None else "held"
+                )
+            self._update_state_locked()
+        return needs_cleanup
+
+    async def _finalize_warm_release_success(
+        self, card: CardState, lease_id: str, lease_epoch: int
+    ) -> None:
+        needs_cleanup = await self._clear_lease_to_warm(
+            card, lease_id, lease_epoch
+        )
+        if needs_cleanup:
+            # release await 期间收到 yield 或开关关闭：不进入 warm，立即
+            # 按旧卸载语义停容器/核验显存（已无租约，不调用中心 release）。
+            await self._cleanup_warm_card(
+                card,
+                reason="warm_release_rollback",
+                allow_non_warm=True,
+            )
+
+    async def _maybe_warm_release_card(
+        self, card: CardState, current: float
+    ) -> bool:
+        """热退租：空闲宽限到期只释放中心租约，不停容器/不查询显存。"""
+
+        grace = float(self.settings.idle_grace_s)
+        async with self._lock:
+            lease = card.lease
+            if lease is None or card.lease_state != "held":
+                return False
+            if card.yielded:
+                return False
+            if (
+                card.release_retry_at is not None
+                and current < card.release_retry_at
+            ):
+                return False
+            if not self._card_idle_for_warm_release_locked(card):
+                return False
+            baseline_candidates = [
+                value
+                for engine in ENGINE_ORDER
+                for value in (
+                    card.slot(engine).last_activity,
+                    card.slot(engine).load_done,
+                )
+                if value is not None
+            ]
+            baseline = (
+                max(baseline_candidates)
+                if baseline_candidates
+                else current
+            )
+            if current - baseline < grace:
+                return False
+            lease_id = lease.lease_id
+            lease_epoch = lease.epoch
+            card.lease_state = "releasing"
+            card.lease_error = None
+            self._update_state_locked()
+
+        try:
+            await self._lease_client.release(lease)
+        except LeaseConflict:
+            await self._finalize_warm_release_success(
+                card, lease_id, lease_epoch
+            )
+            return True
+        except LeaseError as exc:
+            status = getattr(exc, "status", None)
+            if status in (404, 409, 410):
+                await self._finalize_warm_release_success(
+                    card, lease_id, lease_epoch
+                )
+                return True
+            await self._defer_release(
+                card,
+                lease_id,
+                lease_epoch,
+                current,
+                (
+                    f"release_error_http_{status}"
+                    if status is not None
+                    else str(exc)
+                ),
+                gpu_free=None,
+            )
+            return False
+        except asyncio.CancelledError:
+            await self._rollback_release(
+                card, lease_id, lease_epoch, clear_error=True
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await self._defer_release(
+                card,
+                lease_id,
+                lease_epoch,
+                current,
+                f"{type(exc).__name__}: {exc}",
+                gpu_free=None,
+            )
+            return False
+        await self._finalize_warm_release_success(
+            card, lease_id, lease_epoch
+        )
+        return True
+
+    def _scoped_release_card_status_locked(self, card: CardState) -> str:
+        if card.warm_evicting or card.lease_state == "releasing":
+            return "in_progress"
+        if card.warm and any(
+            card.slot(engine).state == "stopping"
+            for engine in ENGINE_ORDER
+        ):
+            return "in_progress"
+        if card.lease is not None:
+            return "busy"
+        if card.lease_state in (
+            "held",
+            "releasing",
+            "cleaning",
+            "stopping",
+            "error",
+            "adopting",
+            "acquiring",
+        ):
+            return "busy"
+        if int(card.adopting_inflight) > 0 or self._card_pending_work_locked(card):
+            return "busy"
+        if (
+            card.acquire_task is not None
+            and not card.acquire_task.done()
+        ):
+            return "busy"
+        for engine in ENGINE_ORDER:
+            slot = card.slot(engine)
+            if self._slot_has_activity_locked(slot):
+                return "busy"
+            if (
+                slot.load_task is not None
+                and not slot.load_task.done()
+            ):
+                return "busy"
+            if slot.pending_stop and not (
+                card.warm and slot.state == "stop_failed"
+            ):
+                return "busy"
+        if card.warm:
+            if card.lease_state != "idle":
+                return "busy"
+            for engine in ENGINE_ORDER:
+                if card.slot(engine).state not in (
+                    "ready",
+                    "stopped",
+                    "stop_failed",
+                ):
+                    return "busy"
+            return "warm"
+        for engine in ENGINE_ORDER:
+            if card.slot(engine).state != "stopped":
+                return "busy"
+            if card.slot(engine).pending_stop:
+                return "busy"
+        if card.lease_state != "idle":
+            return "busy"
+        if card.warm_memory_pending:
+            return "pending"
+        return "noop"
+
+    async def _stop_warm_slot_for_release(
+        self,
+        card: CardState,
+        engine: str,
+        states: dict[str, str] | None,
+        max_wait_s: float,
+    ) -> bool:
+        """停止单个 warm 槽；若 tick/其它路径正在 stopping 则等待其结果。"""
+
+        start_clock = self._now()
+        start_mono = time.monotonic()
+        while True:
+            async with self._lock:
+                state = card.slot(engine).state
+            if state == "stopped":
+                return True
+            if state == "ready":
+                ok = await self._run_stop_slot(
+                    card,
+                    engine,
+                    names_override=self._running_names_for_engine(
+                        card.gpu, engine, states
+                    ),
+                )
+                if ok:
+                    return True
+                async with self._lock:
+                    state2 = card.slot(engine).state
+                if state2 == "stopped":
+                    return True
+                if state2 != "stopping":
+                    return False
+            elif state == "stop_failed":
+                ok = await self._run_stop_slot(
+                    card, engine, retrying=True
+                )
+                if ok:
+                    return True
+                async with self._lock:
+                    state2 = card.slot(engine).state
+                if state2 == "stopped":
+                    return True
+                if state2 != "stopping":
+                    return False
+            elif state != "stopping":
+                return False
+            elapsed = max(
+                self._now() - start_clock,
+                time.monotonic() - start_mono,
+            )
+            if elapsed >= max_wait_s:
+                return False
+            remaining = max_wait_s - elapsed
+            await self._sleep(min(POLL_INTERVAL_S, remaining))
+
+    async def _wait_gpus_free_scoped(
+        self, gpus: list[int], max_wait_s: float
+    ) -> bool:
+        if not gpus:
+            return True
+        threshold = int(self.settings.gpu_free_mb_threshold)
+        start_clock = self._now()
+        start_mono = time.monotonic()
+        pending = list(gpus)
+        while True:
+            still: list[int] = []
+            for gpu in pending:
+                try:
+                    used = await self._agent.gpu_used_mb(gpu)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    async with self._lock:
+                        self._last_gpu_free = None
+                    return False
+                if (
+                    isinstance(used, bool)
+                    or not isinstance(used, int)
+                    or used < 0
+                ):
+                    async with self._lock:
+                        self._last_gpu_free = None
+                    return False
+                if used > threshold:
+                    still.append(gpu)
+            if not still:
+                async with self._lock:
+                    self._last_gpu_free = True
+                return True
+            async with self._lock:
+                self._last_gpu_free = False
+            elapsed = max(
+                self._now() - start_clock,
+                time.monotonic() - start_mono,
+            )
+            if elapsed >= max_wait_s:
+                return False
+            remaining = max_wait_s - elapsed
+            await self._sleep(
+                min(WARM_GPU_POLL_INTERVAL_S, remaining)
+            )
+            pending = still
+
+    def _scoped_reserved_cards_clean_locked(
+        self, cards: list[CardState]
+    ) -> bool:
+        """最终 200 前复核：预留锁定仍在且所有目标卡无 lease/活动、slots stopped。"""
+
+        for card in cards:
+            if not card.warm_evicting:
+                return False
+            if card.lease is not None or card.lease_state != "idle":
+                return False
+            if card.warm:
+                return False
+            if int(card.adopting_inflight) > 0:
+                return False
+            if (
+                card.acquire_task is not None
+                and not card.acquire_task.done()
+            ):
+                return False
+            if any(
+                card.pending_ensure.get(engine)
+                for engine in ENGINE_ORDER
+            ):
+                return False
+            for engine in ENGINE_ORDER:
+                slot = card.slot(engine)
+                if slot.state != "stopped" or slot.pending_stop:
+                    return False
+                if self._slot_has_activity_locked(slot):
+                    return False
+        return True
+
+    async def release_scoped(
+        self, force: bool = False, gpus=None
+    ) -> dict:
+        """按 GPU scoped 热退租：仅停止目标 warm 卡容器并核验显存。
+
+        不调用中心 lease release；目标卡 busy/in-progress 时在任何修改前返回
+        对应错误。带 gpus 时成功返回前始终核验全部规范化目标 GPU；显存核验
+        失败保留 warm_memory_pending，重试必须重新核验达标后才 200。
+        """
+
+        if not isinstance(force, bool):
+            raise ValueError("force 必须是布尔值")
+        # 先完成 gpus 形状/归属校验，再做写闸门/状态检查（非法参数统一 400）。
+        if gpus is None:
+            target_gpus: list[int] | None = None
+        else:
+            if not isinstance(gpus, list) or not gpus:
+                raise ValueError("gpus 必须是非空整数列表")
+            normalized: list[int] = []
+            for item in gpus:
+                if (
+                    isinstance(item, bool)
+                    or not isinstance(item, int)
+                    or item < 0
+                ):
+                    raise ValueError("gpus 必须是非负整数")
+                if item in normalized:
+                    raise ValueError("gpus 不能重复")
+                if item not in self._cards:
+                    raise ValueError("gpu 不在本机卡片配置中")
+                normalized.append(item)
+            target_gpus = sorted(normalized)
+        self._require_write()
+        start_clock = self._now()
+        start_mono = time.monotonic()
+        total_budget = min(
+            float(self.settings.card_cleanup_wait_s),
+            SCOPED_RELEASE_MAX_WAIT_S,
+        )
+
+        def remaining_budget() -> float:
+            elapsed = max(
+                self._now() - start_clock,
+                time.monotonic() - start_mono,
+            )
+            return max(0.0, total_budget - elapsed)
+
+        async with self._lock:
+            if self._closed:
+                raise ServiceDisabledError("控制器已关闭")
+            target_cards = [
+                self._cards[gpu]
+                for gpu in (
+                    target_gpus
+                    if target_gpus is not None
+                    else sorted(self._cards)
+                )
+            ]
+            statuses = {
+                card.gpu: self._scoped_release_card_status_locked(card)
+                for card in target_cards
+            }
+            if any(
+                status == "in_progress" for status in statuses.values()
+            ):
+                raise ScopedReleaseInProgressError("release_in_progress")
+            if any(status == "busy" for status in statuses.values()):
+                raise ScopedReleaseBusyError("busy")
+            warm_cards = [
+                card
+                for card in target_cards
+                if statuses[card.gpu] == "warm"
+            ]
+            pending_cards = [
+                card
+                for card in target_cards
+                if statuses[card.gpu] == "pending"
+            ]
+            if target_gpus is None and not warm_cards and not pending_cards:
+                return {
+                    "status": "completed",
+                    "scoped": False,
+                    "gpus": [],
+                }
+            # 所有参与本次清理/核验的目标卡统一预留锁定（含 pending 重试卡
+            # 与带 gpus 的 noop 目标卡），阻止 ensure/adopt/并发 release。
+            if target_gpus is not None:
+                reserved_cards = list(target_cards)
+            else:
+                reserved_cards = list(warm_cards) + list(pending_cards)
+            for card in reserved_cards:
+                card.warm_evicting = True
+            self._update_state_locked()
+        pending_gpus = sorted(card.gpu for card in pending_cards)
+        try:
+            stop_ok = True
+            states = (
+                await self._read_container_states_safe()
+                if warm_cards
+                else None
+            )
+            for card in warm_cards:
+                for engine in IDLE_STOP_ENGINE_ORDER:
+                    stopped = await self._stop_warm_slot_for_release(
+                        card, engine, states, remaining_budget()
+                    )
+                    if not stopped:
+                        stop_ok = False
+            async with self._lock:
+                stopped_gpus: list[int] = []
+                for card in warm_cards:
+                    if all(
+                        card.slot(engine).state == "stopped"
+                        for engine in ENGINE_ORDER
+                    ):
+                        card.warm = False
+                        card.warm_health_next_at = None
+                        card.lease_state = "idle"
+                        card.warm_memory_pending = True
+                        stopped_gpus.append(card.gpu)
+                self._update_state_locked()
+            if not stop_ok:
+                raise ScopedReleaseFailedError("cleanup_failed")
+            if target_gpus is None:
+                verify_gpus = sorted(
+                    set(stopped_gpus) | set(pending_gpus)
+                )
+                response_gpus = list(verify_gpus)
+            else:
+                verify_gpus = list(target_gpus)
+                response_gpus = list(target_gpus)
+            if not verify_gpus:
+                return {
+                    "status": "completed",
+                    "scoped": False,
+                    "gpus": [],
+                }
+            free = await self._wait_gpus_free_scoped(
+                verify_gpus, remaining_budget()
+            )
+            if not free:
+                raise ScopedReleaseFailedError("cleanup_failed")
+            async with self._lock:
+                if not self._scoped_reserved_cards_clean_locked(
+                    reserved_cards
+                ):
+                    raise ScopedReleaseBusyError("busy")
+                for gpu in verify_gpus:
+                    card = self._cards.get(gpu)
+                    if card is not None:
+                        card.warm_memory_pending = False
+                self._update_state_locked()
+            return {
+                "status": "completed",
+                "scoped": target_gpus is not None,
+                "gpus": response_gpus,
+            }
+        finally:
+            async with self._lock:
+                for card in reserved_cards:
+                    card.warm_evicting = False
+                self._update_state_locked()
+
     async def _maybe_idle_stop_card(
         self, card: CardState, current: float
     ) -> bool:
         """整卡空闲宽限到期后一次性停止该卡所有已加载引擎容器。"""
 
+        if bool(self.settings.warm_release) and not card.yielded:
+            return await self._maybe_warm_release_card(card, current)
         grace = float(self.settings.idle_grace_s)
         entered_stopping = False
         aborted_busy = False
@@ -2927,16 +4119,28 @@ class MultiCardService:
             async with self._lock:
                 if card.lease is None or card.lease_state != "held":
                     return False
-                if card.release_retry_at is not None:
-                    return False
-                if not self._card_idle_for_stop_locked(card):
-                    return False
                 loaded = [
                     engine
                     for engine in IDLE_STOP_ENGINE_ORDER
                     if card.slot(engine).state == "ready"
                 ]
+                saved_retry_at = card.release_retry_at
+                saved_backoff_s = card.release_backoff_s
+                if saved_retry_at is not None:
+                    # 退租退避到期后，若仍有 warm 遗留容器（如热退租失败后
+                    # 关闭了开关），恢复旧卸载流程；无容器时交给 _maybe_release_card。
+                    if current < saved_retry_at or not loaded:
+                        return False
+                    card.release_retry_at = None
+                if not self._card_idle_for_stop_locked(card):
+                    if saved_retry_at is not None:
+                        card.release_retry_at = saved_retry_at
+                        card.release_backoff_s = saved_backoff_s
+                    return False
                 if not loaded:
+                    if saved_retry_at is not None:
+                        card.release_retry_at = saved_retry_at
+                        card.release_backoff_s = saved_backoff_s
                     return False
                 baseline_candidates = [
                     value
@@ -2953,6 +4157,9 @@ class MultiCardService:
                     else current
                 )
                 if current - baseline < grace:
+                    if saved_retry_at is not None:
+                        card.release_retry_at = saved_retry_at
+                        card.release_backoff_s = saved_backoff_s
                     return False
                 card.lease_state = "stopping"
                 entered_stopping = True
@@ -3110,7 +4317,13 @@ class MultiCardService:
             # 残余租约（error/孤儿/清理失败）持续退避重试释放。
             await self._retry_residual_leases(current)
 
-            # 整卡空闲回收：VL/v6 按整卡看，两者均空闲满宽限才停全部容器。
+            # warm 卡自愈/回滚：外部 stop（批量一次容器状态快照）、周期性并发
+            # 健康探测；warm_release 关闭、yield、配置失效时清理。
+            await self._reconcile_warm_cards(
+                list(self._cards.values()), current
+            )
+
+            # 整卡空闲回收：warm_release 开启时只退租不停容器；否则旧卸载语义。
             for card in list(self._cards.values()):
                 await self._maybe_idle_stop_card(card, current)
 
@@ -3489,6 +4702,34 @@ class MultiCardService:
             raise
 
     # ----------------------------------------------------------- stop release
+    async def _read_container_states_safe(
+        self,
+    ) -> dict[str, str] | None:
+        try:
+            states = await self._backend.list_states()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 查询失败回退为停止全部容器
+            return None
+        if not isinstance(states, dict):
+            return None
+        return states
+
+    def _running_names_for_engine(
+        self, gpu: int, engine: str, states: dict[str, str] | None
+    ) -> tuple[str, ...] | None:
+        ordered = tuple(
+            reversed(self._engine_spec(gpu, engine).containers)
+        )
+        if states is None:
+            return None
+        return tuple(
+            name
+            for name in ordered
+            if str(states.get(name, "")).strip().lower()
+            in RUNNING_STATES
+        )
+
     async def _run_stop_slot(
         self,
         card: CardState,
@@ -3496,6 +4737,7 @@ class MultiCardService:
         *,
         retrying: bool = False,
         require_idle: bool = False,
+        names_override: tuple[str, ...] | None = None,
     ) -> bool:
         slot = card.slot(engine)
         spec = self._engine_spec(card.gpu, engine)
@@ -3509,9 +4751,13 @@ class MultiCardService:
                 if require_idle and not self._card_idle_for_stop_locked(card):
                     return False
             names = (
-                slot.pending_stop
-                if slot.pending_stop
-                else tuple(reversed(spec.containers))
+                names_override
+                if names_override is not None
+                else (
+                    slot.pending_stop
+                    if slot.pending_stop
+                    else tuple(reversed(spec.containers))
+                )
             )
             slot.state = "stopping"
             slot.pending_stop = names
@@ -3983,6 +5229,10 @@ class MultiCardService:
                     card.pending_ensure.clear()
                     card.yield_preserved_waiters.clear()
                     card.adopting_inflight = 0
+                    card.warm = False
+                    card.warm_evicting = False
+                    card.warm_memory_pending = False
+                    card.warm_health_next_at = None
                     for engine in ENGINE_ORDER:
                         self._clear_slot_requests_locked(
                             engine, card.slot(engine)
@@ -4081,7 +5331,11 @@ class MultiCardService:
             or not self._write_allowed()
         ):
             return False
-        if card.yielded:
+        if card.yielded or card.warm_evicting or card.warm_memory_pending:
+            return False
+        if int(card.adopting_inflight) > 0:
+            return False
+        if card.warm and card.lease_state in ("acquiring", "adopting"):
             return False
         if card.lease_state in (
             "releasing",
@@ -4592,6 +5846,8 @@ class MultiCardService:
                 lease.expires_at if lease is not None else None
             ),
             "yielded": bool(card.yielded),
+            "warm": bool(card.warm),
+            "warm_memory_pending": bool(card.warm_memory_pending),
             "yield_info": (
                 dict(card.yield_info)
                 if isinstance(card.yield_info, dict)

@@ -4,6 +4,20 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 **版本号规则：UI 顶栏版本号自动读取本文件中最新一个 `## [x.y.z]` 条目。**
 
+## [1.8.5] - 2026-12-21
+
+### 变更
+- PaddleOCR 控制器升级 **0.4.2**：新增 GPU 热退租（`PADDLEOCR_CTRL_WARM_RELEASE`，默认关闭，与 Aster `IMAGEHUB_GPU_WARM_RELEASE` 同窗口启用）：整卡 VL/v6 空闲满 `IDLE_GRACE_S` 后只调用中心 `/api/cluster/lease/release`，不停容器、不卸载模型、不查询显存；本地保留 warm 账本并停止续租，release 失败恢复原租约退避重试；工作中的卡（active/proxy/placement/ensure/loading/adopting/有租约）永不热退租。
+- 同域新租约精确复用：placement/adopt 与 ensure 仅在 `domain=PADDLEOCR + group_id + GPU 集合`完全一致且容器 running/健康时复用 warm 容器（跳过 CardCleaner、不重启不重载），用新 `lease_id/epoch` 重绑；不匹配或不健康时 PA 自己停止旧 warm 容器、确认显存后冷加载；支持单引擎 ready 时的共卡第二引擎并发加载。
+- 多卡 `/release` 支持 scoped 按 GPU 清理：`POST /release {"force": false, "gpus": [0]}` 只停目标 GPU 上 warm 空闲容器并核验目标 GPU 显存 ≤1024MiB 后返回 `200 {"status":"completed","scoped":true,"gpus":[...]}`；无 `gpus` 旧调用兼容停全部 warm（存在工作卡返回 409 busy 不清理）；busy/in-progress 返回 `409 busy/active` 或 `release_conflict/release_in_progress`，清理/显存失败返回 `503 release_failed/cleanup_failed`；不调用中心 lease release，不误伤在途任务与非目标 GPU；`/health` 增加无敏感信息的 `release_scoped` 能力字段（仅多卡 true，legacy false）。
+- 热退租自愈与回滚：tick 批量快照校验 warm 容器与健康 URL（5s 间隔、并发/超时、两次失败才判定），发现外部 stop/kill 清除 stale warm/ready 后冷加载；warm 卡收到 `yield_leases`、关闭 warm 开关或配置移除允许卡时停容器/核验显存并清 warm；startup 不保留虚假 warm，shutdown 停止 warm 容器。
+- 同步更新控制器测试与 1.8.5 变更记录；未修改 Aster 源码、MinerU 控制器或 WebUI 业务逻辑。
+
+### 测试
+- 控制器 `python -m unittest discover -s controller/tests -t . -q`：**708 项通过**（原有 659 项全部通过 + 新增热退租/scoped release 测试）。
+- 独立审查三轮：修复 scoped 显存核验重试竞态、校验顺序、warm cleanup TOCTOU/异常、ensure 冷回退加载、tick 探测开销、co-location 双引擎复用、legacy `/health` 能力声明等后通过。
+- 已 push `feature/preview-performance`，未合并 master。
+
 ## [1.8.4] - 2026-12-19
 
 ### 变更

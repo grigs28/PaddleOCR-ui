@@ -59,6 +59,9 @@ class ControllerSettings(BaseSettings):
 
     # 空闲宽限默认 5 秒，上限 300 秒；70/71 多卡部署按整卡 15 秒回收配置。
     idle_grace_s: int = Field(default=5, ge=1, le=300)
+    # 热退租：多卡空闲到期只释放中心租约，不停容器、不查询 GPU 显存；
+    # 默认关闭，保持旧「停容器→核验显存→退租」卸载语义。
+    warm_release: bool = False
     # 0 或负值会让所有活动立即 stale，可能误清长任务，必须 > 0。
     activity_stale_s: int = Field(default=14400, gt=0)
     # 恢复静默期保护重启后的长请求，0 会关闭该保护，必须 > 0。

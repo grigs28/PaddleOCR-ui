@@ -18,7 +18,8 @@ takeover 探针 + owner 三字段 + takeover.ok 校验时为 true；watchdog 只
 
 多卡服务（``MultiCardService``）只支持单引擎 ``vl`` / ``v6``：
 ``/ensure`` 的 ``engine=both`` 在 multicard 模式返回 400 ``engine_both_unsupported``；
-``/warmup`` 与 ``/release`` 返回 503 ``unsupported_operation``。
+``/warmup`` 返回 503 ``unsupported_operation``；``/release`` 支持可选
+``gpus`` scoped 热退租（200 completed，busy/conflict 409，cleanup 失败 503）。
 """
 
 from __future__ import annotations
@@ -151,10 +152,15 @@ async def _resolve(value):
     return value
 
 
-def _health_payload(snapshot: dict, version: str) -> dict:
+def _health_payload(
+    snapshot: dict, version: str, release_scoped: bool = False
+) -> dict:
     payload = {
         "controller": CONTROLLER_NAME,
         "version": version,
+        # 无敏感信息的 scoped /release 能力声明，供 Aster 预读判断；
+        # 仅当注入的 service 实际提供 release_scoped 时才为 true。
+        "release_scoped": bool(release_scoped),
     }
     payload.update({name: snapshot.get(name) for name in _HEALTH_FIELDS})
     payload["gpu"] = {"free": snapshot.get("gpu_free")}
@@ -226,7 +232,13 @@ async def _handle_health(request: web.Request) -> web.Response:
         logger.error("health snapshot failed: %s", type(exc).__name__)
         return _error_response(500, "internal_error")
     return web.json_response(
-        _health_payload(snapshot, request.app[VERSION_KEY])
+        _health_payload(
+            snapshot,
+            request.app[VERSION_KEY],
+            release_scoped=callable(
+                getattr(service, "release_scoped", None)
+            ),
+        )
     )
 
 
@@ -333,17 +345,92 @@ async def _handle_warmup(request: web.Request) -> web.Response:
     return web.json_response(_snapshot_fields(result))
 
 
+def _parse_release_gpus(value) -> list[int]:
+    if not isinstance(value, list) or not value:
+        raise _BadRequest
+    gpus: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise _BadRequest
+        if item in gpus:
+            raise _BadRequest
+        gpus.append(item)
+    return sorted(gpus)
+
+
+def _scoped_service_error_response(
+    exc: ServiceError,
+) -> web.Response | None:
+    error = getattr(exc, "error", None)
+    code = getattr(exc, "code", None)
+    status = getattr(exc, "http_status", None)
+    if (
+        isinstance(error, str)
+        and error
+        and isinstance(code, str)
+        and code
+        and isinstance(status, int)
+        and not isinstance(status, bool)
+    ):
+        return web.json_response(
+            {"error": error, "code": code}, status=status
+        )
+    return None
+
+
 @_require_token
 async def _handle_release(request: web.Request) -> web.Response:
     service: ControllerService = request.app[SERVICE_KEY]
     try:
         body = await _read_json_object(request)
+        if any(key not in ("force", "gpus") for key in body):
+            raise _BadRequest
         force = body.get("force", False)
         if not isinstance(force, bool):
             raise _BadRequest
+        has_gpus = "gpus" in body
+        gpus = _parse_release_gpus(body.get("gpus")) if has_gpus else None
     except _BadRequest:
         return _error_response(400, "bad_request")
 
+    release_scoped = getattr(service, "release_scoped", None)
+    if callable(release_scoped):
+        try:
+            result = await _resolve(
+                release_scoped(force=force, gpus=gpus)
+            )
+        except ValueError:
+            return _error_response(400, "bad_request")
+        except ReleaseInProgressError as exc:
+            return web.json_response(
+                {"error": "release_conflict", "code": exc.code},
+                status=409,
+            )
+        except ReleaseConflictError as exc:
+            return web.json_response(
+                {"error": "release_conflict", "code": exc.code},
+                status=409,
+            )
+        except ServiceError as exc:
+            mapped = _scoped_service_error_response(exc)
+            if mapped is not None:
+                return mapped
+            return _error_response(
+                _service_error_status(exc), exc.code
+            )
+        except Exception as exc:  # noqa: BLE001
+            mapped = _scoped_service_error_response(exc)
+            if mapped is not None:
+                return mapped
+            logger.error("release failed: %s", type(exc).__name__)
+            return _error_response(500, "internal_error")
+        if not isinstance(result, dict):
+            logger.error("release returned invalid payload")
+            return _error_response(500, "internal_error")
+        return web.json_response(result, status=200)
+
+    if has_gpus:
+        return _error_response(503, "unsupported_operation")
     request_release = getattr(service, "request_release", None)
     if not callable(request_release):
         return _error_response(503, "unsupported_operation")
