@@ -123,3 +123,20 @@
 - 两条路径验证：
   - **API 路径**：在 08 容器内创建临时普通用户 API Key（`priority=1`，用后删除），真实 `POST http://127.0.0.1:5553/api/v1/tasks`（`engine=mineru`，PNG）→ 任务 **13197** 完成：`status=completed`、`priority=1`、`engine=mineru`、`progress=100`、`result` 39 字符；结果目录 6 个文件（含 `result.md`、`source_mineru50_sample.png` 及 MinerU vlm 产物），原上传文件存在；`GET /api/v1/tasks/13197`、任务列表、`/files/13197/original`（3972 bytes）、`/files/13197/download`（ZIP 8423 bytes）均 200；完成后等待 35 秒再次查询任务/原文件/结果目录全部仍存在（retention=0 生效）。临时 API Key 已删除，验证任务保留供检查。
   - **Web 路径**：前端解析页提交同样调用 `POST /api/v1/tasks` 与同一 MinerU/任务引擎流程（Cookie 会话 `priority=0`），`priority=0` 永不自动清理，且本轮新增引擎路径测试覆盖 `priority=0` 不清理；当前自动化环境无 08 Cookie 会话（OOS 登录需人工），未做浏览器登录实测，代码路径与 API 路径共享同一上传落盘/引擎处理逻辑。
+
+## 8. PA 控制器 0.4.2 GPU 热退租与 scoped `/release`（2026-12-21）
+
+- 提交：`ff18899`（`feature/preview-performance`，已 push，未合并 master）；版本 `controller/__init__.py` 0.4.1 → **0.4.2**。
+- 需求/契约：Aster §21（0.40.30 热退租）及联调对话 Q1–Q7 已确认方案 B；Aster 侧 0.40.31/0.40.32 已部署（scoped 调用/跨卡能力预检）；本轮 PA 只改 PA 仓库，未改 Aster/MinerU/WebUI 业务。
+- 实现：
+  - 新配置 `PADDLEOCR_CTRL_WARM_RELEASE`（默认 `false`）：开启后整卡 VL/v6 空闲满 `IDLE_GRACE_S` 只调用中心 `/api/cluster/lease/release`，不停容器、不卸载模型、不查询显存；成功 `lease=None/lease_state=idle/warm=true`，slots 保持 ready，停止续租；失败恢复 held 退避重试；工作中卡（active/proxy/placement/pending_ensure/loading/adopting/有租约）永不热退租。
+  - 同域复用：placement/adopt 与 ensure 仅当 `domain=PADDLEOCR + group_id + [gpu]` 精确一致且容器 running/健康 URL 可达时，跳过 `CardCleaner`、不重启不重载，用新 `lease_id/epoch` 重绑；不匹配/不健康/外部 stop 时 PA 自行停旧 warm 容器、确认显存后冷加载；支持 warm 卡单引擎 ready 时另一引擎并发 co-location 加载。
+  - 自愈/回滚：tick 批量一次容器状态快照 + 并发健康探测（单 URL 0.5s 超时、5s 间隔、两次失败才卸载），外部 stop/kill 后清 stale warm/ready 并冷加载；yield、warm 开关关闭、配置移除允许卡均停容器/核验显存并清 warm；startup 清虚假 warm，shutdown 停 warm 容器。
+  - scoped `/release`：`POST /release {"force": false, "gpus": [0]}` 只停目标 GPU 的 warm 空闲容器并在确认目标 GPU 显存 ≤1024MiB 后返回 `200 {"status":"completed","scoped":true,"gpus":[0]}`；不调用中心 lease release，非目标 GPU 完全不动；核验失败保留 `warm_memory_pending` 重试继续核验；等待核验期间预留目标卡阻止并发 ensure/adopt/release。busy/in-progress 返回 `409 busy/active` 或 `409 release_conflict/release_in_progress` 且零修改；清理/显存失败返回 `503 release_failed/cleanup_failed`。无 `gpus` 旧调用兼容停全部 warm（存在工作卡 409 不清理）；legacy 服务保持 202/503 兼容。`/health` 增加 `release_scoped`（仅多卡 true，legacy false），供 Aster 0.40.32 scoped 预检。
+- 审查与测试：
+  - 控制器全量 `python -m unittest discover -s controller/tests -t . -q` → **708 项通过**（原有 659 + 新增/更新 49）。
+  - 独立审查三轮：首轮 C1（scoped 核验失败重试漏核验）、I1–I4 等；复审 C1b（pending/noop 等待期并发抢占）、I5（warm 单引擎 co-location）、H1（legacy `/health release_scoped` 误报）全部修复并复审通过；最终 Spec 符合性通过、代码质量通过（仅保留非阻塞 Minor：scoped 预算对单次 stop/Agent 调用本身未硬截断、deadline 无专门测试）。
+- 70/71 部署（PA 0.4.2，warm 开关保持未设置/关闭）：
+  - 备份原 `/opt/paddleocr-controller/controller` 为 `controller.bak-20261221-0.4.1`，复制 0.4.2 并重启 `paddleocr-controller.service`。
+  - 两机 `/health` 验证：`version=0.4.2`、`release_scoped=true`、`state=idle`、`lease_held=false`、`startup_pending=false`，systemd `active`；`/etc/paddleocr/controller.env` 未写入 `PADDLEOCR_CTRL_WARM_RELEASE`（默认关闭）。
+- 后续待维护窗口：按与 Aster 约定开启 PA `PADDLEOCR_CTRL_WARM_RELEASE=1`，联合验收 71 单卡 warm、70 双卡 scoped `gpus:[0]` 只清 GPU0 且 GPU1 warm 不动、busy 不丢在途、外部 stop 自愈与关闭开关回滚。
