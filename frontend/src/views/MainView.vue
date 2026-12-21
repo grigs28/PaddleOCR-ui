@@ -59,7 +59,7 @@
       </div>
     </el-header>
     <el-main class="app-main">
-      <TaskWorkspace v-if="activeTab === 'workspace'" />
+      <TaskWorkspace v-if="activeTab === 'workspace'" @open-files="activeTab = 'files'" />
       <FileManagement v-if="activeTab === 'files'" />
       <ApiGuide v-if="activeTab === 'api'" />
       <AdminPanel v-if="activeTab === 'admin'" />

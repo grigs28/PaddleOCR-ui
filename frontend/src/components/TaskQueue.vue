@@ -8,24 +8,6 @@
         <span v-if="completedCount" class="is-ok">成 {{ completedCount }}</span>
         <span v-if="failedCount" class="is-fail">败 {{ failedCount }}</span>
       </span>
-      <div v-if="selectedIds.length" class="ocr-queue-actions">
-        <el-tooltip content="打包下载选中" placement="top">
-          <button type="button" class="ocr-queue-action" @click="batchDownload">
-            <el-icon><Download /></el-icon>
-          </button>
-        </el-tooltip>
-        <el-dropdown trigger="click" popper-class="ocr-dropdown-popper" @command="handleBatchCommand">
-          <button type="button" class="ocr-queue-action" title="更多批量操作">
-            <el-icon><MoreFilled /></el-icon>
-          </button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="download">打包下载（{{ selectedIds.length }}）</el-dropdown-item>
-              <el-dropdown-item command="delete" divided>删除选中（{{ selectedIds.length }}）</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-      </div>
     </div>
 
     <div class="ocr-queue-list">
@@ -68,19 +50,17 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
-import { Delete, Download, MoreFilled } from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import { Delete } from '@element-plus/icons-vue'
 import { useTaskStore } from '../stores/task'
-import { useFileStore } from '../stores/file'
 import { statusText } from '../utils/format'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import axios from 'axios'
 
 const taskStore = useTaskStore()
-const fileStore = useFileStore()
-const selectedIds = ref([])
 
 const allTasks = computed(() => taskStore.sortedTasks)
+const selectedIds = computed(() => taskStore.queueSelectedIds)
 const allSelected = computed(() =>
   allTasks.value.length > 0 && allTasks.value.every(t => selectedIds.value.includes(t.id))
 )
@@ -101,19 +81,13 @@ const handleSelect = (task) => {
   taskStore.selectTask(task.id)
 }
 
-const toggleSelect = (id, checked) => {
-  if (checked) {
-    if (!selectedIds.value.includes(id)) selectedIds.value.push(id)
-  } else {
-    selectedIds.value = selectedIds.value.filter(i => i !== id)
-  }
-}
+const toggleSelect = (id, checked) => taskStore.toggleQueueSelection(id, checked)
 
 const toggleSelectAll = () => {
   if (allSelected.value) {
-    selectedIds.value = []
+    taskStore.clearQueueSelection()
   } else {
-    selectedIds.value = allTasks.value.map(t => t.id)
+    taskStore.setQueueSelection(allTasks.value.map(t => t.id))
   }
 }
 
@@ -123,27 +97,7 @@ const deleteOne = async (id) => {
     await axios.delete(`/api/v1/files/${id}`)
   } catch {}
   taskStore.removeTask(id)
-  selectedIds.value = selectedIds.value.filter(i => i !== id)
   ElMessage.success('已删除')
-}
-
-const batchDelete = async () => {
-  await ElMessageBox.confirm(`确认删除 ${selectedIds.value.length} 个任务？`, '批量删除', { type: 'warning', customClass: 'ocr-message-box' })
-  for (const id of selectedIds.value) {
-    try { await axios.delete(`/api/v1/files/${id}`) } catch {}
-    taskStore.removeTask(id)
-  }
-  selectedIds.value = []
-  ElMessage.success('已删除')
-}
-
-const batchDownload = () => {
-  if (selectedIds.value.length) fileStore.batchDownload(selectedIds.value)
-}
-
-const handleBatchCommand = (command) => {
-  if (command === 'download') batchDownload()
-  if (command === 'delete') batchDelete()
 }
 
 const formatDuration = (seconds) => {
@@ -202,32 +156,6 @@ const phaseText = (task) => {
 
 .ocr-queue-summary .is-ok { color: var(--ocr-success); }
 .ocr-queue-summary .is-fail { color: var(--ocr-danger); }
-
-.ocr-queue-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.ocr-queue-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 1px solid var(--ocr-border);
-  border-radius: var(--ocr-radius-item);
-  background: var(--ocr-panel);
-  color: var(--ocr-muted);
-  cursor: pointer;
-}
-
-.ocr-queue-action:hover {
-  border-color: var(--ocr-accent);
-  background: var(--ocr-accent-soft);
-  color: var(--ocr-accent);
-}
 
 .ocr-queue-list {
   display: flex;

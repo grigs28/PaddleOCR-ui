@@ -52,6 +52,7 @@ function buildPreview(task, taskId) {
 export const useTaskStore = defineStore('task', {
   state: () => ({
     activeTasks: [],     // 所有任务（含已完成，不清空）
+    queueSelectedIds: [],  // 任务队列勾选的任务 ID（工具栏/标题行动作共用）
     selectedTaskId: null,
     selectedTask: null,       // 当前选中任务的元数据
     selectedResult: '',
@@ -83,10 +84,35 @@ export const useTaskStore = defineStore('task', {
     async fetchActive() {
       const { data } = await axios.get('/api/v1/tasks')
       this.activeTasks = sortTasks(data.tasks || [])
+      this._pruneQueueSelection()
     },
     addActiveTask(task) {
       this.activeTasks.push(task)
       this.activeTasks = sortTasks(this.activeTasks)
+    },
+    _pruneQueueSelection() {
+      const valid = new Set(this.activeTasks.map(t => t.id))
+      this.queueSelectedIds = this.queueSelectedIds.filter(id => valid.has(id))
+    },
+    setQueueSelection(ids = []) {
+      const valid = new Set(this.activeTasks.map(t => t.id))
+      const unique = []
+      for (const id of ids) {
+        if (valid.has(id) && !unique.includes(id)) unique.push(id)
+      }
+      this.queueSelectedIds = unique
+    },
+    toggleQueueSelection(id, checked) {
+      if (checked) {
+        if (!this.queueSelectedIds.includes(id) && this.activeTasks.some(t => t.id === id)) {
+          this.queueSelectedIds = [...this.queueSelectedIds, id]
+        }
+      } else {
+        this.queueSelectedIds = this.queueSelectedIds.filter(item => item !== id)
+      }
+    },
+    clearQueueSelection() {
+      this.queueSelectedIds = []
     },
     // 单一清理动作：清空选中任务及其全部联动状态，不处理请求序号
     _resetSelection() {
@@ -429,12 +455,14 @@ export const useTaskStore = defineStore('task', {
     },
     removeTask(taskId) {
       this.activeTasks = this.activeTasks.filter(t => t.id !== taskId)
+      this._pruneQueueSelection()
       if (this.selectedTaskId === taskId) {
         this.clearSelectedTask()
       }
     },
     clearTasks() {
       this.activeTasks = []
+      this.queueSelectedIds = []
       this.clearSelectedTask()
     },
     async restoreFromApi() {

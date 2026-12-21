@@ -1,4 +1,4 @@
-PaddleOCR Web UI v1.8.5
+PaddleOCR Web UI v1.8.6
 Copyright (c) 2026 grigs28
 
 本产品是 PaddleOCR 的 Web 封装，包含以下第三方开源组件：
@@ -39,6 +39,10 @@ Copyright (c) 2026 grigs28
 
 变更记录：
 
+2026-12-21  v1.8.6 任务队列标题行新增文件管理、打包下载、删除选择、
+           清空四个图标按钮；选择状态提升到 task store 并自动裁剪
+           失效选择；复用现有下载/删除/清空接口与权限/确认框；移除
+           原工具栏重复批量下拉；前端 197 项测试通过。
 2026-12-21  v1.8.5 控制器 0.4.2 增加 GPU 热退租与 scoped /release：
            新增 PADDLEOCR_CTRL_WARM_RELEASE（默认关闭），整卡空闲
            15 秒只释放中心租约，保留容器/显存与 warm 账本；同域
